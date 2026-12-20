@@ -50,7 +50,7 @@ void apply_state(model::Model& m, const StateOp& o);
 // What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
-constexpr int kMaxSnaps = 8;
+constexpr int kMaxSnaps = 32;
 constexpr int kMaxOps = 12;
 enum : int32_t {
   kCmdStop = 0,     // leave the command loop
@@ -68,6 +68,7 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  kCmdBatchPrefill = 22,  // continuous batched wave prefill of c.n short cold prompts simultaneously
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -101,11 +102,16 @@ struct Cmd {
   float spec_thresh = -1.f;  // verify d_j while survival[j - 1] >= this; < 0: lambda * dC (SpecRate)
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};  // ms: a step of one row, each further row (dC), a draft pass
   int32_t spec_force = -1;   // kCmdRows: draft from this token, not the sampled one (teacher-forced checks)
-  int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
+  int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
   // the gate (model::ops kGate*): kGateThresh uses spec_thresh / spec_cost, the others spec_row_ms, the
   // ms of a step verifying 0..5 drafts with its draft pass (measured at 1k of context, docs/engine.md)
   int32_t spec_gate = model::ops::kGateThresh;
-  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
+  float spec_row_ms[model::ops::kDrafts + 1] = {
+      21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f,
+      47.20f, 49.70f, 52.20f, 54.70f, 57.20f, 59.70f, 62.20f, 64.70f,
+      67.70f, 70.70f, 73.70f, 76.70f, 79.70f, 82.70f, 85.70f, 88.70f,
+      91.70f, 94.70f, 97.70f, 100.70f, 103.70f};
   // kCmdDecode: the drafts' rate (SpecRate) to start from: a request decoded in slices goes on with the
   // last slice's (DecodeEnd::spec_tok, spec_ms)
   double spec_tok = 1, spec_ms = 0;
@@ -153,9 +159,9 @@ struct DecodeEnd {
   uint32_t why = kEndStop;
   int written = 0;     // positions [fed, written) past them were written too (the queued step, rejected
                        // drafts; the draft module's windows hold its block keys up to 5 past the anchor)
-  // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
+  // DSpark (+ Consensus PLD): verify steps, drafts verified and accepted, and steps verifying 0..15 drafts
   int vsteps = 0, verified = 0, accepted = 0;
-  int rows_hist[model::ops::kDrafts + 1] = {};
+  int rows_hist[model::kDecodeRows] = {};
   double gpu_ms[model::kMaxRows + 1] = {};  // spec steps' GPU time (rows, draft pass) by rows, summed
   int gpu_n[model::kMaxRows + 1] = {};
   // the verify-length gate: the threshold each spec step was given (lambda * dC, or --spec-thresh)
@@ -251,13 +257,25 @@ struct SpecBatchStats {
 // the speculative loop (any bit: kEndCancel), and after `solo` steps without a copy the entry ends with kEndSwitch;
 // ext: its copy state, kept by the caller.
 struct CopySrc;
+// Early verified token streaming callback (DSGB10_VERIFIED_PUBLISH=2): returns true if tokens [row0, row0+count) were sent.
+using OnBatchEarly = std::function<bool(uint64_t step_id, int k, const model::SampleOut& o, int row0, int count)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0);
+                                       int solo = 0, const OnBatchEarly& on_early = nullptr);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.
 extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
+
+struct BatchPrefillEntry {
+  int32_t slot = 0;
+  int32_t handle = -1;
+  int32_t n = 0;
+  int32_t snap_every = 0;
+  model::Sampling sp{};
+};
+void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPrefillEntry>& e, Watchdog& wd,
+                       const OnBatch& on_first);
 
 // Ranks 1-3: run rank 0's commands until kCmdStop.
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);

@@ -61,6 +61,7 @@ struct Batch {
   Sampling sp[ops::kMaxSess];
   uint32_t flags = 0;
   Sink* sink = nullptr;
+  bool prefill_wave = false;
 };
 
 // What a spec step (spec.cu) lets its draft pass choose for the step after it: by default draft j is
@@ -72,9 +73,14 @@ struct SpecCfg {
   int max_drafts = 5;  // 0..5
   int pos_end = 0;
   int force = -1;  // >= 0: draft from this token instead of the step's last sample (teacher-forced checks)
-  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
+  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
   int gate = ops::kGateThresh;
-  float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};  // 0..5 drafts
+  float step_ms[ops::kDrafts + 1] = {
+      21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f,
+      47.20f, 49.70f, 52.20f, 54.70f, 57.20f, 59.70f, 62.20f, 64.70f,
+      67.70f, 70.70f, 73.70f, 76.70f, 79.70f, 82.70f, 85.70f, 88.70f,
+      91.70f, 94.70f, 97.70f, 100.70f, 103.70f};  // 0..28 drafts
 };
 
 // A batch spec step (docs/batching.md, B3: drafts across sessions; Model::launch_spec_batch and
@@ -98,7 +104,15 @@ struct SpecBatch {
   int copy_on = 0, copy_cap = 0;
   ops::CopyWin copy[ops::kCopyWin] = {};
   int32_t copy_tok[ops::kCopyTok] = {};
+  // BATCH_ALLOC_V7 (batch_cost.h): nonlinear global verification-row allocator (0 = legacy).
+  int global_r16 = 0;
+  uint32_t lambda_q = 0;
+  uint32_t allowed_mask = 0;
+  uint32_t cost_us[32] = {};
 };
+
+// DSGB10_VERIFIED_PUBLISH (0: off, 1: poll ver_seq, 2: early verified token streaming at S>=13).
+int verified_publish();
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
 struct Ctl {
@@ -252,8 +266,14 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
+  // Fire-and-forget asynchronous Engram RowCache prefetch (DSGB10_ENGRAM_PREFETCH=1, 0 KL delta).
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tokens, int n);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
+  // Early verified token publication (DSGB10_VERIFIED_PUBLISH): true once step n's verified tokens are ready
+  // (before DSpark accept/draft finishes); final_ready() checks whether full SampleOut (including next_s*) is ready.
+  bool try_verified(uint64_t n, const SampleOut** out) const;
+  bool final_ready(uint64_t n) const;
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
   void set_ctl(uint32_t v);
@@ -280,7 +300,9 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false);
+                   bool ced = false, int next_rows = 0);
+  void prefill_batch_init(const int* slots, int n_slots);
+  const SampleOut& prefill_batch_step(const Batch& b);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.

@@ -11,6 +11,11 @@ namespace model::detail {
 
 constexpr int kSpecLayer0 = 37;   // main_hidden: the inputs of layers 37, 38, 39
 constexpr int kSpecPfRows = 256;  // a prefill chunk's last rows that enter the draft's windows (every slot)
+// Consensus PLD v13 dual-window GPU lookback capacities (per logical slot: 16K ring + 4K prompt prefix = 20K tokens).
+constexpr int kPldHistCap = 16384;
+constexpr int kPldHistMask13 = kPldHistCap - 1;
+constexpr int kPldHistMask12 = 8191;
+constexpr int kPldPrefixCap = 4096;
 // the draft module's windows as sessions keep them (state.cu): 3 rings of 256 slots of KV and scales
 constexpr size_t kSpecSlot = (size_t)kHead + kHead / 32;
 constexpr size_t kSpecSnapBytes = (size_t)dspark::kBlocks * 128 * kSpecSlot;     // positions [pos - 128, pos)
@@ -48,6 +53,14 @@ struct Spec {
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
   int* pstab = nullptr;  // device [kMaxSess][ops::kDrafts]: the passes' slot tables, by the entries on
   unsigned* mism = nullptr;  // device: --bgraph-check's count of words a pass's drafts differ from draft()'s
+  // Batched accept (DSGB10_BATCH_ACC): compacted accepted rows + 8/16-row chunk buffers
+  int *ab_src = nullptr, *ab_pos = nullptr, *ab_slot = nullptr;
+  int *ab_csrc = nullptr, *ab_cpos = nullptr, *ab_cslot = nullptr, *ab_meta = nullptr;
+  // Early verified token publication (DSGB10_VERIFIED_PUBLISH): pinned [kOutSlots], stride 64B (16 u32s)
+  struct alignas(64) VerSeq {
+    uint32_t v;
+  };
+  VerSeq* ver_seq_h = nullptr;
   // Copy drafts (DSGB10_COPY, ops.h CopyWin; the batch graph only, and only when on at its capture): an entry's
   // rows may then pass kSessTok, so its final rows go to the draft module's windows dspark::kMaxAcc at a time (acc:
   // each entry's accept under its if, its last kMaxAcc final rows; clp: the loop over the ones before them), and a
@@ -65,7 +78,46 @@ struct Spec {
   uint16_t* pf_mh = nullptr;
   int* pf_acc = nullptr;    // device [pf_groups][2]: count, pos0
   int* pf_acc_h = nullptr;  // pinned staging
+  // Consensus PLD (DSGB10_PLD, MIT-adapted from DeepSeek-V4.1-Flash-1214-Thor-TP4): extends one-session
+  // drafts past DSpark's 5..7 tokens up to 15 (R=1..16) with split accept (dspark::kMaxAcc == 8); in v13
+  // (DSGB10_PLD=13) and batch GPU PLD (DSGB10_PLD_BATCH=1) adds dual-window 20K lookback (4K prefix + 16K ring),
+  // T>0 sampled unlock, depth-0 copy splice + DSpark tail-fill, and per-session batch GPU PLD.
+  int* pld_tok = nullptr;           // device [kDecodeRows]: combined drafts (DSpark + PLD, solo)
+  float* pld_surv = nullptr;        // device [kDecodeRows]: combined survival (solo)
+  int* pld_btok = nullptr;          // device [ops::kMaxSess * kDecodeRows]: batch combined drafts
+  float* pld_bsurv = nullptr;       // device [ops::kMaxSess * kDecodeRows]: batch combined survival
+  int* acc1_cnt = nullptr;          // device [1]: first accept chunk count (<= kMaxAcc)
+  int* acc1_pos = nullptr;          // device [1]: first accept chunk pos0
+  int* acc2_cnt = nullptr;          // device [1]: second accept chunk count (when count > kMaxAcc)
+  int* acc2_pos = nullptr;          // device [1]: second accept chunk pos0
+  int pld_slots = 0;                // allocated slot count (1..kMaxSlots)
+  int* pld_hist = nullptr;          // device [pld_slots * kPldHistCap]: per-slot GPU ring of accepted tokens
+  int* pld_lo = nullptr;            // device [pld_slots]: earliest valid position in pld_hist per slot
+  int* pld_prefix = nullptr;        // device [pld_slots * kPldPrefixCap]: per-slot prompt prefix [0..pld_prefix_len)
+  int* pld_prefix_len = nullptr;    // device [pld_slots]: valid token count in pld_prefix per slot
+  int* pld_unit_to_slot = nullptr;  // device [kMaxUnits]: physical unit -> logical slot map
+  int* pld_stage_h = nullptr;       // pinned [pld_slots * (kPldHistCap + 1)]: host staging for ring + lo
+  int* pld_prefix_stage_h = nullptr;  // pinned [pld_slots * (kPldPrefixCap + 1)]: host staging for prefix + len
   ~Spec();
 };
+
+// Direct GPU test hooks for Phase 4A Agentic PLD v13 & Batch PLD verification (phase4a_agent_pld_test.cu).
+void test_pld_record(const ops::StepIn* in_d, const ops::SpecState* ss_d, int* pld_hist_d, int* pld_lo_d,
+                     const int* unit_to_slot_d, int nslots, int pld_mode, cudaStream_t s);
+void test_pld_ext(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* drafts_d, const float* surv_d,
+                  int draft_rows, int dynL, int* ctok_d, float* csurv_d, int cap, const int* pld_hist_d,
+                  const int* pld_lo_d, const int* pld_prefix_d, const int* pld_prefix_len_d,
+                  const int* unit_to_slot_d, int nslots, int pld_mode, float pld_thresh, int allow_samp,
+                  cudaStream_t s);
+void test_pld_next(const ops::StepIn* in_d, ops::SpecState* ss_d, const int* drafts_d, const float* surv_d,
+                   ops::SampleOut* outs_d, int ext_cap, float ext_thresh, int draft_rows, int dynL, int allow_samp,
+                   int pld_v13, cudaStream_t s);
+void test_pld_record_batch(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* row0_d, int* pld_hist_d,
+                           int* pld_lo_d, const int* unit_to_slot_d, int nslots, int nbents, cudaStream_t s);
+void test_pld_ext_batch(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* tok0_d, int tok_stride,
+                        const float* surv0_d, int surv_stride, int draft_rows_b, int* btok_d, float* bsurv_d,
+                        const int* pld_hist_d, const int* pld_lo_d, const int* pld_prefix_d,
+                        const int* pld_prefix_len_d, const int* unit_to_slot_d, int nslots, int nbents, int pld_mode,
+                        float pld_thresh, int allow_samp, cudaStream_t s);
 
 }  // namespace model::detail

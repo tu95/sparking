@@ -24,18 +24,16 @@ class WeightFile;
 namespace dspark {
 
 inline constexpr int kBlocks = 3;   // mtp.0 .. mtp.2
-inline constexpr int kDraft = 7;    // block rows a pass can run AT MOST (buffers, ids [8], conf [16], a session's 8 rows)
-// blk7: the rows a pass really runs are set at start: draft_rows() for one-session draft() (DSGB10_DRAFT_MAX),
-// draft_rows_batch() for the batch passes (DSGB10_DRAFT_MAXB); both default to kDraftModel, the checkpoint's
-// dspark_block_size (5 = the behaviour before this change), and may go up to kDraft: the block then holds more
-// noise rows than the drafter was trained with (every draft is verified, so only the speed can change).
+inline constexpr int kDraft = 28;   // block rows a pass can run AT MOST (buffers, ids [32], conf [64])
+inline constexpr int kIdsStride = 32;
+inline constexpr int kConfStride = 64;
 inline constexpr int kDraftModel = 5;
 int draft_rows();        // 5..kDraft
 int draft_rows_batch();  // 5..kDraft
-inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
-inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
+inline int batch_ents() { const int d = draft_rows_batch(); return d > 16 ? 1 : 16 / d; }  // entries of a narrow pass (<=16 rows)
+inline int batch_rows() { const int d = draft_rows_batch(); return d > 16 ? 16 : batch_ents() * d; }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 64;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64)
+inline constexpr int kMaxHidden = 256;  // rows of a main_hidden buffer, at most: a batch spec step's (wide256)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
@@ -70,10 +68,15 @@ struct BlockW {
   // their 9 collectives.
   const float *attn_fn_all = nullptr, *ffn_fn_all = nullptr;
   const uint8_t* gate_all = nullptr;
+  // Optional drafter-only quantized copies (DSGB10_DRAFT_FP4): target model stays 100% untouched.
+  const uint8_t *wq_b_fp4 = nullptr, *wq_b_fp4_s = nullptr;
+  const uint8_t *wo_b_fp4 = nullptr, *wo_b_fp4_s = nullptr;
+  const uint8_t *gate_fp8 = nullptr, *gate_fp8_s = nullptr;
 };
 struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj_fp4 = nullptr, *main_proj_fp4_s = nullptr;  // optional MXFP4 L3 (DSGB10_DRAFT_FP4=2)
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
@@ -148,13 +151,25 @@ struct NoiseSamp {
 };
 inline constexpr int32_t kNoiseGumbel = 1 << 30;
 struct CoupleTd {
-  float inv[7];  // 1 / Td per depth (kDraft entries)
+  float inv[kDraft];  // 1 / Td per depth (kDraft entries)
 };
 
 // A rank's argmax candidate over its vocab slice (id: the global token id).
 struct Cand {
   float v;
   int id;
+};
+// Top-2 distinct (score, id) candidates across all 4 ranks (16 bytes = 1 uint4, 16-byte aligned).
+struct alignas(16) Cand2 {
+  float v1, v2;
+  int id1, id2;
+};
+// Conditional exact-Gumbel top-2 / top-8 draft switcher (DSGB10_TOP2): evaluates shared Gumbel noise ONLY on top candidates.
+// Draft-only (every draft is verified by the exact target sampler -> 100% target-lossless).
+struct Top2Cfg {
+  int on = 0;
+  float a_p95 = 1.6f, b_p95 = 0.8f, dmax_p95 = 2.0f;
+  float a_p10 = 1.3f, b_p10 = 0.2f, dmax_p10 = 3.0f;
 };
 // Several matrices gathered in one collective: every rank's rows of src (width bytes each) side by side in rank
 // order, dst + r * dst_ld + q * width <- rank q's src + r * src_ld (bytes; rows of the same r on every rank).
@@ -175,6 +190,11 @@ class Comm {
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
+  // Optional fused all_reduce + hc_post (bit-identical to all_reduce + attn::hc_post); returns false if unsupported.
+  virtual bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post,
+                             const float* comb, uint16_t* dst, cudaStream_t s) {
+    return false;
+  }
   // dst = the largest candidate over the ranks (ties: the lowest id)
   virtual void argmax(const Cand* src, Cand* dst, cudaStream_t s) = 0;
   // The same for `rows` candidates at once (dst[r] from src[r] of every rank, rows independent; a batch pass's
@@ -182,6 +202,10 @@ class Comm {
   virtual void argmax_rows(const Cand* src, Cand* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax(src + r, dst + r, s);
   }
+  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s, Cand2* raw4 = nullptr) {
+    argmax2_rows(src, dst, 1, s, raw4);
+  }
+  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s, Cand2* raw4 = nullptr) = 0;
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
   // kernels launched on s so far have ended, while the pass's collectives and mHC fronts leave DRAM idle. It writes
@@ -259,6 +283,10 @@ class Draft {
   // draft()'s (a batch step's entry k: batch_start() + k, which draft_batch() reads).
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
               const int* row0 = nullptr, int* start_out = nullptr);
+  // Batched accept (DSGB10_BATCH_ACC): compacts up to max_rows (8 or 16) accepted positions across all batch sessions
+  // into 1 main_proj + 1 wkv pass instead of per-session sequential If-node accepts.
+  void accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,
+                    int max_rows, cudaStream_t s);
   // The draft after the anchor p: *token (the token at p + 1) and four noise tokens at positions p + 1 .. p + 5
   // through the blocks and the head; then tokens() holds d1..d5, greedy drafts for positions p + 2 .. p + 6.
   // `slot` as accept()'s (kDraft entries, all the anchor's session's).
@@ -289,8 +317,8 @@ class Draft {
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
   const int* batch_ids(int k) const;             // [6]
   const int* batch_tokens(int k) const { return batch_ids(k) + 1; }
-  const float* batch_confidence(int k) const;    // [5]
-  const float* batch_survival(int k) const { return batch_confidence(k) + 8; }
+  const float* batch_confidence(int k) const;    // [kDraft]
+  const float* batch_survival(int k) const { return batch_confidence(k) + (kConfStride / 2); }
   // Weights::head_coded from now on (the runner's head coded in place after the module was made); before any
   // draft() a graph captures.
   void set_head_coded(const uint8_t* hc) { w_.head_coded = hc; }
@@ -304,6 +332,12 @@ class Draft {
   // step's sessions' sampling (entry k's at samp[k]; draft() reads samp[0]), td [kDraft] the drafter temperature
   // factor per depth (> 0). Never called: the passes are today's (no kernel reads samp).
   void set_couple(const NoiseSamp* samp, const float* td);
+  // Draft-only top-8 (4 ranks x top-2) Gumbel draft switcher (DSGB10_TOP2, default off).
+  void set_top2(const NoiseSamp* samp, Top2Cfg cfg);
+  // DDTree (Phase 4B): expose Top-2 Markov candidates (gcand2) and optional 1-call depth-2 child for alt depth-1.
+  void enable_ddtree(bool d2child = false);
+  const Cand2* top2() const;
+  const Cand* d2child() const;
   const float* cf_raw() const { return cf_w_ ? cf_raw_ : nullptr; }  // device [16]: the MLP's inputs of the last draft()
 
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"; ProbeOut): enable_probe() once, before any capture
@@ -317,8 +351,8 @@ class Draft {
   // Results on the device, valid once draft()'s work is done; the same bits on every rank.
   const int* ids() const { return ids_; }              // [6]: the input token, then d1..d5
   const int* tokens() const { return ids_ + 1; }       // [5]: d1..d5
-  const float* confidence() const { return conf_; }    // [5]: logit of P(d_j accepted | d_1 .. d_j-1 were)
-  const float* survival() const { return conf_ + 8; }  // [5]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
+  const float* confidence() const { return conf_; }    // [kDraft]: logit of P(d_j accepted | d_1 .. d_j-1 were)
+  const float* survival() const { return conf_ + (kConfStride / 2); }  // [kDraft]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
   const float* logits() const;                         // [5][32320]: this rank's slice of the biased logits
   attn::Window window(int b) const;  // block b's window KV in the current slot (ring slot = position & 255)
 
@@ -332,7 +366,7 @@ class Draft {
   // mix() over a batch pass's rows, in the batch buffers (hc_project's rows per CTA group and hc_mix's CTA per
   // row keep every row's arithmetic its own)
   void draft_batch_wide(const BatchPass& p, cudaStream_t s);        // wide64: more than kBatchEnts entries
-  void draft_batch_head(const BatchPass& p, int R, cudaStream_t s);  // a pass's head, Markov chains, confidence
+  void draft_batch_head(const BatchPass& p, int R, cudaStream_t s, int j0 = 0, int j1 = -1, bool compact_in = false);  // a pass's head, Markov chains, confidence
   void bmix(const uint16_t* x, int rows, const float* fn, const float* fn_all, const float* scale, const float* base,
             const uint16_t* norm, cudaStream_t s);
   attn::Window win(int b, const int* slot) const;  // the current slot's, or through a step's table
@@ -349,6 +383,9 @@ class Draft {
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
   CoupleTd cpl_td_{};
+  const NoiseSamp* top2_samp_ = nullptr;
+  Top2Cfg top2_cfg_{};
+  bool ddtree_on_ = false, ddtree_d2child_ = false;
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;
   float cf_tail_[2] = {1.f, 0.f};  // blk7 (DSGB10_CF_TAIL): the gate's logit of drafts past the MLP's depths, A c + B
@@ -356,5 +393,22 @@ class Draft {
   int* ids_;
   float* conf_;
 };
+
+// Direct test entry points for Phase 3B zero-spill Markov batch verification (0-ULP parity vs markov_kernel).
+void run_markov_legacy_batch_fp8(int j, int n_ents, const int* ids, const Cand* gcand, const uint16_t* membed,
+                                 const uint8_t* mhead, const uint8_t* mscale, const float* logits, float* dl,
+                                 uint16_t* emb, Cand* cta, Cand* cand, unsigned* counter, int vbase, const int* ent,
+                                 const NoiseSamp* nz, const int* start, CoupleTd ctd, int vrows, cudaStream_t s);
+void run_markov_fixed_batch_fp8(int j, int Q, const int* ids, const Cand* gcand, const uint16_t* membed,
+                                const uint8_t* mhead, const uint8_t* mscale, const float* logits, float* dl,
+                                uint16_t* emb, Cand* cta, Cand* cand, unsigned* counter, int vbase, const int* ent,
+                                const NoiseSamp* nz, const int* start, CoupleTd ctd, int vrows, cudaStream_t s);
+void run_markov_fixed_top2_batch_fp8(int j, int Q, const int* ids, const Cand2* gcand, const Cand2* graw4,
+                                     const uint16_t* membed, const uint8_t* mhead, const uint8_t* mscale,
+                                     const float* logits, float* dl, uint16_t* emb, Cand2* cta, Cand2* cand,
+                                     unsigned* counter, int vbase, const int* ent, const NoiseSamp* nz,
+                                     const int* start, CoupleTd ctd, const NoiseSamp* t2_nz, Top2Cfg t2, int vrows,
+                                     cudaStream_t s);
+int head4_max_r_cfg();
 
 }  // namespace dspark

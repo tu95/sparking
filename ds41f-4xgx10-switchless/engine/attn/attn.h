@@ -30,6 +30,17 @@ inline constexpr float kHcEps = 1e-6f;
 // compressed=true: theta 1.6e5 with YaRN (factor 16, original 65536, beta 32/1), every ratio>0 layer.
 void rope_table_build(float2* table, int max_pos, bool compressed, cudaStream_t s);
 
+// ---- DDTree (Phase 4B): BFS-ordered micro-tree verification metadata (R <= 6) -------------------
+// Device-readable inside CUDA Graphs without extra graph captures. on == 0 is the linear fast path.
+struct TreeMeta {
+  uint8_t on;              // 0 = linear fast path, 1 = BFS-ordered micro-tree (R <= 6)
+  uint8_t pad_[7];         // explicit 8-byte alignment padding (sizeof(TreeMeta) == 88)
+  int8_t parent[8];        // parent[0] = -1; for r >= 1, 0 <= parent[r] < r
+  int8_t depth[8];         // depth[0] = 0, depth[r] = depth[parent[r]] + 1; BFS non-decreasing
+  int8_t anc_node[8][8];   // anc_node[r][d] = unique node index in [0..r] of r's ancestor at depth d (0 <= d <= depth[r])
+};
+static_assert(sizeof(TreeMeta) == 88 && sizeof(TreeMeta) % 8 == 0, "TreeMeta layout");
+
 // ---- state --------------------------------------------------------------------------------------
 // Session slots (batching, docs/batching.md): a state struct can stand for an array of sessions' states,
 // slot s at its pointers + s * stride (bytes, multiples of 16; CompressorCarry: floats, multiples of 4;
@@ -50,6 +61,7 @@ struct Compressed {      // a kv-source layer's compressed KV: entry j stands fo
   int cap;
   const int* slot = nullptr;  // session slots (above)
   size_t kv_stride = 0, sc_stride = 0;
+  int scratch_base = 0;  // optional DDTree absolute scratch entry base (0 -> cap)
 };
 struct IndexKeys {       // the indexer keys of the same entries
   uint8_t* k;            // [cap][64] e2m1 pairs, words transposed 4x4 (attn_common.cuh fp4x128_byte)
@@ -57,11 +69,16 @@ struct IndexKeys {       // the indexer keys of the same entries
   int cap;
   const int* slot = nullptr;  // session slots (above); the indexer's sessions are this table's
   size_t k_stride = 0, sc_stride = 0;  // whole entries apart: k_stride = 16 * sc_stride
+  uint8_t* max_ksc = nullptr;  // optional Higham CSA2 per-64-key-page max ue8m0 scale ([ceil(cap/64)], 255 = uncertified)
+  size_t max_ksc_stride = 0;   // page bytes between session slots when slot != nullptr
+  int scratch_base = 0;  // optional DDTree absolute scratch entry base (0 -> cap)
 };
 
 // ---- q / kv preparation -------------------------------------------------------------------------
 // RMSNorm(1280) of wq_a's output: qr = q_norm(qa). bf16 in and out.
 void q_norm(const uint16_t* qa, const uint16_t* w, uint16_t* qr, int rows, cudaStream_t s);
+// Fused q_norm + act_quant (bit-exact with q_norm followed by dsk::act_quant; zero qr DRAM traffic).
+void q_norm_act_quant(const uint16_t* qa, const uint16_t* w, uint8_t* qq, uint8_t* qs, int rows, cudaStream_t s);
 // RoPE on the last 64 dims of each of `heads` heads of width `dim`, in place (bf16), at pos[row].
 // The attention kernels fuse this; it is exposed for tests and for the DSpark path.
 void rope_rows(uint16_t* x, int rows, int heads, int dim, const int* pos, const float2* table,
@@ -70,7 +87,8 @@ void rope_rows(uint16_t* x, int rows, int heads, int dim, const int* pos, const 
 // power-of-two scale -> ring slot pos & (kRing-1). Optionally also returns the dequantised bf16.
 // nrows (device, optional): rows r >= *nrows write nothing (wide64: a bucket's pad rows).
 void kv_write(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
-              Window win, uint16_t* kv_out_or_null, int rows, cudaStream_t s, const int* nrows = nullptr);
+              Window win, uint16_t* kv_out_or_null, int rows, cudaStream_t s, const int* nrows = nullptr,
+              const TreeMeta* tree = nullptr);
 
 // y[r][n] = x[r] . W[n] for bf16 x [rows][K] and bf16 W [N][K] (rows n < N0 from W0 into y0 [rows][N0],
 // the rest from W1 into y1 [rows][N-N0]), fp32 out; round_bf16 rounds to bf16 values (a bf16 F.linear).
@@ -91,6 +109,8 @@ struct CompressorCarry {     // ratio 2: the last 16 positions' projections, slo
   float* score;              // [16][512] each
   const int* slot = nullptr;  // session slots (above), stride in floats (kv and score alike)
   size_t stride = 0;
+  float* tree_kv = nullptr;     // optional DDTree per-row staging [8][512] (avoids sibling carry races)
+  float* tree_score = nullptr;  // optional DDTree per-row staging [8][512]
 };
 // Projections of `rows` consecutive positions: kv (and score for ratio 2) in fp32, [rows][512] each.
 // For ratio 1, kv holds the bf16-rounded projection (model.py runs that one in bf16).
@@ -105,7 +125,7 @@ void compressor_project(const uint16_t* x, const CompressorWeights& w, float* kv
 void compressor_emit(const float* kv, const float* score, const int* pos, int rows, const CompressorWeights& w,
                      CompressorCarry carry, const float2* table, Compressed ckv, IndexKeys ik,
                      uint16_t* debug_latent, int debug_base, cudaStream_t s, const int* nrows = nullptr,
-                     int row_base = 0);
+                     int row_base = 0, const TreeMeta* tree = nullptr);
 
 // ---- indexer ------------------------------------------------------------------------------------
 // Full layers (2, 8, 14, 20) score every compressed position a row can see; layer 20 also picks the
@@ -145,6 +165,11 @@ void index_score(const IndexQ& q, const int* pos, int rows, int ratio, IndexKeys
 // From a scan's keys: positions. From block maxima (pool = true): block indices.
 void index_topk(const uint16_t* keys, int keys_stride, const int* pos, int rows, int ratio, const IndexScan& scan,
                 int max_scan, bool pool, int kmax, int* out_pos, uint16_t* out_key, int out_stride, cudaStream_t s);
+// Same selection given precomputed per-row 2048-bin histograms gh ([rows][2048], zeroed in place) and
+// optional 8-key block maxima bkeys ([rows][bkeys_stride]); gathers candidates in smem via block-max filter.
+void index_topk_from_hist(const uint16_t* keys, int keys_stride, const uint16_t* bkeys, int bkeys_stride, uint32_t* gh,
+                          const int* pos, int rows, int ratio, const IndexScan& scan, int max_scan, bool pool,
+                          int kmax, int* out_pos, uint16_t* out_key, int out_stride, cudaStream_t s);
 // The same selection over gathered candidates: cand_pos/cand_key [rows][n] (each part's list in rank
 // order, so positions ascend), e.g. 4 ranks x 512 positions or 4 x 2048 pool blocks.
 void index_merge(const int* cand_pos, const uint16_t* cand_key, int n, int rows, int kmax, int* out_pos,
@@ -173,7 +198,8 @@ struct WinBounds {
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, uint8_t* out_q = nullptr,
+                 uint8_t* out_s = nullptr, int ratio = 0, int elide_flags = 0, const TreeMeta* tree = nullptr);
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are
@@ -196,6 +222,9 @@ void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_
 // pdl: a PDL launch (the decode path; the layer runner fuses this with the sublayer's all-reduce).
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
              cudaStream_t s, bool pdl = false);
+// Fused hc_post + hc_pre(norm_w=nullptr): writes both stream y [rows][4][5120] and collapsed y_raw [rows][5120] in one vectorized pass (bit-identical).
+void hc_post_pre(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, const float* pre,
+                 int rows, uint16_t* y, uint16_t* y_raw, cudaStream_t s, bool pdl = false);
 
 // ---- the fused decode path ----------------------------------------------------------------------
 // A decode or verify step (rows <= kMaxDecodeRows) in few launches, each bit-identical to the kernels above
@@ -258,6 +287,7 @@ struct DecodePrep {
   const uint16_t* x = nullptr;  // [rows][5120], the normed sublayer input
   const uint16_t* wproj = nullptr;
   float* wp = nullptr;  // [rows][32]
+  const TreeMeta* tree = nullptr;  // optional DDTree metadata
 };
 void decode_prep(const DecodePrep& a, int rows, bool pdl, cudaStream_t s);
 // DSpark's window writes of newly accepted positions into up to 4 windows at once: rows [0, *count) of each
@@ -298,14 +328,26 @@ void index_fused(const uint16_t* iq_pre, const float* wproj, const int* pos, con
 // zero before and left zero. cand: the most candidates a selection gathers in shared memory (-1: all it has
 // room for).
 size_t index_dense_scratch();
+// Recompute Higham CSA2 per-64-key-page max ue8m0 scale side array `ik.max_ksc` over entries [entry_begin, entry_end)
+// (single slot: ik.slot must be nullptr; incomplete tail page is written as 255 conservative sentinel).
+// Call after bulk prefill (`dsk::compressor_emit_p`) or KV restore (`state_load`).
+void index_recompute_max_ksc(IndexKeys ik, int entry_begin, int entry_end, cudaStream_t s);
+struct IndexCsa2Stats {
+  uint64_t pages_checked;
+  uint64_t pages_pruned;
+};
+void index_csa2_stats_reset(cudaStream_t s);
+IndexCsa2Stats index_csa2_stats_read(cudaStream_t s);
 void index_dense(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows, int ratio,
                  IndexKeys ik, int max_scan, uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride,
-                 IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1);
+                 IndexSel top, IndexSel pool, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1,
+                 const TreeMeta* tree = nullptr);
 // index_fused of a block-list scan (layer 20's pool: each row's nblocks blocks of 8, nblocks * 8 <= 32768)
 // on index_dense's grid, the same outputs bit for bit: a row's blocks are its own, so a row group is one row.
 void index_dense_blocks(const uint16_t* iq_pre, const float* wproj, const int* pos, const float2* table, int rows,
                         int ratio, IndexKeys ik, const int* blocks, int nblocks, uint16_t* keys, int keys_stride,
-                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1);
+                        IndexSel top, uint32_t* scratch, bool pdl, cudaStream_t s, int cand = -1,
+                        const TreeMeta* tree = nullptr);
 // index_merge of the gathered candidates, and of the gathered pool candidates when pool.pos is given, in
 // one launch.
 void index_merge2(int rows, const int* cand_pos, const uint16_t* cand_key, int n, IndexSel top, const int* pcand_pos,

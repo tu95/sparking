@@ -33,7 +33,17 @@ pub struct MockConfig {
 type Sessions = Arc<Mutex<HashMap<u64, Vec<u32>>>>;
 
 pub async fn run(cfg: MockConfig) -> std::io::Result<()> {
-    let _ = std::fs::remove_file(&cfg.socket);
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg.socket) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            let _ = std::fs::remove_file(&cfg.socket);
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to remove non-socket file at {}", cfg.socket.display()),
+            ));
+        }
+    }
     let listener = UnixListener::bind(&cfg.socket)?;
     {
         use std::os::unix::fs::PermissionsExt;

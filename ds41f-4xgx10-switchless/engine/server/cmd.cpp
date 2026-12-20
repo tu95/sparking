@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include "common/check.h"
+#include "model/batch_cost.h"
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
@@ -38,6 +39,13 @@ bool copy_init(model::Model& m, int slot, int pos0, int32_t token, CopySrc& s) {
   g_corpus[slot].set(h.data(), pos0);
   s.init(&g_corpus[slot], h.data(), pos0, token, g_pred[slot]);
   return true;
+}
+bool engram_pf_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("DSGB10_ENGRAM_PREFETCH");
+    return v && *v && std::atoi(v) != 0;
+  }();
+  return on;
 }
 }  // namespace
 
@@ -109,21 +117,15 @@ void apply_ops(model::Model& m, const Cmd& c) {
   for (int i = 0; i < c.n_ops; ++i) apply_state(m, c.ops[i]);
 }
 
+// 2-hop pipelined broadcast from rank 0 (0 -> {1->2, 3}): zero copies, 3x less wire traffic than allgather_host.
 Cmd bcast(comm::Ring& ring, const Cmd& mine) {
-  Cmd all[4];
-  ring.allgather_host(&mine, all, sizeof(Cmd));
-  return all[0];
+  Cmd out = mine;
+  ring.bcast_host(&out, sizeof(Cmd));
+  return out;
 }
 
-void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank) {
-  constexpr size_t kPiece = 65536;  // allgather_host's limit
-  std::vector<uint8_t> all(4 * kPiece), mine(kPiece);
-  for (size_t off = 0; off < nbytes; off += kPiece) {
-    const size_t n = std::min(kPiece, nbytes - off);
-    if (rank == 0) std::memcpy(mine.data(), static_cast<uint8_t*>(data) + off, n);
-    ring.allgather_host(mine.data(), all.data(), n);
-    if (rank != 0) std::memcpy(static_cast<uint8_t*>(data) + off, all.data(), n);
-  }
+void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int /*rank*/) {
+  ring.bcast_host(data, nbytes);
 }
 
 model::Ctl to_ctl(const Cmd& c) {
@@ -141,8 +143,7 @@ model::Ctl to_ctl(const Cmd& c) {
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   const uint64_t n =
-      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0);
-  if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next);
+      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0, c.next);
   return n;
 }
 
@@ -203,11 +204,25 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     return e;
   }
   SpecRate rate{c.spec_tok, c.spec_ms};
+  static const int solo_net = std::getenv("DSGB10_SOLO_NET") ? std::atoi(std::getenv("DSGB10_SOLO_NET")) : 0;
+  static const float solo_lam_scale =
+      std::getenv("DSGB10_SOLO_LAMBDA_SCALE") ? (float)std::atof(std::getenv("DSGB10_SOLO_LAMBDA_SCALE")) : 0.95f;
+  static const float relax_thresh_early = [] {
+    const char* v = getenv("DSGB10_RELAX_THRESH");
+    return v ? (float)atof(v) : -1.f;
+  }();
+  const bool rgate_early = relax_thresh_early >= 0.f && !(c.sp.temperature > 0.f);
+  Cmd c_eff = c;
+  if (!rgate_early && solo_net > 0 && c_eff.spec_gate == model::ops::kGateThresh && c_eff.spec_thresh < 0) {
+    c_eff.spec_gate = solo_net == 1 ? model::ops::kGateNet
+                      : solo_net == 2 ? model::ops::kGateRatio
+                                      : model::ops::kGateMarginal;
+  }
   model::SpecCfg cfg;
-  cfg.max_drafts = c.spec_drafts;
+  cfg.max_drafts = c_eff.spec_drafts;
   cfg.pos_end = pos_end;
-  cfg.gate = c.spec_gate;
-  std::copy(c.spec_row_ms, c.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
+  cfg.gate = c_eff.spec_gate;
+  std::copy(c_eff.spec_row_ms, c_eff.spec_row_ms + model::ops::kDrafts + 1, cfg.step_ms);
   // c1fast: DSGB10_RELAX_THRESH=T: a greedy one-session decode verifies drafts while survival >= T (fixed), the gate
   // that pairs with DSGB10_RELAX's relaxed accept (sample.cu); sampled requests and batch steps keep the default gate
   static const float relax_thresh = [] {
@@ -218,7 +233,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
-  auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
+  auto gate_of = [&] {
+    if (rgate) return relax_thresh;
+    const float sc = c_eff.spec_gate == model::ops::kGateNet ? solo_lam_scale : cf_alpha;
+    return rate.thresh(c_eff) * sc;
+  };
   auto verify = [&](int bound) {
     cfg.thresh = gate_of();
     e.gate(cfg.thresh);
@@ -249,13 +268,34 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   int launched = 1, prev_rows = 1;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
-  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kD), ++launched;
+  // Note on early verified publish: solo S=1 (spec_loop) executes spec_graph (model/spec.cu), which publishes
+  // SampleOut::seq directly in k_spec_next with no separate ver_seq_h signal; early verified streaming runs in
+  // spec_batch_loop (spec_batch_graph) below.
+  auto prefetch_draft_tail = [&](const model::SampleOut& o) {
+    if (!engram_pf_enabled()) return;
+    // Non-blocking Engram RowCache warm for DSpark predicted draft tail beyond gated next_rows.
+    // Runs immediately after engram_late() updated hist[.. next_pos0 + next_rows - 1], with zero duplicate keys.
+    const int cap = std::min(kD, dspark::draft_rows());
+    if (o.next_rows < 1 || o.next_rows > cap || o.next_pos0 < 0 || o.next_pos0 + o.next_rows >= c.limit) return;
+    int32_t pf_tok[kD];
+    int pn = 0;
+    for (int j = o.next_rows - 1; j < cap && o.next_pos0 + o.next_rows + pn < c.limit; ++j) {
+      const int32_t dt = o.drafts[j];
+      if (dt < 0 || dt >= model::kVocab) break;
+      pf_tok[pn++] = dt;
+    }
+    if (pn > 0) m.engram_prefetch_tokens(m.slot(), o.next_pos0 + o.next_rows, pf_tok, pn);
+  };
+  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + (model::kDecodeRows - 1)), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
-    if (i + 1 < launched) m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
+    if (i + 1 < launched) {
+      m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
+      prefetch_draft_tail(o);
+    }
     if (mhf) {  // stack4: the step's rows of main_hidden
       const int32_t hd[4] = {i, o.pos0, o.step_rows, o.rows};
       std::fwrite(hd, 4, 4, mhf);
@@ -303,12 +343,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + dspark::draft_rows()));  // blk7: the block's rows
     if (i > 0) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
-      ++e.rows_hist[std::min(o.step_rows - 1, kD)];
+      ++e.rows_hist[std::clamp(o.step_rows - 1, 0, model::kDecodeRows - 1)];
     }
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       e.gpu_ms[prev_rows] += m.gpu_ms(first + i - 1), ++e.gpu_n[prev_rows];
     prev_rows = o.step_rows;
-    rate.add(c, o.rows, o.step_rows);
+    rate.add(c_eff, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     // the tokens it emits, until a stop
     bool stop = false;
@@ -370,10 +410,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     if (i + 1 == launched) {  // not queued ahead: the rows are known now
       verify(o.next_pos0 + o.next_rows - 1), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
+      prefetch_draft_tail(o);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
     if (c.ahead && !sw_wait && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
-      verify(o.next_pos0 + o.next_rows + kD), ++launched;
+      verify(o.next_pos0 + o.next_rows + (model::kDecodeRows - 1)), ++launched;
     g_t_launch.push_back(now_s());
   }
 }
@@ -431,7 +472,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     tot.fed = cc.pos0 - c.pos0 + e.fed, tot.last = e.last, tot.why = e.why;
     tot.written = std::max(tot.written, e.written);
     tot.vsteps += e.vsteps, tot.verified += e.verified, tot.accepted += e.accepted;
-    for (int r = 0; r <= model::ops::kDrafts; ++r) tot.rows_hist[r] += e.rows_hist[r];
+    for (int r = 0; r < model::kDecodeRows; ++r) tot.rows_hist[r] += e.rows_hist[r];
     for (int r = 0; r <= model::kMaxRows; ++r) tot.gpu_ms[r] += e.gpu_ms[r], tot.gpu_n[r] += e.gpu_n[r];
     if (e.gate_n) {
       tot.gate_min = tot.gate_n ? std::min(tot.gate_min, e.gate_min) : e.gate_min;
@@ -718,7 +759,8 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
-                                       const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo) {
+                                       const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo,
+                                       const OnBatchEarly& on_early) {
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -793,6 +835,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     bool copy = false;                     // copy drafts: it carries windows
     int rows[model::ops::kMaxSess] = {};   // each entry's rows as the host laid them out (0: not laid out)
     int ncopy[model::ops::kMaxSess] = {};  // of them, drafts from a copy window
+    int launch_S = 0;                      // active session count at launch (for BATCH_ALLOC_V7 EMA)
+    bool ema_eligible = false;
   };
   std::deque<Step> q;  // launched, not yet waited for: the one running, then the one queued behind it
   auto on_now = [&](int k) { return live[k] && !(ending[k] && pend[k]); };
@@ -836,36 +880,101 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // by their count; the first step given (one row per entry), the others verify steps (the rows the step
   // before chose), bound by their rows' last position at most: queued ahead, every draft of the step
   // before accepted and kD more rows after them.
+  // Persist deterministic aggregate rate estimates across resumes (keyed by active session count S).
+  // Updated identically on all 4 ranks from deterministic step counts and model::kBatchCostUsV7.
+  static double g_btok[model::ops::kMaxSess + 1] = {};
+  static double g_bms[model::ops::kMaxSess + 1] = {};
   auto launch = [&](bool given, bool ahead) {
     model::SpecBatch b;
     Step s;
-    int S = 0, bound = 0, lim = INT32_MAX;
-    for (int k = 0; k < n; ++k)
-      if (on_now(k)) ++S;
+    int S = 0, act_live = 0, bound = 0, lim = INT32_MAX;
+    for (int k = 0; k < n; ++k) {
+      if (on_now(k)) {
+        ++S;
+        if (!ending[k]) ++act_live;
+      }
+    }
+    // BATCH_ALLOC_V7 (DSGB10_BATCH_ALLOC=7, default 0 / legacy for A/B): unified nonlinear S=2..16 & Wide64 allocator.
+    static const bool alloc_v7 = [] {
+      if (const char* v = getenv("DSGB10_BATCH_ALLOC"); v && *v) return atoi(v) == 7;
+      if (const char* v = getenv("DSGB10_BATCH_ALLOC_V7"); v && *v) return atoi(v) != 0;
+      return false;
+    }();
     // night T2/T4 (DSGB10_BUDGET=1): every entry may draft up to the rows left after one per entry, and the
     // device's gate keeps the step within kMaxRows by survival across the entries (lossless)
-    static const bool budget = getenv("DSGB10_BUDGET") && atoi(getenv("DSGB10_BUDGET")) > 0;
+    static const bool budget = [] {
+      if (const char* v = getenv("DSGB10_BUDGET"); v && *v) return atoi(v) > 0;
+      return alloc_v7;
+    }();
     // wide64: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
     // reach those rows; fewer entries keep the 16-row steps
     static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
+    static const bool pld_batch_env = getenv("DSGB10_PLD_BATCH") && atoi(getenv("DSGB10_PLD_BATCH")) > 0;
     const int rows_cap = S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
     const int kDb = dspark::draft_rows_batch();  // blk7: the batch passes' rows
-    const int cap = !S ? 0 : budget ? std::min({kDb, c.spec_drafts, rows_cap - S})
-                                    : std::min({kDb, c.spec_drafts, (rows_cap - S) / S});
+    const int max_sess_d = model::ops::kSessTok - 1;
+    const int base_bcap = std::min(max_sess_d, std::max(kDb, c.spec_drafts));
+    const int pld_bcap = (pld_batch_env && S >= wide_s && rows_cap > model::kDecodeRows)
+                             ? max_sess_d
+                             : base_bcap;
+    const int cap = !S ? 0 : budget ? std::min(pld_bcap, rows_cap - S)
+                                    : std::min({base_bcap, (rows_cap - S) / S});
     b.budget = budget ? rows_cap : 0;
     b.n = n;
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    static const int batch_global = [] {
+      if (const char* v = getenv("DSGB10_BATCH_GLOBAL"); v && *v) return atoi(v);
+      return alloc_v7 ? 2 : 0;  // gmode=2 (net etok - lambda*us) when V7 active, 0 (legacy) otherwise
+    }();
+    static const double batch_lam_scale = getenv("DSGB10_BATCH_LAM_SCALE") ? atof(getenv("DSGB10_BATCH_LAM_SCALE")) : 1.0;
+    static const bool batch_gate = [] {
+      if (const char* v = getenv("DSGB10_BATCH_GATE"); v && *v) return atoi(v) != 0;
+      return alloc_v7;
+    }();
+    static const double batch_dc = getenv("DSGB10_BATCH_DC") ? atof(getenv("DSGB10_BATCH_DC")) : 2.5;
+    const int S_idx = std::clamp(S, 1, (int)model::ops::kMaxSess);
+    const double btok_s = g_btok[S_idx];
+    const double bms_s = g_bms[S_idx];
+    const int r_seed = std::min(rows_cap, std::max(S_idx, (int)(S_idx * 2)));
+    const int b_seed = model::ops::spec_body(r_seed) + 1;
+    const double init_ms = (double)model::kBatchCostUsV7[S_idx][b_seed] / 1000.0;
+    const double cur_lam = bms_s > 0.0 ? (btok_s / bms_s) : ((S_idx * 1.6) / std::max(1.0, init_ms));
+    const float agg_thresh =
+        (batch_gate && S >= 2) ? std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f) : 0.f;
+    const bool use_global =
+        batch_global > 0 && budget && S >= 2 && !(c.spec_thresh >= 0.f) &&
+        (alloc_v7 || (S <= 5 && rows_cap <= model::kDecodeRows));
+    if (use_global) {
+      b.global_r16 = batch_global;
+      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.60);
+      b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
+      const uint32_t max_us = alloc_v7 ? model::batch_max_step_us(S_idx) : 0u;
+      b.allowed_mask = model::batch_allowed_mask(S_idx, rows_cap, max_us);
+      std::memcpy(b.cost_us, model::kBatchCostUsV7[S_idx], sizeof(b.cost_us));
+    }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
       if (!b.on[k]) continue;
-      b.thresh[k] = rate[k].thresh(c);
+      static const float batch_thresh_env = [] {
+        const char* v = getenv("DSGB10_BATCH_THRESH");
+        return (v && *v) ? (float)atof(v) : -1.f;
+      }();
+      static const float batch_thresh_cap = [] {
+        const char* v = getenv("DSGB10_BATCH_THRESH_CAP");
+        return (v && *v) ? (float)atof(v) : -1.f;
+      }();
+      float th = (S >= 2 && batch_thresh_env >= 0.f && !(c.spec_thresh >= 0.f))
+                     ? batch_thresh_env
+                     : ((batch_gate && S >= 2 && !(c.spec_thresh >= 0.f)) ? agg_thresh : rate[k].thresh(c));
+      if (S >= 2 && batch_thresh_cap >= 0.f && !(c.spec_thresh >= 0.f) && th > batch_thresh_cap) th = batch_thresh_cap;
+      b.thresh[k] = th;
       end[k].gate(b.thresh[k]);
-      bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
+      bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + std::max(kD, cap) : nx[k].pos0 + nx[k].rows - 1);
       lim = std::min(lim, e[k].limit);
       if (ending[k]) pend[k] = 1;
     }
@@ -897,10 +1006,24 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       for (int w = nw; w < model::ops::kCopyWin; ++w) b.copy[w].ent = -1, b.copy[w].n = 0;
       b.copy_on = s.copy = nw > 0;
+      // Lookahead Engram pre-warm for upcoming copy windows (env-gated: DSGB10_ENGRAM_PREFETCH=1)
+      for (int w = 0; w < nw; ++w)
+        m.engram_prefetch_tokens(e[b.copy[w].ent].slot, b.copy[w].pos0, b.copy_tok + b.copy[w].off, b.copy[w].n);
+    }
+    if (copy && !given && !b.copy_on) {
+      int32_t pf_tok[33];
+      for (int k = 0; k < n; ++k) {
+        if (!b.on[k] || ending[k] || !src[k] || src[k]->sp < 0) continue;
+        pf_tok[0] = nx[k].tok[0];
+        const int got = 1 + src[k]->window(pf_tok + 1, 32);
+        if (got >= 2) m.engram_prefetch_tokens(e[k].slot, nx[k].pos0, pf_tok, got);
+      }
     }
     ++n_launch;
     b.pos_bound = std::min(bound, lim - 1);
     s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
+    s.launch_S = S;
+    s.ema_eligible = !given && !s.copy && (act_live == S) && S >= 2;
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
   };
@@ -924,24 +1047,131 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   uint64_t prev_id = 0;
   int prev_R = 0;
   bool sw_exit = false;  // copy drafts: the entry leaves for the speculative loop after the step queued
+  const int vpub_raw = model::verified_publish();
+  const int vpub_mode = (m.rank() == 0) ? vpub_raw : 0;
+  // Minimum active sessions for DSGB10_VERIFIED_PUBLISH=2 early streaming (default 13 preserves legacy behavior;
+  // settable down to 1 for small batches S=1..12: all stop/max_tokens/cancel/pause/ordering guards apply identically).
+  static const int vpub_min_s = [] {
+    const char* v = std::getenv("DSGB10_VERIFIED_PUBLISH_MIN");
+    if (!v || !*v) return 13;
+    return std::clamp(std::atoi(v), 1, (int)model::ops::kMaxSess);
+  }();
+  // Explicit pacing target in ms (0..200 ms; 0 = immediate publish on try_verified). When unset: 97 ms for S >= 13
+  // (legacy ITL pacing) and 0 ms (immediate) for S < 13 when DSGB10_VERIFIED_PUBLISH_MIN < 13.
+  static const double vpub_target_s_env = [] {
+    const char* v = std::getenv("DSGB10_VERIFIED_PUBLISH_T_MS");
+    if (!v || !*v) return -1.0;
+    const double ms = std::atof(v);
+    return (ms >= 0.0 && ms <= 200.0) ? ms * 1e-3 : 0.097;
+  }();
+  const bool vp_pf_on = engram_pf_enabled() && vpub_raw > 0;
+  double vpub_prev_s = 0.0;
   for (int i = 0; !q.empty(); ++i) {
     const Step s = q.front();
     q.pop_front();
     wd.started = now_s();
+    int live_s = 0;
+    for (int k = 0; k < n; ++k)
+      if (s.on[k] && !ending[k]) ++live_s;
+    const double eff_target_s = vpub_target_s_env >= 0.0 ? vpub_target_s_env : (live_s >= 13 ? 0.097 : 0.0);
+    const bool do_early_stream = vpub_mode == 2 && on_early && !solo && !s.copy &&
+                                 live_s >= vpub_min_s && (eff_target_s <= 0.0 || vpub_prev_s > 0.0);
+    const bool do_early_pf = vp_pf_on && !solo && !s.copy && live_s > 0;
+    const bool do_poll = (vpub_mode == 1) || do_early_stream || do_early_pf;
+    bool vp_saw_ver = false;
+    bool vp_did_early = !do_early_stream;
+    bool vp_did_pf = !do_early_pf;
+    double vp_pub_s = 0.0;
+    if (do_poll) {
+      const double deadline = eff_target_s > 0.0 ? (vpub_prev_s + eff_target_s) : 0.0;
+      const model::SampleOut* vo = nullptr;
+      while (!m.final_ready(s.id)) {
+        if (!vp_saw_ver && m.try_verified(s.id, &vo)) vp_saw_ver = true;
+        if (vp_saw_ver && vo && !vp_did_pf) {
+          // Overlap NVMe Engram RowCache warm for every active session's next bonus token with DSpark accept+draft
+          // (4-15 ms head start on ALL 4 ranks; hist already holds [0..p0+er-1] from step s's engram_late_rows).
+          vp_did_pf = true;
+          for (int k = 0; k < n; ++k) {
+            if (!s.on[k] || ending[k]) continue;
+            const int r0 = vo->sess_row0[k], sr = vo->sess_step_rows[k], er = vo->sess_rows[k], p0 = vo->sess_pos0[k];
+            if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > vo->step_rows) continue;
+            const int next_p = p0 + er;
+            if (next_p < 0 || next_p >= e[k].limit) continue;
+            const int32_t bonus = vo->row[r0 + er - 1].token;
+            if (bonus >= 0 && bonus < model::kVocab)
+              m.engram_prefetch_tokens(e[k].slot, next_p, &bonus, 1);
+          }
+        }
+        if (vp_saw_ver && vo && !vp_did_early && (eff_target_s <= 0.0 || now_s() >= deadline)) {
+          vp_did_early = true;
+          if ((vo->ctl & kCtlPause) == 0) {
+            bool any_sent = false;
+            for (int k = 0; k < n; ++k) {
+              if (!s.on[k] || ending[k] || e[k].sp.n_top != 0) continue;
+              if ((vo->ctl & (1u << e[k].slot)) != 0) continue;
+              const int r0 = vo->sess_row0[k], sr = vo->sess_step_rows[k], er = vo->sess_rows[k], p0 = vo->sess_pos0[k];
+              if (sr < 1 || er < 1 || er > sr || r0 < 0 || r0 + sr > vo->step_rows) continue;
+              if (p0 + er >= pos_end[k] || end[k].sampled + er >= e[k].max_new) continue;
+              bool ok = true;
+              for (int j = 0; j < er && ok; ++j) {
+                const auto& rr = vo->row[r0 + j];
+                if (rr.flags & model::ops::kSampApprox) ok = false;
+                for (int q2 = 0; ok && q2 < e[k].n_stop; ++q2)
+                  if (rr.token == e[k].stop[q2]) ok = false;
+              }
+              if (ok && on_early(s.id, k, *vo, r0, er)) any_sent = true;
+            }
+            if (any_sent) vp_pub_s = now_s();
+          }
+        }
+        if (vpub_mode != 1 && vp_did_early && vp_did_pf) break;  // fall through to ordinary wait()
+      }
+    }
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
-    g_t_wait.push_back(now_s());
+    const double t_after_wait = now_s();
+    if (vpub_mode == 2) vpub_prev_s = vp_pub_s > 0.0 ? vp_pub_s : t_after_wait;
+    g_t_wait.push_back(t_after_wait);
     for (int k = 0; k < n; ++k) {  // each entry's next rows, the device's choice
       if (!s.on[k]) continue;
       nx[k].rows = o.next_srows[k], nx[k].pos0 = o.next_spos0[k];
       std::copy(o.next_stok[k], o.next_stok[k] + model::ops::kSessTok, nx[k].tok);
     }
-    if (!q.empty() && q.front().late) late_rows(q.front());  // the step queued ahead: its rows are known now
+    if (!q.empty() && q.front().late) {
+      late_rows(q.front());  // the step queued ahead: its rows are known now
+    } else if (q.empty() && engram_pf_enabled()) {
+      // Not queued ahead: pre-warm next step's rows before gpu_ms sync / snapshots / launch.
+      for (int k = 0; k < n; ++k) {
+        if (!s.on[k] || ending[k] || nx[k].rows < 1 || nx[k].pos0 < 0 || nx[k].pos0 >= e[k].limit) continue;
+        const int nr = std::min(nx[k].rows, std::min<int>(model::ops::kSessTok, e[k].limit - nx[k].pos0));
+        if (nr > 0) m.engram_prefetch_tokens(e[k].slot, nx[k].pos0, nx[k].tok, nr);
+      }
+    }
     g_t_late.push_back(now_s());
     if (i > 4)  // the step before (done; past the graphs' captures): its GPU time by its rows
       stats.gpu_ms[std::min(prev_R, model::kMaxRows)] += m.gpu_ms(prev_id), ++stats.gpu_n[std::min(prev_R, model::kMaxRows)];
     prev_id = s.id, prev_R = o.step_rows;
     ++stats.steps, stats.rows += o.step_rows;
+    if (s.ema_eligible && s.launch_S >= 2) {
+      int act_s = 0, step_emit = 0;
+      for (int k = 0; k < n; ++k)
+        if (s.on[k] && !ending[k]) ++act_s, step_emit += o.sess_rows[k];
+      if (act_s == s.launch_S && o.step_rows >= 1 && o.step_rows <= model::kMaxRows) {
+        const int S_idx = std::clamp(act_s, 1, (int)model::ops::kMaxSess);
+        const int b_idx = model::ops::spec_body(o.step_rows) + 1;
+        const double est_ms = (double)model::kBatchCostUsV7[S_idx][b_idx] / 1000.0;
+        double& btok_s = g_btok[S_idx];
+        double& bms_s = g_bms[S_idx];
+        if (bms_s == 0.0) {
+          btok_s = (double)step_emit;
+          bms_s = est_ms;
+        } else {
+          constexpr double a = 1.0 / 16.0;
+          btok_s += a * ((double)step_emit - btok_s);
+          bms_s += a * (est_ms - bms_s);
+        }
+      }
+    }
     for (int k = 0; k < n; ++k) {
       if (!s.on[k]) continue;
       DecodeEnd& d = end[k];
@@ -959,7 +1189,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       if (i > 0) {
         ++d.vsteps, d.verified += sr - 1, d.accepted += er - 1;
-        ++d.rows_hist[std::min(sr - 1, kD)];
+        ++d.rows_hist[std::clamp(sr - 1, 0, model::kDecodeRows - 1)];
       }
       if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
         src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
@@ -1057,6 +1287,82 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   return end;
 }
 
+void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPrefillEntry>& e, Watchdog& wd,
+                       const OnBatch& on_first) {
+  const int n = (int)e.size();
+  if (n < 1 || n > model::ops::kMaxSess) die("batch prefill: %d entries", n);
+  std::vector<std::vector<int32_t>> prompts(n);
+  int slots[model::ops::kMaxSess];
+  int pos[model::ops::kMaxSess] = {};
+  for (int k = 0; k < n; ++k) {
+    slots[k] = e[k].slot;
+    const std::vector<int32_t>& h = m.history(e[k].slot);
+    if ((int)h.size() < e[k].n || e[k].n < 1)
+      die("batch prefill: entry %d (slot %d) history %zu < rows %d", k, e[k].slot, h.size(), e[k].n);
+    prompts[k].assign(h.begin(), h.begin() + e[k].n);
+  }
+  m.prefill_batch_init(slots, n);
+  for (;;) {
+    int act = 0;
+    for (int k = 0; k < n; ++k)
+      if (pos[k] < e[k].n) ++act;
+    if (act == 0) break;
+    // attn kv_write + compressor_emit carry ring has 16 slots (pos & 15): up to 16 rows/session/wave is 100% race-free.
+    const int per = std::clamp(model::kMaxRows / act, 1, 16);
+    model::Batch b{};
+    b.prefill_wave = true;
+    int R = 0, si = 0;
+    int entry_of_sess[model::ops::kMaxSess];
+    int last_row[model::ops::kMaxSess];
+    for (int k = 0; k < n; ++k) last_row[k] = -1;
+    for (int k = 0; k < n; ++k) {
+      if (pos[k] >= e[k].n) continue;
+      const int take = std::min(per, e[k].n - pos[k]);
+      entry_of_sess[si] = k;
+      b.sp[si] = e[k].sp;
+      for (int j = 0; j < take; ++j) {
+        b.tokens[R] = prompts[k][pos[k] + j];
+        b.pos[R] = pos[k] + j;
+        b.slot[R] = e[k].slot;
+        b.sess[R] = si;
+        ++R;
+      }
+      if (pos[k] + take == e[k].n) last_row[k] = R - 1;
+      ++si;
+    }
+    b.R = R;
+    b.nsess = si;
+    wd.started = now_s();
+    const model::SampleOut& o = m.prefill_batch_step(b);
+    wd.started = 0;
+    for (int s = 0; s < si; ++s) {
+      const int k = entry_of_sess[s];
+      const int p0 = pos[k];
+      const int take = std::min(per, e[k].n - p0);
+      const int p1 = p0 + take;
+      const int se = e[k].snap_every > 0 ? e[k].snap_every : c.snap_every;
+      if (se > 0 && e[k].handle > 0) {
+        for (int sn = (p0 / se + 1) * se; sn <= p1; sn += se) {
+          if (sn >= 128) m.state_snap(e[k].handle, sn);
+        }
+      }
+      pos[k] = p1;
+      if (last_row[k] >= 0) {
+        if (on_first) on_first(k, o, last_row[k]);
+        if (engram_pf_enabled()) {
+          const int next_p = e[k].n;
+          const int32_t tok0 = o.row[last_row[k]].token;
+          if (next_p >= 0 && next_p < m.slot_ctx(e[k].slot) && tok0 >= 0 && tok0 < model::kVocab)
+            m.engram_prefetch_tokens(e[k].slot, next_p, &tok0, 1);
+        }
+      }
+    }
+  }
+  wd.started = now_s();
+  m.drain();
+  wd.started = 0;
+}
+
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
   bool prof = false;
   int32_t sampled[model::kMaxRows];
@@ -1096,6 +1402,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
               c.pos0);
       }
       m.set_tokens(c.pos0, c.n, t.data());
+      if (c.n > 0) m.engram_prefetch_tokens(m.slot(), c.pos0, t.data(), std::min(c.n, 2048));
       std::vector<int32_t> pr(std::max(0, c.n_pred));  // copy drafts: the request's prediction
       if (c.n_pred > 0) bcast_payload(ring, pr.data(), pr.size() * 4, rank);
       set_prediction(m.slot(), pr.data(), (int)pr.size());
@@ -1114,13 +1421,43 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     } else if (c.op == kCmdPrefill) {
       wd.started = now_s();
       const uint64_t n = run_prefill(m, c);
-      if (n != ~0ull) m.wait(n);
+      if (n != ~0ull) {
+        const model::SampleOut& o = m.wait(n);
+        if (engram_pf_enabled()) {
+          const int next_p = c.pos0 + c.rows;
+          const int32_t tok0 = o.row[0].token;
+          if (next_p >= 0 && next_p < m.slot_ctx(m.slot()) && tok0 >= 0 && tok0 < model::kVocab)
+            m.engram_prefetch_tokens(m.slot(), next_p, &tok0, 1);
+        }
+      }
       m.drain();
       wd.started = 0;
     } else if (c.op == kCmdRows) {
       wd.started = now_s();
-      m.wait(run_rows(m, c));
+      const model::SampleOut& o = m.wait(run_rows(m, c));
+      if (engram_pf_enabled() && c.rows >= 1 && c.rows <= model::kMaxRows) {
+        const int next_p = c.pos0 + c.rows;
+        const int lim = m.slot_ctx(m.slot());
+        const int32_t tok0 = o.row[c.rows - 1].token;
+        if (next_p >= 0 && next_p < lim && tok0 >= 0 && tok0 < model::kVocab) {
+          int32_t pf_tok[1 + model::ops::kDrafts];
+          pf_tok[0] = tok0;
+          int pn = 1;
+          if (m.spec()) {
+            const int cap = std::min(model::ops::kDrafts, dspark::draft_rows());
+            for (int j = 0; j < cap && next_p + pn < lim; ++j) {
+              if (o.drafts[j] < 0 || o.drafts[j] >= model::kVocab) break;
+              pf_tok[pn++] = o.drafts[j];
+            }
+          }
+          m.engram_prefetch_tokens(m.slot(), next_p, pf_tok, pn);
+        }
+      }
       wd.started = 0;
+    } else if (c.op == kCmdBatchPrefill) {
+      std::vector<BatchPrefillEntry> e(c.n);
+      bcast_payload(ring, e.data(), e.size() * sizeof(BatchPrefillEntry), rank);
+      run_batch_prefill(m, c, e, wd, nullptr);
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);
     }

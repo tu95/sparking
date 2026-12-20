@@ -2,7 +2,7 @@ use dsfront::tokenizer::Tokenizer;
 use std::io::BufRead;
 use std::time::Instant;
 
-const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
+const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-1214-FP8/tokenizer.json";
 
 fn usage() -> ! {
     eprintln!(
@@ -12,12 +12,13 @@ fn usage() -> ! {
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
-      --model-name NAME         deepseek-v4.1-flash-uncensored
+      --model-name NAME         deepseek-v4.1-flash
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --encoding E              the chat encoding: 1214 (DeepSeek-V4.1-Flash-1214's, the default: 1017 plus
+                                tokenize_prompt control-token boundaries preventing special-token injection),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, reasoning kept across
+                                a turn's tool calls), or v4.1 (original DeepSeek-V4.1-Flash's encoding.py)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -76,7 +77,7 @@ fn parse_opt<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T
 }
 
 fn encoding_opt(args: &[String]) -> dsfront::encoding::Encoding {
-    opt(args, "--encoding").map_or(Default::default(), |v| {
+    opt(args, "--encoding").map_or(dsfront::encoding::Encoding::V41_1214, |v| {
         dsfront::encoding::Encoding::parse(&v).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2)
@@ -108,14 +109,23 @@ fn serve(args: &[String]) {
             std::process::exit(2);
         }
     }
-    let api_key = opt(args, "--api-key-file").map(|p| {
-        let k = std::fs::read_to_string(&p).unwrap_or_else(|e| {
-            eprintln!("{p}: {e}");
+    let api_key_file = opt(args, "--api-key-file").map(std::path::PathBuf::from);
+    let api_key = api_key_file.as_ref().map(|p| {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                eprintln!("warning: {} has mode {:04o}; recommend chmod 0600", p.display(), mode);
+            }
+        }
+        let k = std::fs::read_to_string(p).unwrap_or_else(|e| {
+            eprintln!("{}: {e}", p.display());
             std::process::exit(1)
         });
         let k = k.trim().to_string();
         if k.is_empty() {
-            eprintln!("{p} is empty");
+            eprintln!("{} is empty", p.display());
             std::process::exit(1);
         }
         k
@@ -124,8 +134,9 @@ fn serve(args: &[String]) {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
     let cfg = ServerConfig {
-        model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
+        model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash".into()),
         api_key,
+        api_key_file,
         max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
         prediction: args.iter().any(|a| a == "--prediction"),
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),

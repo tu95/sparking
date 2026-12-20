@@ -22,6 +22,23 @@ const MIN_SHARED: usize = 64;
 /// the session's prompt; the encoding may rewrite the tail of the prompt (`<think>` → `</think>`).
 const PROMPT_SLACK: usize = 16;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpanKey {
+    pub start: u32,
+    pub rows: u32,
+    pub hash: u64,
+}
+
+struct ImageSession {
+    ids: Vec<u32>,
+    spans: Vec<ImageSpanKey>,
+    prompt_len: usize,
+    busy: bool,
+    last_used: u64,
+}
+
+const MAX_IMAGE_SESSIONS: usize = 16;
+
 struct Session {
     text: String,
     ids: Vec<u32>,
@@ -67,10 +84,40 @@ impl Plan {
 
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
+    img_sessions: HashMap<u64, ImageSession>,
     next_id: u64,
     clock: u64,
     max_sessions: usize,
     max_tokens: usize,
+}
+
+fn common_image_prefix(a_ids: &[u32], a_spans: &[ImageSpanKey], b_ids: &[u32], b_spans: &[ImageSpanKey]) -> usize {
+    let mut lim = a_ids.iter().zip(b_ids).take_while(|(x, y)| x == y).count();
+    let (mut ia, mut ib) = (0usize, 0usize);
+    while ia < a_spans.len() || ib < b_spans.len() {
+        let sa = a_spans.get(ia);
+        let sb = b_spans.get(ib);
+        let next_start = match (sa, sb) {
+            (Some(x), Some(y)) => x.start.min(y.start) as usize,
+            (Some(x), None) => x.start as usize,
+            (None, Some(y)) => y.start as usize,
+            (None, None) => break,
+        };
+        if next_start >= lim {
+            break;
+        }
+        match (sa, sb) {
+            (Some(x), Some(y)) if x == y && (x.start as usize + x.rows as usize) <= lim => {
+                ia += 1;
+                ib += 1;
+            }
+            _ => {
+                lim = lim.min(next_start);
+                break;
+            }
+        }
+    }
+    lim
 }
 
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
@@ -135,7 +182,14 @@ impl SessionTable {
     /// so that a table begun afresh never reuses an earlier one's ids, whose sessions the engine may
     /// still keep.
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
-        SessionTable { sessions: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens }
+        SessionTable {
+            sessions: HashMap::new(),
+            img_sessions: HashMap::new(),
+            next_id: (unix_now() << 20).max(1),
+            clock: 0,
+            max_sessions,
+            max_tokens,
+        }
     }
 
     /// The table for the next start: the sessions not in a request and used within `max_age_s`,
@@ -330,6 +384,62 @@ impl SessionTable {
         (plan, released)
     }
 
+    /// Choose the session for already-tokenized prompt IDs (used by `Encoding::V41_1214`, where
+    /// template control tokens and literal text of the same spelling have different token IDs).
+    /// Matches sessions by longest shared token-ID prefix so control vs. plain tokens never collide.
+    pub fn plan_ids(&mut self, ids: Vec<u32>) -> (Plan, Vec<u64>) {
+        self.clock += 1;
+        let mut top: Option<(u64, usize, usize, bool, u64)> = None;
+        for (&id, s) in &self.sessions {
+            let common = s.ids.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+            if common == 0 {
+                continue;
+            }
+            let shared_bytes = s.ends.get(common - 1).copied().unwrap_or(0);
+            let in_place = !s.busy && shared_bytes + PROMPT_SLACK >= s.prompt_len;
+            let key = (common, in_place, s.last_used, id);
+            if top.map_or(true, |(bid, bcommon, _, bip, blu)| key > (bcommon, bip, blu, bid)) {
+                top = Some((id, common, shared_bytes, in_place, s.last_used));
+            }
+        }
+        let best = top.filter(|&(_, _, shared_bytes, _, _)| shared_bytes >= MIN_SHARED);
+        let mut plan = match best {
+            None => Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 },
+            Some((sid, common, _, in_place, _)) => {
+                if in_place {
+                    Plan { session_id: sid, base_session_id: 0, reused: common, ids, matched: 0, shared: 0, common: 0 }
+                } else {
+                    Plan { session_id: self.new_id(), base_session_id: sid, reused: common, ids, matched: 0, shared: 0, common: 0 }
+                }
+            }
+        };
+        if let Some((sid, common, shared_bytes, _, _)) = top {
+            plan.matched = sid;
+            plan.shared = shared_bytes;
+            plan.common = common;
+        }
+        let clock = self.clock;
+        if plan.base_session_id != 0 {
+            if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+                base.last_used = clock;
+            }
+        }
+        let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
+            text: String::new(),
+            ids: Vec::new(),
+            ends: Vec::new(),
+            prompt_len: 0,
+            busy: false,
+            last_used: clock,
+            t_used: 0,
+        });
+        s.busy = true;
+        s.last_used = clock;
+        s.t_used = unix_now();
+        let released = self.evict(plan.session_id);
+        (plan, released)
+    }
+
     /// Record what the session holds after a request: the prompt and the generated ids.
     pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
         let Some(s) = self.sessions.get_mut(&session_id) else { return };
@@ -355,10 +465,86 @@ impl SessionTable {
         s.busy = false;
     }
 
+    /// Match a multimodal request against prior image sessions by exact token-id AND image-span
+    /// (start, rows, sha256) prefix so multi-turn conversations with images reuse the engine's KV
+    /// cache instead of cold-prefilling every turn.
+    pub fn plan_images(&mut self, ids: Vec<u32>, spans: &[ImageSpanKey]) -> (Plan, Vec<u64>) {
+        self.clock += 1;
+        let mut best: Option<(u64, usize)> = None;
+        for (&id, s) in &self.img_sessions {
+            let n = common_image_prefix(&s.ids, &s.spans, &ids, spans);
+            if n > 0 && best.map_or(true, |(_, bn)| n > bn) {
+                best = Some((id, n));
+            }
+        }
+        let matched = best.filter(|&(_, n)| n >= MIN_SHARED);
+        let plan = match matched {
+            None => Plan {
+                session_id: self.new_id(),
+                base_session_id: 0,
+                reused: 0,
+                ids,
+                matched: best.map_or(0, |(id, _)| id),
+                shared: best.map_or(0, |(_, n)| n),
+                common: best.map_or(0, |(_, n)| n),
+            },
+            Some((sid, common)) => {
+                let s = &self.img_sessions[&sid];
+                let in_place = !s.busy && common + PROMPT_SLACK >= s.prompt_len;
+                let (session_id, base_session_id) = if in_place { (sid, 0) } else { (self.new_id(), sid) };
+                Plan { session_id, base_session_id, reused: common, ids, matched: sid, shared: common, common }
+            }
+        };
+        let clock = self.clock;
+        let entry = self.img_sessions.entry(plan.session_id).or_insert_with(|| ImageSession {
+            ids: Vec::new(),
+            spans: Vec::new(),
+            prompt_len: 0,
+            busy: false,
+            last_used: clock,
+        });
+        entry.busy = true;
+        entry.last_used = clock;
+        let released = self.evict_images(plan.session_id);
+        (plan, released)
+    }
+
+    pub fn finish_images(&mut self, session_id: u64, prompt_ids: &[u32], spans: &[ImageSpanKey], generated: &[u32]) {
+        let Some(s) = self.img_sessions.get_mut(&session_id) else { return };
+        let mut ids = Vec::with_capacity(prompt_ids.len() + generated.len());
+        ids.extend_from_slice(prompt_ids);
+        ids.extend_from_slice(generated);
+        s.ids = ids;
+        s.spans = spans.to_vec();
+        s.prompt_len = prompt_ids.len();
+        s.busy = false;
+    }
+
+    fn evict_images(&mut self, keep: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        while self.img_sessions.len() > MAX_IMAGE_SESSIONS {
+            let victim = self
+                .img_sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&id, _)| id);
+            match victim {
+                Some(id) => {
+                    self.img_sessions.remove(&id);
+                    out.push(id);
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
     /// caller releases it).
     pub fn abandon(&mut self, session_id: u64) {
         self.sessions.remove(&session_id);
+        self.img_sessions.remove(&session_id);
     }
 
     /// Drop least recently used idle sessions over the limits; returns their ids.
@@ -382,6 +568,28 @@ impl SessionTable {
 
     pub fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// Drop all non-busy text and image sessions and return their ids so the caller can release them on the engine.
+    pub fn flush_idle(&mut self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.sessions.retain(|&id, s| {
+            if s.busy {
+                true
+            } else {
+                out.push(id);
+                false
+            }
+        });
+        self.img_sessions.retain(|&id, s| {
+            if s.busy {
+                true
+            } else {
+                out.push(id);
+                false
+            }
+        });
+        out
     }
 }
 
@@ -514,5 +722,35 @@ mod tests {
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn image_sessions_reuse_matching_hashes_and_isolate_different_images() {
+        let mut t = SessionTable::new(8, 1 << 20);
+        let mut ids1: Vec<u32> = (1..=100).collect();
+        for x in &mut ids1[20..40] {
+            *x = 129264;
+        }
+        let spans1 = vec![ImageSpanKey { start: 20, rows: 20, hash: 0xAAAA }];
+        let (p1, _) = t.plan_images(ids1.clone(), &spans1);
+        assert_eq!(p1.reused, 0);
+        assert_eq!(p1.base_session_id, 0);
+        t.finish_images(p1.session_id, &ids1, &spans1, &[200, 201, 202]);
+
+        // Same image + follow-up turn reuses session in place
+        let mut ids2 = ids1.clone();
+        ids2.extend_from_slice(&[200, 201, 202, 300, 301]);
+        let (p2, _) = t.plan_images(ids2.clone(), &spans1);
+        assert_eq!(p2.session_id, p1.session_id);
+        assert_eq!(p2.base_session_id, 0);
+        assert_eq!(p2.reused, 103);
+        t.finish_images(p2.session_id, &ids2, &spans1, &[400]);
+
+        // Different image hash at position 20 must NOT reuse past position 20 (< MIN_SHARED -> cold)
+        let spans_diff = vec![ImageSpanKey { start: 20, rows: 20, hash: 0xBBBB }];
+        let (p3, _) = t.plan_images(ids2, &spans_diff);
+        assert_ne!(p3.session_id, p1.session_id);
+        assert_eq!(p3.base_session_id, 0);
+        assert_eq!(p3.reused, 0);
     }
 }

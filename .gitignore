@@ -6,6 +6,12 @@ target/
 __pycache__/
 *.o
 *.so
-# never commit secrets
+# never commit secrets or local cluster topology configs
 *.key
 .env
+fleet/*.conf
+!fleet/homelab.conf
+networking/hairpin.conf
+networking/*.conf
+!networking/hairpin.conf.example
+networking/cx7_tx_tag

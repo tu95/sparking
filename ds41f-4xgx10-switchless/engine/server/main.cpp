@@ -281,6 +281,7 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
+  bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
@@ -309,6 +310,12 @@ struct Args {
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
+  int web_port = 0;
+  std::string web_addr = "127.0.0.1";
+  std::string web_dir = "web";
+  std::string web_upstream = "http://127.0.0.1:8888";
+  std::string web_key_file;
+  std::string web_upstream_key_file;
 };
 
 Args parse(int argc, char** argv) {
@@ -348,6 +355,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -412,6 +420,12 @@ Args parse(int argc, char** argv) {
     else if (s == "--chain-every") a.chain_every = std::atoi(val().c_str());
     else if (s == "--head-raw") a.head_raw = true;
     else if (s == "--no-l2pf") a.no_l2pf = true;
+    else if (s == "--web-port") a.web_port = std::atoi(val().c_str());
+    else if (s == "--web-addr") a.web_addr = val();
+    else if (s == "--web-dir") a.web_dir = val();
+    else if (s == "--web-upstream") a.web_upstream = val();
+    else if (s == "--web-key-file") a.web_key_file = val();
+    else if (s == "--web-upstream-key-file") a.web_upstream_key_file = val();
     else if (s == "--setenv") {
       const std::string v = val();
       const size_t eq = v.find('=');
@@ -654,6 +668,7 @@ int main(int argc, char** argv) {
     sc.shard[1] = a.shard[1];
     sc.cpu = 9;
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
+    sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
@@ -728,19 +743,49 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    // a prefaulted cache is already committed, so it is already missing from MemAvailable
+    const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     const uint64_t mine[3] = {dfree, avail,
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
-    uint64_t pool = (uint64_t)(a.session_gib * gib);
-    for (const auto& r : all) pool = std::min(pool, r[2]);
+    auto sys_for = [&](uint64_t m_bytes) {
+      uint64_t sm = UINT64_MAX;
+      for (const auto& r : all) {
+        const uint64_t d = r[0] > m_bytes ? r[0] - m_bytes : 0;
+        const uint64_t h = r[1] > m_bytes + cache ? r[1] - m_bytes - cache : 0;
+        sm = std::min(sm, std::min(d, h));
+      }
+      return sm;
+    };
+    uint64_t eff_margin = margin;
+    uint64_t sys_min = sys_for(eff_margin);
+    const uint64_t floor_margin = (uint64_t)(2.0 * gib);
+    const uint64_t want_pool = (uint64_t)(1.0 * gib);
+    if (sys_min < want_pool && eff_margin > floor_margin) {
+      const uint64_t deficit = want_pool - sys_min;
+      eff_margin -= std::min(deficit, eff_margin - floor_margin);
+      sys_min = sys_for(eff_margin);
+      if (a.rank == 0)
+        std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
+                    margin / gib, eff_margin / gib);
+    }
+    const uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min);
     m.state_reserve(pool);
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
                   "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
+      if (a.engram_prefault)
+        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", eff_margin / gib,
+                    cache_total / gib);
+      else
+        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", eff_margin / gib, cache / gib);
+      if (m.state_capacity() == 0)
+        std::fprintf(stderr,
+                     "WARN: session store is 0.00 GiB — KV snapshots/reuse will be skipped "
+                     "(drop clean page cache on all 4 nodes before start, or pass --session-margin-gib 2)\n");
     }
   }
   ring.barrier();
@@ -775,6 +820,12 @@ int main(int argc, char** argv) {
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
+    so.web_port = a.web_port;
+    so.web_addr = a.web_addr;
+    so.web_dir = a.web_dir;
+    so.web_upstream = a.web_upstream;
+    so.web_key_file = a.web_key_file;
+    so.web_upstream_key_file = a.web_upstream_key_file;
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");
     return rc;

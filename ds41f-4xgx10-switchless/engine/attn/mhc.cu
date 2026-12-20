@@ -186,6 +186,66 @@ __global__ void __launch_bounds__(256) hc_post_kernel(const uint16_t* sub, const
   }
 }
 
+// Vectorized 4-col fused hc_post + hc_pre(norm_w=nullptr), bit-identical to hc_post followed by hc_pre.
+__global__ void __launch_bounds__(256) hc_post_pre_kernel(const uint16_t* __restrict__ sub,
+                                                          const uint16_t* __restrict__ res,
+                                                          const float* __restrict__ post,
+                                                          const float* __restrict__ comb,
+                                                          const float* __restrict__ pre,
+                                                          uint16_t* __restrict__ y,
+                                                          uint16_t* __restrict__ y_raw) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.y;
+  const int d4 = blockIdx.x * 256 + threadIdx.x;  // 4 bf16 columns per thread (uint2 = 8 bytes)
+  const uint2 su = reinterpret_cast<const uint2*>(sub + (size_t)r * kDim)[d4];
+  const uint16_t* rr = res + (size_t)r * kHcDim;
+  const uint2 r0u = reinterpret_cast<const uint2*>(rr + 0 * kDim)[d4];
+  const uint2 r1u = reinterpret_cast<const uint2*>(rr + 1 * kDim)[d4];
+  const uint2 r2u = reinterpret_cast<const uint2*>(rr + 2 * kDim)[d4];
+  const uint2 r3u = reinterpret_cast<const uint2*>(rr + 3 * kDim)[d4];
+  float pst[4], cb[16], pr[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) pst[j] = post[r * 4 + j], pr[j] = pre[r * 4 + j];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) cb[i] = comb[r * 16 + i];
+  auto get_bf = [](uint2 u, int k) -> uint16_t {
+    uint32_t w = k < 2 ? u.x : u.y;
+    return (uint16_t)((w >> (16 * (k & 1))) & 0xffffu);
+  };
+  uint16_t yj[4][4], yrw[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float sv = bf2f(get_bf(su, k));
+    const float x0 = bf2f(get_bf(r0u, k)), x1 = bf2f(get_bf(r1u, k));
+    const float x2 = bf2f(get_bf(r2u, k)), x3 = bf2f(get_bf(r3u, k));
+    float yv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float a = __fadd_rn(__fmul_rn(cb[j], x0), __fmul_rn(cb[4 + j], x1));
+      a = __fadd_rn(a, __fmul_rn(cb[8 + j], x2));
+      a = __fadd_rn(a, __fmul_rn(cb[12 + j], x3));
+      const uint16_t yb = f2bf(__fadd_rn(__fmul_rn(pst[j], sv), a));
+      yj[j][k] = yb;
+      yv[j] = bf2f(yb);
+    }
+    float p = __fadd_rn(__fmul_rn(pr[0], yv[0]), __fmul_rn(pr[1], yv[1]));
+    p = __fadd_rn(p, __fmul_rn(pr[2], yv[2]));
+    p = __fadd_rn(p, __fmul_rn(pr[3], yv[3]));
+    yrw[k] = f2bf(p);
+  }
+  uint16_t* yr = y + (size_t)r * kHcDim;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint2 o = make_uint2((uint32_t)yj[j][0] | ((uint32_t)yj[j][1] << 16),
+                               (uint32_t)yj[j][2] | ((uint32_t)yj[j][3] << 16));
+    reinterpret_cast<uint2*>(yr + j * kDim)[d4] = o;
+  }
+  const uint2 oraw = make_uint2((uint32_t)yrw[0] | ((uint32_t)yrw[1] << 16),
+                                (uint32_t)yrw[2] | ((uint32_t)yrw[3] << 16));
+  reinterpret_cast<uint2*>(y_raw + (size_t)r * kDim)[d4] = oraw;
+}
+
 // ---- the fused decode path: two kernels per sublayer -------------------------------------------
 
 // hc_partial_kernel's chunks of the stream x over columns [k0, k1) (multiples of 512), without the sum:
@@ -357,6 +417,11 @@ void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
              cudaStream_t s, bool pdl) {
   launch(hc_post_kernel, dim3(kDim / 256, rows), dim3(256), 0, s, pdl, sub, res, post, comb, y);
+}
+
+void hc_post_pre(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, const float* pre,
+                 int rows, uint16_t* y, uint16_t* y_raw, cudaStream_t s, bool pdl) {
+  launch(hc_post_pre_kernel, dim3(kDim / 1024, rows), dim3(256), 0, s, pdl, sub, res, post, comb, pre, y, y_raw);
 }
 
 void hc_project(const uint16_t* x, int rows, const float* fn, int k0, int k1, float* chunks, bool pdl,

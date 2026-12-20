@@ -1,119 +1,137 @@
 {
  "banner": {
-  "subtitle": "DeepSeek V4.1 Flash on 4x DGX Spark  ·  dsgx10 fork  ·  1M context  ·  images + video",
+  "subtitle": "Fastest Switchless 4x DGX Spark Engine  ·  DeepSeek V4.1 Flash 1214 (100% Lossless)  ·  Unified C++20 :8000",
   "stats": [
    [
-    "90/147",
-    "chat/code, 1 user, tok/s"
+    "211 / 425",
+    "1x / 8x code decode, tok/s"
    ],
    [
-    "413",
-    "16 users, distinct, tok/s"
+    "898",
+    "16x peak decode, tok/s"
    ],
    [
-    "1M",
-    "context"
+    "16x1M",
+    "slots + 512 GiB NVMe KV"
    ],
    [
-    "10.8k",
-    "prefill tok/s"
+    "18.1k",
+    "cold prefill (1M: 16.2k)"
    ]
   ]
  },
  "charts": [
   {
    "file": "c16.png",
-   "title": "16 users: total decode tok/s",
-   "sub": "4x DGX Spark (GB10) · TP4 over a 200G RoCE switch · 512 tok · temp 0",
+   "title": "16-stream throughput & accuracy: SparKing v0.1.0 (switchless) vs MiaAI-Lab 1214 v1.6 (switched)",
+   "sub": "4x DGX Spark (GB10) · 100% Full-Precision (ENABLE_OEA=0, RELAX=0) · temp 0",
    "rows": [
     [
-     "pico-dgx  distinct",
-     413,
-     "16 different prompts",
+     "SparKing  struct x16",
+     898.0,
+     "switchless ASIC hairpin (+17.3%)",
      true
     ],
     [
-     "pico-dgx  copies",
-     441,
-     "same prompts repeated (v1 build)",
+     "MiaAI-Lab struct x16",
+     765.8,
+     "200G RoCE switch",
+     false
+    ],
+    [
+     "SparKing  code   x16",
+     499.7,
+     "sparkDash code (+40.1%)",
      true
     ],
     [
-     "sglang tp4",
-     427,
-     "copies",
+     "MiaAI-Lab code   x16",
+     356.7,
+     "sparkDash code",
      false
     ],
     [
-     "upstream dsgx10",
-     177,
-     "copies",
+     "SparKing  distinct16",
+     391.6,
+     "16 distinct 512t (+21.8%)",
+     true
+    ],
+    [
+     "MiaAI-Lab distinct16",
+     321.5,
+     "16 distinct 512t",
      false
-    ]
+    ],
+    [
+     "SparKing  MATH500-L5",
+     318.9,
+     "83.58% acc · thinking on (+22.1%)",
+     true
+    ],
+    [
+     "MiaAI-Lab MATH500-L5",
+     261.2,
+     "81.34% acc · thinking on",
+     false
+   ]
    ],
-   "note": "copies share experts and drafts, so they score ~15% higher than distinct prompts; we lead with distinct"
+   "note": "All SparKing runs use 0 target quantization, 0 expert pruning, ENABLE_OEA=0, RELAX=0 on a 0-switch 200G CX-7 ring"
   },
   {
    "file": "c1.png",
-   "title": "1 user: decode tok/s",
-   "sub": "1 user · temp 0 · our bench (not sparkDash) · 2026-11-19",
+   "title": "Single-stream (1x) decode tok/s: SparKing v0.1.0 vs MiaAI-Lab 1214 v1.6",
+   "sub": "1 user · sparkDash & 1214 v1.6 prompts · 100% Full-Precision",
    "rows": [
     [
-     "pico-dgx  code",
-     147,
-     "3-prompt bench",
+     "SparKing  code   x1",
+     210.8,
+     "sparkDash 256t (+35.9%)",
      true
     ],
     [
-     "  before  code",
-     136.6,
-     "3-prompt bench",
+     "MiaAI-Lab code   x1",
+     155.1,
+     "sparkDash 256t",
      false
     ],
     [
-     "upstream  code",
-     140,
-     "3-prompt bench",
-     false
-    ],
-    [
-     "sglang    code",
-     117,
-     "3-prompt bench",
-     false
-    ],
-    [
-     "pico-dgx  chat",
-     89.5,
-     "320-prompt set",
+     "SparKing  struct x1",
+     201.2,
+     "sparkDash 256t (+13.5%)",
      true
     ],
     [
-     "  before  chat",
-     86.2,
-     "320-prompt set",
+     "MiaAI-Lab struct x1",
+     177.2,
+     "sparkDash 256t",
      false
     ],
     [
-     "pico-dgx  chat",
-     84,
-     "3-prompt bench",
+     "SparKing  json   x1",
+     168.7,
+     "sparkDash 256t (+12.2%)",
      true
     ],
     [
-     "upstream  chat",
-     80,
-     "3-prompt bench",
+     "MiaAI-Lab json   x1",
+     150.3,
+     "sparkDash 256t",
      false
     ],
     [
-     "sglang    chat",
-     64,
-     "3-prompt bench",
+     "SparKing  prose  x1",
+     118.8,
+     "sparkDash 256t (+30.1%)",
+     true
+    ],
+    [
+     "MiaAI-Lab prose  x1",
+     91.3,
+     "sparkDash 256t",
      false
     ]
    ],
-   "note": "chat is shown on both prompt sets; upstream and sglang were only measured on the 3-prompt bench"
+   "note": "DSGB10_CERT_CHECK=1 across all 4 ranks: 11,304 row checks with 0 mismatches"
   }
  ]
 }

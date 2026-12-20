@@ -61,6 +61,7 @@ struct AgSeg {
   const void* in;
   void* out;
   size_t bytes;
+  size_t out_stride = 0;  // 0 -> bytes
 };
 constexpr int kMaxAgSegs = 6;
 void allgather_multi(const DevChannel& ch, const AgSeg* segs, int nseg, cudaStream_t st, int blocks = 16);
@@ -96,6 +97,15 @@ struct ArgMax {
   int i;
 };
 void argmax_rows(const DevChannel& ch, const ArgMax* in, ArgMax* out, int rows, cudaStream_t st);
+
+// Per row, top-2 (value, index) across the four ranks (larger wins, lower index breaks ties).
+// Optional raw4_out receives all 4 ranks' ArgMax2 packets [rows][4] (top-8 candidates across ranks).
+struct alignas(16) ArgMax2 {
+  float v1, v2;
+  int i1, i2;
+};
+void argmax2_rows(const DevChannel& ch, const ArgMax2* in, ArgMax2* out, int rows, cudaStream_t st,
+                  ArgMax2* raw4_out = nullptr);
 
 // Launch shape the collectives use (one 16-byte chunk per thread where possible). All blocks of a
 // kernel that waits must be resident at once, hence at most 48 blocks.

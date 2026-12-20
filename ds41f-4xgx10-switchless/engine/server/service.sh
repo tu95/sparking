@@ -119,8 +119,10 @@ check() {
   [ "$(addrs | sort | uniq -d)" = "" ] || die "DSGB10_ADDR names an address twice"
   [[ $PORT =~ ^[0-9]+$ ]] || die "DSGB10_PORT '$PORT' is not a port"
   [ "$PORT" != 8888 ] || [ "${DSGB10_PROD:-}" = 1 ] || die "port 8888 is the production endpoint: DSGB10_PROD=1"
-  [ -r "$KEY" ] || die "no API key file $KEY"
-  [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  if [ "$KEY" != "none" ]; then
+    [ -r "$KEY" ] || die "no API key file $KEY"
+    [ $((8#$(stat -c %a "$KEY") & 8#077)) = 0 ] || die "$KEY can be read by others: chmod 600 it"
+  fi
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
   [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
@@ -176,7 +178,10 @@ freeze() {  # the binaries as they are now, here, and the fleet file beside the 
     cp "$BIN" "$H/bin/$NAME.new" && mv -f "$H/bin/$NAME.new" "$H/bin/$NAME" &&
     cp "$FLEET" "$H/bin/fleet.conf.new" && mv -f "$H/bin/fleet.conf.new" "$H/bin/fleet.conf" &&
     cp "$FBIN" "$H/bin/dsfront.new" && mv -f "$H/bin/dsfront.new" "$H/bin/dsfront" &&
-    cp "$SRC/engine/server/tools/evict_cache.py" "$H/bin/"
+    local evict="$SRC/engine/server/tools/evict_cache.py"
+    [ -f "$evict" ] || evict="$(dirname "$SELF")/tools/evict_cache.py"
+    [ -f "$evict" ] || evict="$(dirname "$SELF")/../tools/evict_cache.py"
+    cp "$evict" "$H/bin/"
 }
 BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
@@ -230,7 +235,7 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
-    "${SSH[@]}" "$w" "cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" ||
+    "${SSH[@]}" "$w" "cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${LD_LIBRARY_PATH:+env LD_LIBRARY_PATH="$LD_LIBRARY_PATH"} bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" ||
       {
         log "starting rank $r on $w failed"
         reap_all 0
@@ -267,7 +272,7 @@ stop_engine() {  # rank 0 first: on SIGTERM a server ends the request in flight,
 
 start_front() {
   rotate "$LOGS/front.log"
-  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" --api-key-file "$KEY" \
+  "$H/bin/dsfront" serve $(addrs | sed "s|.*|--listen &:$PORT|") --engine-socket "$SOCK" $( [ "$KEY" != "none" ] && printf -- "--api-key-file %s" "$KEY" ) \
     --admin-socket "$ADMIN" --hold-s "$HOLD_S" --table-file "$RUN/front.table" $FARGS >> "$LOGS/front.log" 2>&1 < /dev/null 6>&- 8>&- 9>&- &
   FE=$! FE_T=$(date +%s)
   echo "$FE" > "$RUN/front.pid"
@@ -616,12 +621,13 @@ cmd_forget() {
     for r in 0 1 2 3; do
       d=$(fleet_rank "${dd:-$(fleet_get "RANK${r}_SPILL")}" "$r")
       [ -n "$d" ] || continue
-      f="d=$d; rm -f \$d/rank[0-3].service.spill \$d/rank[0-3].service.index \$d/rank[0-3].service.index.new"
-      f="$f \$d/server.service.index \$d/server.service.index.new; ls \$d 2> /dev/null | grep -c '[.]service[.]'"
+      printf -v qd '%q' "$d"
+      f="d=$qd; rm -f -- \"\$d\"/rank[0-3].service.spill \"\$d\"/rank[0-3].service.index \"\$d\"/rank[0-3].service.index.new"
+      f="$f \"\$d\"/server.service.index \"\$d\"/server.service.index.new; ls -- \"\$d\" 2> /dev/null | grep -c '[.]service[.]'"
       if [ "$r" = 0 ]; then
         n=$(bash -c "$f")
       else
-        n=$("${SSH[@]}" "${WS[r - 1]}" "$f")
+        n=$("${SSH[@]}" -- "${WS[r - 1]}" "$f")
       fi
       left=$((left + ${n:-1}))
     done

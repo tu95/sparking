@@ -20,6 +20,7 @@
 #include "kernels/dsk.h"
 #include "model/model.h"
 #include "model/ops.h"
+#include "model/tetris_gpu.cuh"
 
 namespace model {
 namespace detail {
@@ -76,20 +77,24 @@ struct LayerW {
 
 struct KvSrc {  // a kv-source layer's compressed KV, index keys and compressor carry (replicated)
   uint8_t *ckv, *csc, *ik, *iksc;
+  uint8_t* max_ksc = nullptr;  // Higham CSA2 per-64-key-page max ue8m0 scale (255 = conservative uncertified)
   int cap;
   float *carry_kv, *carry_sc;
+  float *tree_carry_kv = nullptr, *tree_carry_sc = nullptr;  // DDTree per-row ratio-2 carry staging [8][512]
   attn::Compressed compressed() const { return attn::Compressed{ckv, csc, cap}; }
-  attn::IndexKeys keys() const { return attn::IndexKeys{ik, iksc, cap}; }
+  attn::IndexKeys keys() const { return attn::IndexKeys{ik, iksc, cap, nullptr, 0, 0, max_ksc, 0}; }
   // session slots: slot s's buffers are slot 0's + s strides (whole caches of cap entries; the carries' 16
   // rows of kHead floats)
   size_t ckv_stride() const { return (size_t)cap * 256; }
   size_t csc_stride() const { return (size_t)cap * 32; }
   size_t ik_stride() const { return (size_t)cap * 64; }
   size_t iksc_stride() const { return (size_t)cap * 4; }
+  size_t max_ksc_stride() const { return (size_t)((cap + 63) / 64); }
   static constexpr size_t kCarryStride = 16 * kHead;  // floats
   KvSrc at(int s) const {
     KvSrc k = *this;
     k.ckv += s * ckv_stride(), k.csc += s * csc_stride(), k.ik += s * ik_stride(), k.iksc += s * iksc_stride();
+    if (k.max_ksc) k.max_ksc += s * max_ksc_stride();
     k.carry_kv += s * kCarryStride, k.carry_sc += s * kCarryStride;
     return k;
   }
@@ -142,6 +147,8 @@ struct Model::Impl {
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
   int unit_of[kMaxSlots] = {}, slot_ctx_[kMaxSlots] = {};
+  int slot_units(int s) const { return (s + 1 < nslots ? unit_of[s + 1] : nunits) - unit_of[s]; }
+  void reset_cur_slot_max_ksc();  // reset cur_slot's CSA2 max_ksc pages to 0xFF (uncertified) on st
   float2 *rope_plain, *rope_yarn;
   int kstride;
 
@@ -149,7 +156,8 @@ struct Model::Impl {
   bf16 *x, *mid, *y, *yraw, *sub, *part, *qa, *kvx, *q, *iqpre, *o, *hfin;
   float *pm[2], *a_pre, *a_post, *a_comb, *f_post, *f_comb, *hc_chunks, *amix;
   float *ckvf, *cscf, *wproj, *gl, *rwts, *ymoe, *logits, *lgath, *po, *pml;
-  uint8_t *yq, *ys, *oq, *os, *pack;
+  uint8_t *yq, *ys, *oq, *os, *o8q = nullptr, *o8s = nullptr, *pack;
+  uint8_t* skip_ix_d = nullptr;  // ATTN_ELIDE: [0]=ratio-1 (max_pos<=511), [1]=ratio-2 (max_pos<=1024)
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;
@@ -172,6 +180,8 @@ struct Model::Impl {
   // DSGB10_GATE_SEP=MODE[,LO,HI]: in steps of LO..HI rows (default 2..4) the MoE's first kernel does not
   // start under the router gate's GEMV: MODE 1 launches a no-op kernel between them. 0 / unset: today's launches.
   int gate_sep = 0, gate_sep_lo = 2, gate_sep_hi = 4;
+  // DSGB10_EXT_ROUTE=LO,HI[,PDL] (default off): run router_topk before dsk::moe so p.logits == nullptr.
+  int ext_route_lo = 1 << 30, ext_route_hi = 0, ext_route_pdl = 0;
   uint64_t n_done = 0;       // known finished
   uint64_t last_n = 0;       // the last step waited for
   cudaEvent_t ev_beg[ops::kOutSlots], ev_end[ops::kOutSlots];
@@ -241,25 +251,42 @@ struct Model::Impl {
   std::unique_ptr<detail::Prefill> pf;
   std::unique_ptr<detail::Store> store_s;
   std::unique_ptr<detail::Spec> spec;
+  // On-GPU MoE-TETRIS batch draft allocator (DSGB10_TETRIS=0|1, default 0)
+  bool tetris_on = false;
+  tetris::TetrisSlotState* tetris_states = nullptr;  // [kMaxUnits] physical unit states
+  tetris::TetrisStepMasks* tetris_masks = nullptr;   // per-step 4-tap masks
+  tetris::TetrisParams tetris_params{};
   bool mh_on = false;  // capturing a spec step: main_hidden at the inputs of layers 37-39
+  bool pf_wave_eager = false;  // batched wave prefill: run forward(R) eagerly without graph capture
   void spec_copy_save(int k, int R, cudaStream_t s);  // copy drafts: a wide spec body keeps kv source k's projections
   // stack4, the certified head (DSGB10_CERT=1; one-session spec steps whose rows are all greedy without top logprobs):
   // a coarse read of every vocabulary row (the drafter's FP8 copy of the head) with a rigorous bound per row, one
   // cross-rank threshold per step row, and the exact head kernel on the CTAs that the bound cannot exclude. The
   // sampler then finds the token the full head gives (cert_head, model.cu).
   struct Cert {
-    bool on = false, check = false;
-    int force = 0;        // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
-    float bscale = 1.f;   // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
+    bool on = false, check = false, sampled = false, wide = false;
+    int force = 0;         // DSGB10_CERT_FORCE=N: every Nth step runs every CTA (the fallback, exercised)
+    float bscale = 1.f;    // DSGB10_CERT_BSCALE: the bound scaled up (more survivors; measurement)
+    float delta_scale = 0.f;  // DSGB10_CERT_DELTA: Mode-2 top-p CTA threshold T - max(7.5, delta_scale * temp); 0 = off
     const uint8_t *h8 = nullptr, *h8s = nullptr;  // the FP8 copy and its scales (dspark's)
-    float *B = nullptr, *clog = nullptr, *xn = nullptr, *logits2 = nullptr;
+    float *B = nullptr, *Bw8 = nullptr, *clog = nullptr, *xn = nullptr, *xd = nullptr, *htile = nullptr, *logits2 = nullptr;
+    dsk::CertWideRow* wrow = nullptr;
+    uint64_t *cand64 = nullptr, *mask2d = nullptr;
     comm::ArgMax *cand = nullptr, *gcand = nullptr;
     uint8_t* mask = nullptr;
-    uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced
+    uint32_t *active = nullptr, *fb_flag = nullptr;
+    uint32_t* stats = nullptr;  // steps, rows checked, mismatches, surviving CTAs (sum), max ratio bits, max CTAs, forced/fb
   } cert;
   bool cert_cap = false;  // capturing a certified body
   void cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s);
   void cert_head(int R);
+  void cert_head_fallback(int max_r, bool force_r16);
+  ops::CertSample cert_sample_ctx(cudaGraphConditionalHandle h_fb, bool has_hfb, bool fb_switch) const;
+  void cert_head_wide(int R);
+  const uint8_t* skip_ix_ptr(int ratio) const {
+    if (!skip_ix_d) return nullptr;
+    return ratio == 1 ? skip_ix_d : (ratio == 2 ? skip_ix_d + 1 : nullptr);
+  }
 
   Impl(int r, const Options& op);
   ~Impl();
@@ -308,9 +335,12 @@ struct Model::Impl {
   void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);
   void indexer(int L, int R, int ctx);
   void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
-  void l2pf(int w, int L, int R);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
+  void l2pf(int w, int L, int R, int n_colls = 1);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
   // The step's device work, from the StepIn ring onwards: eager (flags: dumps, injection, logits) or captured.
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
+  // Split body (layers) and LM head for spec.cu graph sharing (body shared between plain and certified heads).
+  void forward_body(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
+  void forward_head(int R, bool use_cert, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   cudaGraphExec_t graph(int R, int ctx);  // captured on first use
@@ -337,16 +367,17 @@ struct Model::Impl {
   void prefill_engram(int a, int M, int set);  // the Engram lookups of positions [a, a + M) (hist's tokens)
   void engram_apply_p(int L, int M, int set);
   void boundary_p(int M, const bf16* sub, const bf16* res, const float* post, const float* comb, const float* pre,
-                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out);
-  void index_p(int L, int a, int M);
+                  bf16* out, int nL, int nh, float* pre_out, float* post_out, float* comb_out, int row_off = 0);
+  void index_p(int L, int a, int M, bool skip_ag = false);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
   void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void ffn_p(int L, int M);
+  void last_layer_m1_p(int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
   void wave_probe(int L, int a, int M);
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
-  void ring_copy(int L, int p0, int p1, int base, bool to_lin);
-  uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
+  void ring_copy(int L, int p0, int p1, int base, bool to_lin, cudaStream_t s = nullptr);
+  uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, int next_rows = 0);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
   void ced_project(int M);
@@ -399,6 +430,7 @@ struct Model::Impl {
   uint64_t launch_spec_batch(const SpecBatch& b);
   uint64_t launch_verify_batch(const SpecBatch& b);
   void engram_late_rows(int R, const int32_t* tok, const int32_t* pos, const int32_t* slot);
+  void engram_prefetch_tokens(int slot, int pos0, const int32_t* tok, int n);
 };
 
 }  // namespace model

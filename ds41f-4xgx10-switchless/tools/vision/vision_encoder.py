@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ p.add_argument("--model", default="/model")
 p.add_argument("--host", default="127.0.0.1")
 p.add_argument("--port", type=int, default=18950)
 p.add_argument("--max-images", type=int, default=100)
+p.add_argument("--cache-mib", type=int, default=1024, help="LRU embedding cache size in MiB (0 disables)")
 # The rows (image tokens) of all the images of one request together. Memory follows rows, not the number
 # of images: each row is 10 KiB here, again in the front-end and again in the engine. dsfront sends its
 # own cap (--max-image-rows, the same default) with each request; the lower of the two applies.
@@ -130,12 +132,73 @@ def _public(host, kind="image"):
     cluster); VISION_ALLOW_PRIVATE=1 lifts it for tests. `kind` names the input in the message."""
     import ipaddress
 
+    if not host or host.lower() == "localhost":
+        if os.environ.get("VISION_ALLOW_PRIVATE", "0") != "1":
+            raise MediaError("%s URL host %s is not a public address" % (kind, host))
+    infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    if not infos:
+        raise MediaError("cannot resolve %s URL host %s" % (kind, host))
     if os.environ.get("VISION_ALLOW_PRIVATE", "0") == "1":
-        return
-    for fam, _, _, _, sa in socket.getaddrinfo(host, None):
-        ip = ipaddress.ip_address(sa[0])
+        return infos[0][4][0]
+    chosen = None
+    for fam, _, _, _, sa in infos:
+        addr = sa[0].split("%")[0]
+        ip = ipaddress.ip_address(addr)
         if not ip.is_global or ip.is_multicast:
             raise MediaError("%s URL host %s is not a public address" % (kind, host))
+        if chosen is None:
+            chosen = addr
+    return chosen
+
+
+def _fetch_http_pinned(url, limit, kind="image"):
+    """Fetch http(s) URL while pinning the resolved IP on the TCP socket (no DNS-rebinding TOCTOU,
+    no FTP redirects, and no environment proxy bypass)."""
+    import http.client
+    import ssl
+    from urllib.parse import urljoin, urlsplit
+
+    cur = url
+    for _ in range(4):
+        u = urlsplit(cur)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise MediaError("%s url must be a data: URL or http(s)" % kind)
+        pinned_ip = _public(u.hostname, kind)
+        port = u.port or (443 if u.scheme == "https" else 80)
+        target = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        conn = http.client.HTTPConnection(target, port, timeout=20)
+        try:
+            conn.connect()
+            if u.scheme == "https":
+                ctx = ssl.create_default_context()
+                conn.sock = ctx.wrap_socket(conn.sock, server_hostname=u.hostname)
+            host_hdr = u.hostname if u.port is None else f"{u.hostname}:{u.port}"
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", host_hdr)
+            conn.putheader("User-Agent", "sparking-vision/1.0")
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                if not loc:
+                    raise MediaError("broken redirect fetching %s" % kind)
+                cur = urljoin(cur, loc)
+                continue
+            if resp.status != 200:
+                raise MediaError("upstream returned HTTP %d for %s" % (resp.status, kind))
+            b = resp.read(limit + 1)
+            if len(b) > limit:
+                raise MediaError("%s larger than %d bytes" % (kind, limit))
+            return b
+        except MediaError:
+            raise
+        except Exception as e:
+            raise MediaError("cannot fetch %s URL" % kind) from e
+        finally:
+            conn.close()
+    raise MediaError("too many redirects fetching %s" % kind)
 
 
 def fetch(record, max_bytes=None, kind="image"):
@@ -144,20 +207,7 @@ def fetch(record, max_bytes=None, kind="image"):
     limit = a.max_bytes if max_bytes is None else max_bytes
     url = record.get("url")
     if isinstance(url, str) and url.startswith(("http://", "https://")):
-        from urllib.parse import urlsplit
-        from urllib.request import HTTPRedirectHandler, Request, build_opener
-
-        class Redir(HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                _public(urlsplit(newurl).hostname or "", kind)
-                return super().redirect_request(req, fp, code, msg, hdrs, newurl)
-
-        _public(urlsplit(url).hostname or "", kind)
-        with build_opener(Redir).open(Request(url, headers={"User-Agent": "dsgx10-vision/1"}), timeout=20) as r:
-            b = r.read(limit + 1)
-        if len(b) > limit:
-            raise MediaError("%s larger than %d bytes" % (kind, limit))
-        return b
+        return _fetch_http_pinned(url, limit, kind)
     if isinstance(url, str) and url and not url.startswith("data:"):
         raise MediaError("%s url must be a data: URL or http(s)" % kind)  # no local paths over the API
     src = record.get("source")
@@ -282,6 +332,35 @@ def row_limit(req):
     return limit
 
 
+_emb_cache = OrderedDict()  # sha256 bytes -> (rows, hash_u64, grid, blob_bytes)
+_emb_cache_bytes = 0
+
+
+def _cache_get(digest):
+    hit = _emb_cache.get(digest)
+    if hit is not None:
+        _emb_cache.move_to_end(digest)
+    return hit
+
+
+def _cache_put(digest, entry):
+    global _emb_cache_bytes
+    cap = max(0, a.cache_mib) * (1 << 20)
+    if cap <= 0:
+        return
+    blob_len = len(entry[3])
+    if blob_len > cap:
+        return
+    old = _emb_cache.pop(digest, None)
+    if old is not None:
+        _emb_cache_bytes -= len(old[3])
+    while _emb_cache and _emb_cache_bytes + blob_len > cap:
+        _, evicted = _emb_cache.popitem(last=False)
+        _emb_cache_bytes -= len(evicted[3])
+    _emb_cache[digest] = entry
+    _emb_cache_bytes += blob_len
+
+
 def handle(req):
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
@@ -292,6 +371,19 @@ def handle(req):
         for k, r in enumerate(recs, 1):
             t0 = time.time()
             raw = fetch(r)
+            h = hashlib.sha256(raw).digest()
+            cached = _cache_get(h)
+            if cached is not None:
+                rows, hash_u64, g, blob = cached
+                total += rows
+                if total > limit:
+                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                      % (limit, k, len(recs), total))
+                ms = 1e3 * (time.time() - t0)
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.1f} ms (cache hit)")
+                continue
             patches, types, grid = measure(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -301,10 +393,11 @@ def handle(req):
             assert span.shape[0] == types.numel(), (span.shape, types.numel())
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
+            blob = span.view(torch.int16).cpu().numpy().tobytes()
+            hash_u64 = int.from_bytes(h[:8], "little")
+            _cache_put(h, (span.shape[0], hash_u64, g, blob))
+            blobs.append(blob)
+            out.append({"rows": span.shape[0], "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
     return out, b"".join(blobs)
 
@@ -319,38 +412,50 @@ def recv_exact(s, n):
     return bytes(b)
 
 
+_conn_sem = threading.BoundedSemaphore(8)
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
         global _last
-        s = self.request
-        while True:
-            try:
-                (n,) = struct.unpack("<I", recv_exact(s, 4))
-            except ConnectionError:
-                return
-            if n > (256 << 20):
-                return
-            try:
-                req = json.loads(recv_exact(s, n))
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+        if not _conn_sem.acquire(timeout=15.0):
+            return
+        try:
+            s = self.request
+            s.settimeout(30.0)
+            while True:
+                try:
+                    (n,) = struct.unpack("<I", recv_exact(s, 4))
+                except (ConnectionError, socket.timeout, OSError):
+                    return
+                if n > (64 << 20):
+                    return
+                try:
+                    req = json.loads(recv_exact(s, n))
+                    if "videos" in req:
+                        try:
+                            hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
+                        except MediaError:
+                            raise
+                        except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                            log("video error:", repr(e))
+                            raise MediaError("the video could not be processed") from e
+                    else:
+                        imgs, data = handle(req)
+                        hdr = {"ok": True, "images": imgs}
+                except (MediaError, TooManyRows) as e:
+                    log("media refusal:", repr(e))
+                    hdr, data = {"ok": False, "error": str(e)[:300]}, b""
+                    if isinstance(e, TooManyRows):
+                        hdr["code"] = "too_many_rows"
+                except Exception as e:  # noqa: BLE001
+                    log("error:", repr(e))
+                    hdr, data = {"ok": False, "error": "cannot read or decode image"}, b""
+                _last = time.time()
+                j = json.dumps(hdr).encode()
+                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+        finally:
+            _conn_sem.release()
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):

@@ -1,0 +1,17 @@
+# Install on each of the 4 DGX Sparks to persist ConnectX-7 hardware ASIC hairpin across reboots:
+#   1. Copy networking/{setup-nic-hairpin.sh,hairpin.conf,cx7_tx_tag} to /opt/dsgb10-hairpin/
+#   2. sudo cp networking/cx7-hairpin.service /etc/systemd/system/cx7-hairpin.service
+#   3. sudo systemctl daemon-reload && sudo systemctl enable --now cx7-hairpin.service
+[Unit]
+Description=ConnectX-7 hardware ASIC hairpin for 4x DGX Spark switchless RoCE ring (DSGB10_RING_DIRECT=3)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh up
+ExecStop=/bin/bash /opt/dsgb10-hairpin/setup-nic-hairpin.sh down
+
+[Install]
+WantedBy=multi-user.target

@@ -9,9 +9,9 @@ namespace model::ops {
 // wide64 (docs/wide64.md): a batch spec step of R > kDecodeRows rows runs the switch body of the smallest bucket
 // that holds it, its rows past R pad rows (copies of row R - 1, masked from every state write). Bodies 0 .. 15: R
 // rows exactly; 16 + i: kWideBuckets[i] rows.
-constexpr int kNumWideBuckets = 8;
+constexpr int kNumWideBuckets = 15;
 __host__ __device__ inline int wide_bucket_rows(int i) {
-  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64};
+  const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 208, 256};
   return b[i];
 }
 __host__ __device__ inline int spec_body(int R) {  // the switch body of a step of R rows
@@ -44,10 +44,21 @@ __host__ __device__ inline int copy_fit(int n, int xb) {
   return n;
 }
 
+// StepIn::copy_on bit flags:
+//   bit 0 (1): copy drafts enabled
+//   bit 1 (2): DSGB10_COPY_TAILFILL=1 (retain 4..7-token copies and fill remaining DSpark draft slots when compatible)
+//   bits 8..15: DSGB10_EXACT_SOLO wide-bucket mask for one-entry steps (d.copy_on >> 8)
+constexpr int32_t kCopyBitOn = 1;
+constexpr int32_t kCopyBitTailFill = 2;
+
 // Copy drafts (ops.h CopyWin): the drafts entry k takes from its window in this step, 0 for none; *at: their first
 // token in d.copy_tok. s: the entry's spec state (its first row's token and position, the draft module's choice);
-// avail: the rows the step has left for its drafts.
-__host__ __device__ inline int spec_copy_pick(const StepIn& d, int k, const SpecState& s, int avail, int* at) {
+// avail: the rows the step has left for its drafts. When DSGB10_COPY_TAILFILL=1 (kCopyBitTailFill) and tail_n != nullptr,
+// *tail_n receives the count of compatible DSpark tail drafts [nc + 1 .. nc + *tail_n] to append after a short copy.
+__host__ __device__ inline int spec_copy_pick(const StepIn& d, int k, const SpecState& s, int avail, int* at,
+                                              int* tail_n = nullptr) {
+  if (tail_n) *tail_n = 0;
+  const bool tailfill = (d.copy_on & kCopyBitTailFill) != 0;
   for (int w = 0; w < kCopyWin; ++w) {
     const CopyWin& c = d.copy[w];
     if (c.ent != k || c.n < 2 || c.off < 0 || c.off + c.n > kCopyTok) continue;
@@ -57,16 +68,45 @@ __host__ __device__ inline int spec_copy_pick(const StepIn& d, int k, const Spec
     if (t[0] != s.next_tok[0]) return 0;  // the window does not hold what the model wrote
     int n = c.n - 1 - off;
     if (n > c.max) n = c.max;
-    if (n > d.spos_end[k] - 1 - s.next_pos0) n = d.spos_end[k] - 1 - s.next_pos0;
+    const int pos_avail = d.spos_end[k] - 1 - s.next_pos0;
+    if (n > pos_avail) n = pos_avail;
     if (n > avail) n = avail;
-    n = copy_fit(n, d.copy_on >> 8);  // copy drafts: StepIn::copy_on's bits 8.. are the exact buckets of a one-entry step
+    if (n <= 0) return 0;
+    const int xb = d.copy_on >> 8;
+    n = copy_fit(n, xb);  // copy drafts: StepIn::copy_on's bits 8.. are the exact buckets of a one-entry step
     const int nk = s.next_rows < 1 ? 1 : s.next_rows > kSessTok ? kSessTok : s.next_rows;
     if (c.mode & 1)  // the draft module's gated drafts say otherwise: theirs
       for (int j = 1; j < nk && j <= n; ++j)
         if (s.next_tok[j] != t[j]) return 0;
-    if (n < nk) return 0;  // no more drafts than the module's own: theirs
-    *at = c.off + off + 1;
-    return n;
+    if (!tailfill || (c.mode & 1)) {
+      if (n < nk) return 0;  // no more drafts than the module's own: theirs
+      *at = c.off + off + 1;
+      return n;
+    }
+    if (n >= nk) {
+      *at = c.off + off + 1;
+      return n;
+    }
+    // DSGB10_COPY_TAILFILL=1: short copy (0 < n < nk).
+    // Fill remaining DSpark draft slots when copy aligns with DSpark at boundary n (t[n] == s.next_tok[n]),
+    // and retain 4..7-token copies instead of discarding them.
+    const int nd = nk - 1;
+    if (n < nd && t[n] == s.next_tok[n]) {
+      int tot = nd;
+      if (tot > pos_avail) tot = pos_avail;
+      if (tot > avail) tot = avail;
+      tot = copy_fit(tot, xb);
+      if (tot > n) {
+        if (tail_n) *tail_n = tot - n;
+        *at = c.off + off + 1;
+        return n;
+      }
+    }
+    if (n >= 4) {
+      *at = c.off + off + 1;
+      return n;
+    }
+    return 0;
   }
   return 0;
 }
@@ -91,8 +131,8 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
     nk = nk < 1 ? 1 : nk > kSessTok ? kSessTok : nk;
     if (d.copy_on) {
       base -= nk;
-      int at = 0;
-      const int nc = spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at);
+      int at = 0, ntail = 0;
+      const int nc = spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at, &ntail);
       if (nc > 0) {
         if (ncopy) ncopy[k] = nc;
         for (int j = 0; j <= nc && R < kMaxRows; ++j, ++R) {
@@ -101,8 +141,15 @@ __host__ __device__ inline int spec_batch_layout(StepIn& d, const SpecState* ss,
           d.slot[R] = d.sess_slot[k];
           d.sess[R] = k;
         }
+        for (int j = nc + 1; j <= nc + ntail && j < kSessTok && R < kMaxRows; ++j, ++R) {
+          d.tokens[R] = ss[k].next_tok[j];
+          d.pos[R] = ss[k].next_pos0 + j;
+          d.slot[R] = d.sess_slot[k];
+          d.sess[R] = k;
+        }
         continue;
       }
+      if ((d.copy_on >> 8) != 0 && nk > 1) nk = 1 + copy_fit(nk - 1, d.copy_on >> 8);
     }
     for (int j = 0; j < nk && R < kMaxRows; ++j, ++R) {
       d.tokens[R] = ss[k].next_tok[j];

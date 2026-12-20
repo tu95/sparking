@@ -20,21 +20,40 @@ namespace dsk {
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
                    int win_lo = 0);
+// High-occupancy 2-row 512-thread (16 warps/SM) sparse attention: shared FP8 window + in-CTA shared/private
+// partitioned FP4 top-k (enabled in sparse_attn_p via DSGB10_PF_ATTN_V2=1, or called directly for A/B tests).
+void sparse_attn_p_v2(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                      int win_lo = 0);
+void sparse_attn_p_v3(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
+                      int win_lo = 0);
+// Token-owner 64-head shared-KV sparse attention (CQSP-64): 1 CTA (512 threads = 4 head groups x 4 warps)
+// owns 1 query across all 64 heads, loading each packed KV block once for all 4 head groups (4x less global
+// KV traffic). q_pre / out are group-major: group g in 0..3 starts at base + g * grp_stride (in uint16_t).
+// sink64: [64] floats (4 groups of 16). Optional out_q/out_s write fused act_quant FP8 outputs directly.
+void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
+                     attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
+                     uint16_t* out, cudaStream_t s, int win_lo = 0, uint8_t* out_q = nullptr,
+                     uint8_t* out_s = nullptr);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
 // i < n = (pos[rows-1]+1)/ratio (0 past row r's own length), and with bkeys the block maxima (the row's
 // newest block pinned to 0xFFFF). max_n >= n sizes the grid; keys_stride >= max_n rounded up to 256.
 void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n,
-                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s);
+                   uint16_t* keys, int keys_stride, uint16_t* bkeys, int bkeys_stride, cudaStream_t s,
+                   uint32_t* gh = nullptr, bool pin_bkeys = true);
 // The indexer's selection for a prefill chunk's rows on this rank (ascending positions): batches of
 // `batch` rows, each scored (index_score_p) and then selected by attn::index_topk (torch.topk-exact: the
 // min(kmax, len) best positions ascending, -1 padded; out [rows][kmax]) while the batch's keys
 // [batch][keys_stride] are still in L2. With bkeys ([batch][keys_stride/8] scratch) also the pool of
-// layer 20: the best pool_k blocks of 8 positions [rows][pool_k].
+// layer 20: the best pool_k blocks of 8 positions [rows][pool_k]. Optional gh/bmax_scratch support
+// Wave 4C sub-linear ReLU-Chord upper-bound pruning (DSGB10_PF_IDX_PRUNE=1|2, default 0).
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
-                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s);
+                  int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, uint32_t* gh = nullptr,
+                  uint16_t* bmax_scratch = nullptr);
 
 // ---- compressor (prefill_comp.cu) -------------------------------------------------------------------
 // attn::compressor_project as a tensor-core GEMM (x [rows][5120] bf16 -> kv, score fp32 [rows][512];
@@ -74,6 +93,9 @@ struct HcBoundary {
   uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
+  bool write_x_out = true;            // false: skip writing x_out when callers only read xq/xs
+  bool discard_sub = false;           // discard dead L2 lines of sub after reading (128B aligned)
+  bool discard_res = false;           // discard dead L2 lines of res after reading (128B aligned)
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

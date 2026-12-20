@@ -48,6 +48,60 @@ __device__ __forceinline__ void widen16(const uint4& w, uint32_t s, uint32_t (&o
   }
 }
 
+// Streaming widen of 4 e4m3 weights (one u32) -> 2 bf16x2 words -> 1 mma_bf16 (2 live regs instead of 8, bit-exact).
+__device__ __forceinline__ void widen_mma4(float (&c)[4], uint32_t wword, __nv_bfloat162 f,
+                                           uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+  uint32_t lo = e4m3x2_bits_to_bf16x2(__byte_perm(wword, 0, 0x4140));
+  uint32_t hi = e4m3x2_bits_to_bf16x2(__byte_perm(wword, 0, 0x4342));
+  __nv_bfloat162 b0 = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&lo), f);
+  __nv_bfloat162 b1 = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&hi), f);
+  mma_bf16(c, a0, a1, a2, a3, *reinterpret_cast<uint32_t*>(&b0), *reinterpret_cast<uint32_t*>(&b1));
+}
+
+// Quantize RMSNormed rows directly into global FP8 q/qs distributed across CTAs in 1024-elem (32B qs-sector) chunks.
+// 100% bit-exact with rmsnorm_rows; zero cache-sector false sharing; 1 pass per CTA at K=5120, M<=8, grid=48.
+__device__ __forceinline__ void quant_norm_chunks(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                                  int M, int K, const float* __restrict__ r_arr, uint8_t* __restrict__ gq,
+                                                  uint8_t* __restrict__ gqs) {
+  // Wave 4C Evolved G04: split 512-thread CTA into sub-groups of 128 threads so multi-chunk CTAs (M=16)
+  // quantize up to 4 chunks in parallel with zero cache-sector false sharing and 0-bit diff.
+  const int nc = K / 8, tid = threadIdx.x, nt = blockDim.x;
+  const int chunk_c = (nc % 128 == 0) ? 128 : nc;  // 128*8 = 1024 elems (32B qs sector) when K%1024==0
+  const int cpr = nc / chunk_c;                    // chunks per row (5 at K=5120)
+  const int tot_ch = M * cpr;
+  const int n_sub = (chunk_c == 128 && (nt & 127) == 0) ? (nt >> 7) : 1;
+  const int sub_id = n_sub > 1 ? (tid >> 7) : 0;
+  const int sub_t = n_sub > 1 ? (tid & 127) : tid;
+  const int sub_nt = n_sub > 1 ? 128 : nt;
+  for (int ch = (int)blockIdx.x + sub_id * (int)gridDim.x; ch < tot_ch; ch += n_sub * (int)gridDim.x) {
+    const int row = ch / cpr, c0 = (ch - row * cpr) * chunk_c;
+    const float r = r_arr[row];
+    for (int dc = sub_t; dc < chunk_c; dc += sub_nt) {
+      const int c = c0 + dc;
+      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w + 8 * c));
+      const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (size_t)row * K + 8 * c));
+      const uint32_t* wp = &wv.x;
+      const uint32_t* vv = &xv.x;
+      float y[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        y[2 * j] = __bfloat162float(__float2bfloat16_rn(bf16_lo(wp[j]) * (bf16_lo(vv[j]) * r)));
+        y[2 * j + 1] = __bfloat162float(__float2bfloat16_rn(bf16_hi(wp[j]) * (bf16_hi(vv[j]) * r)));
+      }
+      float amax = fmaxf(fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3]))),
+                         fmaxf(fmaxf(fabsf(y[4]), fabsf(y[5])), fmaxf(fabsf(y[6]), fabsf(y[7]))));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      const uint32_t e = act_scale_byte(amax);
+      const float inv = __uint_as_float((254u - e) << 23);
+      const uint2 qv = make_uint2(e4m3x4_hw(y[0], y[1], y[2], y[3], inv),
+                                  e4m3x4_hw(y[4], y[5], y[6], y[7], inv));
+      *reinterpret_cast<uint2*>(gq + (size_t)row * K + 8 * c) = qv;
+      if ((dc & 3) == 0 && gqs) gqs[(size_t)row * (K / 32) + (c >> 2)] = (uint8_t)e;
+    }
+  }
+}
+
 // kBF16X's bytes, for T = N/8 * 2K/64 tiles (tile i: the i-th 512 bytes of the tile_fp8 layout; lane l
 // holds its bytes 16l .. 16l + 15, 8 values):
 //   [T][256 B]  sign and mantissa bytes (sign << 7 | mantissa): lane l's 8 values at 8l
@@ -77,16 +131,17 @@ __device__ __forceinline__ uint4 bf16x_dec(uint32_t s0, uint32_t s1, uint32_t e,
 }
 
 // A lane's load of a kBF16X step by the tile's header h: a raw tile's 16 bytes at r, or a coded one's 8 at s
-// and 4 at e (x, y; z). Predicated rather than branched (h is warp-uniform).
-__device__ __forceinline__ uint4 ldg_bf16x(uint32_t h, const uint8_t* r, const uint8_t* s, const uint8_t* e) {
+// and 4 at e (x, y; z), tagged L2::evict_first so the 256 MB LM head never evicts activations or L2-hot weights.
+__device__ __forceinline__ uint4 ldg_bf16x(uint32_t h, const uint8_t* r, const uint8_t* s, const uint8_t* e,
+                                           uint64_t pol) {
   uint4 v;
   asm volatile(
       "{\n\t.reg .pred p;\n\tsetp.lt.s32 p, %4, 0;\n\t"
-      "@p ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%5];\n\t"
-      "@!p ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%6];\n\t"
-      "@!p ld.global.nc.L1::no_allocate.u32 %2, [%7];\n\t}"
+      "@p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%5], %8;\n\t"
+      "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0, %1}, [%6], %8;\n\t"
+      "@!p ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %2, [%7], %8;\n\t}"
       : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-      : "r"(h), "l"(r), "l"(s), "l"(e));
+      : "r"(h), "l"(r), "l"(s), "l"(e), "l"(pol));
   return v;
 }
 
@@ -100,13 +155,13 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
                                             float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
                                             uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
                                             NormIn nin) {
-  static_assert(!NORM || (FMT != kWOA && !CC), "the norm prologue is for the bf16 tensor-core path");
+  static_assert(!NORM || !CC, "the norm prologue is for the tensor-core path");
   static_assert(RB == kLowRows || (RB == kMaxRows && !CC), "9..16 rows: tensor cores");
   constexpr bool kHi = RB > kLowRows;     // rows 8..15 in the upper half
-  constexpr bool kSx = NORM && !kHi;      // the normed rows in shared memory (otherwise normed as read)
+  constexpr bool kSx = false;             // on-the-fly rmsnorm8 keeps smem <= 4KB and full 100KB L1 cache active
   constexpr bool kB16 = FMT != kWOA;      // bf16 values (kBF16X: once decoded)
-  constexpr int KU = kB16 ? 4 : 2;  // steps per batch
-  constexpr int VPS = kB16 ? 32 : 64;  // k values per 64-byte step
+  constexpr int KU = (MT >= 4) ? 1 : ((FMT == kBF16X && MT == 2) ? 2 : (kB16 ? 4 : 2));
+  constexpr int VPS = kB16 ? 32 : 64;     // k values per 64-byte step
   extern __shared__ float red[];  // [wk][RB][rows_cta] (NORM: >= 256 + RB), up to 8 rows NORM: then x [M][K + 32] bf16
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -139,10 +194,10 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   const uint64_t rawq = FMT == kBF16X ? reinterpret_cast<uint64_t>(W + bf16x_raw_off(T) + 16 * lane) - (1ull << 40) : 0;
   // MMA: this lane's activation row (kHi: and row g + 8); CC: all rows, read per step
   __nv_bfloat16* sx = reinterpret_cast<__nv_bfloat16*>(red + max(wk * RB * rows_cta, 256 + RB));
-  const __nv_bfloat16* xrow = kSx ? sx + (live ? g : 0) * (K + 32) + 8 * t
+  const __nv_bfloat16* xrow = kSx ? sx + (live ? g : 0) * (K + 32) + (kB16 ? 8 : 16) * t
                                   : (NORM ? nin.x : x) + (size_t)(live ? g : 0) * ldx + xoff + (kB16 ? 8 : 16) * t;
   const __nv_bfloat16* xrow2 = (NORM ? nin.x : x) + (size_t)(live2 ? g + 8 : 0) * ldx + xoff + (kB16 ? 8 : 16) * t;
-  const __nv_bfloat16* nwrow = NORM ? nin.w + 8 * t : nullptr;  // kHi NORM: the norm weight, and the rows' 1/rms
+  const __nv_bfloat16* nwrow = NORM ? nin.w + (kB16 ? 8 : 16) * t : nullptr;  // NORM: the norm weight, and the rows' 1/rms
   float rr = 0.f, rr2 = 0.f;
 
   float c[MT][4];
@@ -154,6 +209,7 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
     for (int m = 0; m < RB; ++m) acc[i][m] = 0.f;
   }
 
+  const uint64_t pol_ef = FMT == kBF16X ? l2_policy_ef() : 0ull;
   uint4 ba[KU][MT], bb[KU][MT];
   uint32_t sa[KU][MT], sb[KU][MT];
   auto load = [&](uint4 (&b)[KU][MT], uint32_t (&s)[KU][MT], int p) {
@@ -165,7 +221,7 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           if constexpr (FMT == kBF16X) {
             const uint32_t h = __ldg(hrow[i] + p + u);
             b[u][i] = ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
-                                wrow[i] + (size_t)(p + u) * 256, srow[i] + (size_t)(p + u) * 128);
+                                wrow[i] + (size_t)(p + u) * 256, srow[i] + (size_t)(p + u) * 128, pol_ef);
           } else {
             b[u][i] = ldg_stream128(wrow[i] + (p + u) * 512);
             if (FMT == kWOA) s[u][i] = __ldg(srow[i] + 2 * (p + u));
@@ -189,7 +245,12 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
       if constexpr (!CC && !kHi) {
         if constexpr (kB16) {
           uint4 a = make_uint4(0, 0, 0, 0);
-          if (live) a = NORM ? *reinterpret_cast<const uint4*>(xrow + k0) : __ldg(reinterpret_cast<const uint4*>(xrow + k0));
+          if constexpr (NORM) {
+            const uint4 wn8 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
+            if (live) a = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0)), wn8, rr);
+          } else {
+            if (live) a = __ldg(reinterpret_cast<const uint4*>(xrow + k0));
+          }
 #pragma unroll
           for (int i = 0; i < MT; ++i) {
             const uint4& w = w16(b[u][i], i, p + u);
@@ -198,15 +259,26 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           }
         } else {
           uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0;
-          if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+          if constexpr (NORM) {
+            const uint4 wn0 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
+            const uint4 wn1 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0 + 8));
+            if (live) {
+              a0 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0)), wn0, rr);
+              a1 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8)), wn1, rr);
+            }
+          } else {
+            if (live) {
+              a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0));
+              a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+            }
+          }
 #pragma unroll
           for (int i = 0; i < MT; ++i) {
-            uint32_t wv[8];
-            widen16(b[u][i], s[u][i], wv);
-            mma_bf16(c[i], a0.x, 0u, a0.y, 0u, wv[0], wv[1]);
-            mma_bf16(c[i], a0.z, 0u, a0.w, 0u, wv[2], wv[3]);
-            mma_bf16(c[i], a1.x, 0u, a1.y, 0u, wv[4], wv[5]);
-            mma_bf16(c[i], a1.z, 0u, a1.w, 0u, wv[6], wv[7]);
+            const __nv_bfloat162 f = __bfloat162bfloat162(__ushort_as_bfloat16((uint16_t)((s[u][i] + 120u) << 7)));
+            widen_mma4(c[i], b[u][i].x, f, a0.x, 0u, a0.y, 0u);
+            widen_mma4(c[i], b[u][i].y, f, a0.z, 0u, a0.w, 0u);
+            widen_mma4(c[i], b[u][i].z, f, a1.x, 0u, a1.y, 0u);
+            widen_mma4(c[i], b[u][i].w, f, a1.z, 0u, a1.w, 0u);
           }
         }
       } else if constexpr (!CC) {  // 9..16 rows: rows g and g + 8
@@ -228,17 +300,29 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           }
         } else {
           uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0, a2 = a0, a3 = a0;  // row g: a0, a1; row g + 8: a2, a3
-          if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
-          if (live2)
-            a2 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), a3 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8));
+          if constexpr (NORM) {
+            const uint4 wn0 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
+            const uint4 wn1 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0 + 8));
+            if (live) {
+              a0 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0)), wn0, rr);
+              a1 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8)), wn1, rr);
+            }
+            if (live2) {
+              a2 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), wn0, rr2);
+              a3 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8)), wn1, rr2);
+            }
+          } else {
+            if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+            if (live2)
+              a2 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), a3 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8));
+          }
 #pragma unroll
           for (int i = 0; i < MT; ++i) {
-            uint32_t wv[8];
-            widen16(b[u][i], s[u][i], wv);
-            mma_bf16(c[i], a0.x, a2.x, a0.y, a2.y, wv[0], wv[1]);
-            mma_bf16(c[i], a0.z, a2.z, a0.w, a2.w, wv[2], wv[3]);
-            mma_bf16(c[i], a1.x, a3.x, a1.y, a3.y, wv[4], wv[5]);
-            mma_bf16(c[i], a1.z, a3.z, a1.w, a3.w, wv[6], wv[7]);
+            const __nv_bfloat162 f = __bfloat162bfloat162(__ushort_as_bfloat16((uint16_t)((s[u][i] + 120u) << 7)));
+            widen_mma4(c[i], b[u][i].x, f, a0.x, a2.x, a0.y, a2.y);
+            widen_mma4(c[i], b[u][i].y, f, a0.z, a2.z, a0.w, a2.w);
+            widen_mma4(c[i], b[u][i].z, f, a1.x, a3.x, a1.y, a3.y);
+            widen_mma4(c[i], b[u][i].w, f, a1.z, a3.z, a1.w, a3.w);
           }
         }
       } else {
@@ -280,19 +364,22 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   };
 
   load(ba, sa, p0);
+  if constexpr (NORM && FMT != kBF16X) {
+    if ((lane & 7) == 0) {
+      const int p_end = min(p1, p0 + KU + 16);
+      for (int p = p0 + KU; p < p_end; ++p)
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(wrow[i] + p * 512));
+    }
+  }
   pdl_launch_dependents();
   pdl_wait();
-  if constexpr (kSx) {
-    const bool first = blockIdx.x == 0;
-    rmsnorm_rows(nin.x, K, nin.w, M, K, nin.eps, red, sx, K + 32, first ? nin.q : nullptr, K, first ? nin.qs : nullptr,
-                 nullptr, nullptr);
-    __syncthreads();
-  } else if constexpr (NORM) {  // the rows' 1/rms (CTA 0: and the act_quant of the normed rows)
-    if (blockIdx.x == 0 && nin.q)
-      rmsnorm_rows<RB>(nin.x, K, nin.w, M, K, nin.eps, red, nullptr, 0, nin.q, K, nin.qs, nullptr, nullptr);
-    else
-      rmsnorm_scale<RB>(nin.x, K, M, K, nin.eps, red);
-    rr = red[256 + (live ? g : 0)], rr2 = red[256 + (live2 ? g + 8 : 0)];
+  if constexpr (NORM) {
+    rmsnorm_scale<RB>(nin.x, K, M, K, nin.eps, red);
+    rr = red[256 + (live ? g : 0)];
+    if constexpr (kHi) rr2 = red[256 + (live2 ? g + 8 : 0)];
+    if (nin.q) quant_norm_chunks(nin.x, nin.w, M, K, red + 256, nin.q, nin.qs);
     __syncthreads();  // read before the partial sums reuse red
   }
   for (int p = p0; p < p1; p += 2 * KU) {
@@ -308,16 +395,14 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const int r = wi_n * 8 * MT + 8 * i + 2 * t;
-        red[(wi_k * RB + g) * rows_cta + r] = c[i][0];
-        red[(wi_k * RB + g) * rows_cta + r + 1] = c[i][1];
+        *reinterpret_cast<float2*>(&red[(wi_k * RB + g) * rows_cta + r]) = make_float2(c[i][0], c[i][1]);
       }
     if constexpr (kHi)
       if (live2)
 #pragma unroll
         for (int i = 0; i < MT; ++i) {
           const int r = wi_n * 8 * MT + 8 * i + 2 * t;
-          red[(wi_k * RB + g + 8) * rows_cta + r] = c[i][2];
-          red[(wi_k * RB + g + 8) * rows_cta + r + 1] = c[i][3];
+          *reinterpret_cast<float2*>(&red[(wi_k * RB + g + 8) * rows_cta + r]) = make_float2(c[i][2], c[i][3]);
         }
   } else {
 #pragma unroll
@@ -347,17 +432,22 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
     }
     return;
   }
-  for (int idx = threadIdx.x; idx < M * rows_cta; idx += blockDim.x) {
-    const int m = idx / rows_cta, r = idx - m * rows_cta;
-    float v = 0.f;
-    for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + r];
-    if (yf) yf[(size_t)m * N + n_cta + r] = v;
-    else yb[(size_t)m * N + n_cta + r] = __float2bfloat16_rn(v);
+  const int pairs = rows_cta >> 1;
+  for (int idx = threadIdx.x; idx < M * pairs; idx += blockDim.x) {
+    const int m = idx / pairs, r2 = (idx - m * pairs) << 1;
+    float v0 = 0.f, v1 = 0.f;
+    for (int j = 0; j < wk; ++j) {
+      const float2 p = *reinterpret_cast<const float2*>(&red[(j * RB + m) * rows_cta + r2]);
+      v0 += p.x;
+      v1 += p.y;
+    }
+    if (yf) *reinterpret_cast<float2*>(yf + (size_t)m * N + n_cta + r2) = make_float2(v0, v1);
+    else *reinterpret_cast<__nv_bfloat162*>(yb + (size_t)m * N + n_cta + r2) = __floats2bfloat162_rn(v0, v1);
   }
 }
 
 template <int FMT, int MT, bool CC, bool NORM>
-__global__ void __launch_bounds__(512) k_gemv16(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+__global__ void __launch_bounds__(512, (FMT == kWOA && MT == 1 && !CC && !NORM) ? 2 : 1) k_gemv16(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
                                                  const uint8_t* __restrict__ S, int N, int K, int group_rows,
                                                  float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
                                                  uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
@@ -375,18 +465,21 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_r16(const __nv_bfloat16* __re
   gemv16_body<FMT, MT, false, NORM, kMaxRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
 
-// stack4 (the certified head): k_gemv16 for the CTAs whose mask byte is set; the others return without reading a weight
-// or writing an output. A CTA that runs is gemv16_body, the kernel's own arithmetic for its rows.
-template <int FMT, int MT, bool NORM>
-__global__ void __launch_bounds__(512) k_gemv16_masked(const uint8_t* __restrict__ mask, const __nv_bfloat16* __restrict__ x,
-                                                        int M, const uint8_t* __restrict__ W,
-                                                        const uint8_t* __restrict__ S, int N, int K, int group_rows,
-                                                        float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
-                                                        uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
-                                                        NormIn nin) {
+// stack4 (the certified head): k_gemv16 for the CTAs whose mask byte is set (or unset when invert != 0);
+// the others return without reading a weight or writing an output. A CTA that runs is gemv16_body.
+template <int FMT, int MT, bool NORM, int RB = kLowRows>
+__global__ void __launch_bounds__(512, (RB == kLowRows && MT == 1 && !NORM && FMT == kWOA) ? 2 : 1) k_gemv16_masked(
+    const uint8_t* __restrict__ mask, uint8_t invert, const int* __restrict__ M_ptr, const __nv_bfloat16* __restrict__ x,
+    int M, const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, int N, int K, int group_rows,
+    float* __restrict__ yf, __nv_bfloat16* __restrict__ yb, uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn,
+    int wk, NormIn nin) {
   pdl_wait();
-  if (!mask[blockIdx.x]) return;
-  gemv16_body<FMT, MT, false, NORM, kLowRows>(x, M, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
+  if ((mask[blockIdx.x] != 0) == (invert != 0)) {
+    pdl_launch_dependents();
+    return;
+  }
+  const int rows = M_ptr ? *M_ptr : M;
+  gemv16_body<FMT, MT, false, NORM, RB>(x, rows, W, S, N, K, group_rows, yf, yb, q, qs, wn, wk, nin);
 }
 
 template <int FMT, int MT, bool CC, bool NORM, int RB>
@@ -424,7 +517,7 @@ template <int FMT, int MT, int G, bool PRE>
 __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const uint8_t* __restrict__ W, int N, int K,
                                                        float* __restrict__ yf, int wn, int wk) {
   static_assert(FMT == kBF16 || FMT == kBF16X, "bf16 heads");
-  constexpr int RB = kMaxRows, KU = 4, VPS = 32;
+  constexpr int RB = kMaxRows, KU = (G * MT >= 4 ? 1 : 2), VPS = 32;
   extern __shared__ float red[];  // [wk][RB][rows_cta], at least 256 + RB
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -435,7 +528,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const u
   const uint8_t* wrow[MT];
   const uint8_t* srow[MT];
   const uint32_t* hrow[MT];
-  const size_t T = (size_t)(N / 8) * P;
+  const uint32_t T = (uint32_t)((size_t)(N / 8) * P);
 #pragma unroll
   for (int i = 0; i < MT; ++i) {
     const int n = n0 + 8 * i;
@@ -450,11 +543,8 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const u
   }
   const uint64_t rawq = FMT == kBF16X ? reinterpret_cast<uint64_t>(W + bf16x_raw_off(T) + 16 * lane) - (1ull << 40) : 0;
   const __nv_bfloat16* nwrow = nin.w + 8 * t;
-  int mg[G];
-  float rr[G], rr2[G];
-#pragma unroll
-  for (int q = 0; q < G; ++q) mg[q] = min(RB, M - RB * q);
-  auto xp = [&](int q, int r) { return nin.x + (size_t)(RB * q + r) * K + 8 * t; };
+  float rr[PRE ? 1 : G], rr2[PRE ? 1 : G];
+  auto mq_of = [&](int q) { return min(RB, M - RB * q); };
 
   float c[G][MT][4];
 #pragma unroll
@@ -462,100 +552,132 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rg(NormIn nin, int M, const u
 #pragma unroll
     for (int i = 0; i < MT; ++i) c[q][i][0] = c[q][i][1] = c[q][i][2] = c[q][i][3] = 0.f;
 
-  uint4 ba[KU][MT], bb[KU][MT];
-  auto load = [&](uint4 (&b)[KU][MT], int p) {
+  const uint64_t pol_ef = FMT == kBF16X ? l2_policy_ef() : 0ull;
+  constexpr bool kSingleBuf = (G * MT >= 6);
+  auto load_one = [&](uint4 (&b)[MT], int p) {
 #pragma unroll
-    for (int u = 0; u < KU; ++u)
-      if (p + u < p1)
-#pragma unroll
-        for (int i = 0; i < MT; ++i) {
-          if constexpr (FMT == kBF16X) {
-            const uint32_t h = __ldg(hrow[i] + p + u);
-            b[u][i] = ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
-                                wrow[i] + (size_t)(p + u) * 256, srow[i] + (size_t)(p + u) * 128);
-          } else {
-            b[u][i] = ldg_stream128(wrow[i] + (p + u) * 512);
-          }
-        }
+    for (int i = 0; i < MT; ++i) {
+      if constexpr (FMT == kBF16X) {
+        const uint32_t h = __ldg(hrow[i] + p);
+        b[i] = ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
+                         wrow[i] + (size_t)p * 256, srow[i] + (size_t)p * 128, pol_ef);
+      } else {
+        b[i] = ldg_stream128(wrow[i] + p * 512);
+      }
+    }
   };
-  auto comp = [&](uint4 (&b)[KU][MT], int p) {
+  auto comp_one = [&](uint4 (&w)[MT], int p) {
+    const int k0 = p * VPS;
 #pragma unroll
-    for (int u = 0; u < KU; ++u) {
-      if (p + u >= p1) break;
-      const int k0 = (p + u) * VPS;
-      uint4 w[MT];
+    for (int i = 0; i < MT; ++i) {
+      if constexpr (FMT == kBF16X) {
+        const uint32_t h = __ldg(hrow[i] + p);
+        if ((int)h >= 0) w[i] = bf16x_dec(w[i].x, w[i].y, w[i].z, h);
+      }
+    }
+    uint4 wn8 = make_uint4(0, 0, 0, 0);
+    if constexpr (!PRE) wn8 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
+    const __nv_bfloat16* xbase = nin.x + (size_t)k0 + 8 * t;
+#pragma unroll
+    for (int q = 0; q < G; ++q) {
+      const int mq = mq_of(q);
+      const __nv_bfloat16* xq = xbase + (size_t)(RB * q + g) * K;
+      uint4 a = make_uint4(0, 0, 0, 0), a2 = a;
+      if constexpr (PRE) {  // nin.x is the normalised copy (k_gemv16_prenorm)
+        if (g < mq) a = __ldg(reinterpret_cast<const uint4*>(xq));
+        if (g + 8 < mq) a2 = __ldg(reinterpret_cast<const uint4*>(xq + (size_t)8 * K));
+      } else {
+        if (g < mq) a = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xq)), wn8, rr[PRE ? 0 : q]);
+        if (g + 8 < mq) a2 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xq + (size_t)8 * K)), wn8, rr2[PRE ? 0 : q]);
+      }
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
-        w[i] = b[u][i];
-        if constexpr (FMT == kBF16X) {
-          const uint32_t h = __ldg(hrow[i] + p + u);
-          if ((int)h >= 0) w[i] = bf16x_dec(w[i].x, w[i].y, w[i].z, h);
-        }
+        mma_bf16(c[q][i], a.x, a2.x, a.y, a2.y, w[i].x, w[i].y);
+        mma_bf16(c[q][i], a.z, a2.z, a.w, a2.w, w[i].z, w[i].w);
       }
-      uint4 wn8 = make_uint4(0, 0, 0, 0);
-      if constexpr (!PRE) wn8 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
-#pragma unroll
-      for (int q = 0; q < G; ++q) {
-        uint4 a = make_uint4(0, 0, 0, 0), a2 = a;
-        if constexpr (PRE) {  // nin.x is the normalised copy (k_gemv16_prenorm)
-          if (g < mg[q]) a = __ldg(reinterpret_cast<const uint4*>(xp(q, g) + k0));
-          if (g + 8 < mg[q]) a2 = __ldg(reinterpret_cast<const uint4*>(xp(q, g + 8) + k0));
-        } else {
-          if (g < mg[q]) a = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xp(q, g) + k0)), wn8, rr[q]);
-          if (g + 8 < mg[q]) a2 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xp(q, g + 8) + k0)), wn8, rr2[q]);
-        }
-#pragma unroll
-        for (int i = 0; i < MT; ++i) {
-          mma_bf16(c[q][i], a.x, a2.x, a.y, a2.y, w[i].x, w[i].y);
-          mma_bf16(c[q][i], a.z, a2.z, a.w, a2.w, w[i].z, w[i].w);
-        }
-      }
+      if constexpr (G * MT >= 8) asm volatile("" ::: "memory");
     }
   };
-
-  load(ba, p0);
-  pdl_launch_dependents();
-  pdl_wait();
-  if constexpr (!PRE) {
+  if constexpr (kSingleBuf) {
+    pdl_launch_dependents();
+    pdl_wait();
+    if constexpr (!PRE) {
 #pragma unroll
-    for (int q = 0; q < G; ++q) {  // each group's 1/rms as the 16-row kernel computes it
-      rmsnorm_scale<RB>(nin.x + (size_t)RB * q * K, K, mg[q], K, nin.eps, red);
-      rr[q] = red[256 + (g < mg[q] ? g : 0)], rr2[q] = red[256 + (g + 8 < mg[q] ? g + 8 : 0)];
-      __syncthreads();
+      for (int q = 0; q < G; ++q) {
+        const int mq = mq_of(q);
+        rmsnorm_scale<RB>(nin.x + (size_t)RB * q * K, K, mq, K, nin.eps, red);
+        rr[PRE ? 0 : q] = red[256 + (g < mq ? g : 0)], rr2[PRE ? 0 : q] = red[256 + (g + 8 < mq ? g + 8 : 0)];
+        __syncthreads();
+      }
+    } else {
+      rr[0] = rr2[0] = 0.f;
+    }
+#pragma unroll 1
+    for (int p = p0; p < p1; ++p) {
+      uint4 wv[MT];
+      load_one(wv, p);
+      comp_one(wv, p);
     }
   } else {
+    uint4 ba[KU][MT], bb[KU][MT];
+    auto load = [&](uint4 (&b)[KU][MT], int p) {
 #pragma unroll
-    for (int q = 0; q < G; ++q) rr[q] = rr2[q] = 0.f;
-  }
-  for (int p = p0; p < p1; p += 2 * KU) {
-    if (p + KU < p1) load(bb, p + KU);
-    comp(ba, p);
-    if (p + KU >= p1) break;
-    if (p + 2 * KU < p1) load(ba, p + 2 * KU);
-    comp(bb, p + KU);
+      for (int u = 0; u < KU; ++u)
+        if (p + u < p1) load_one(b[u], p + u);
+    };
+    auto comp = [&](uint4 (&b)[KU][MT], int p) {
+#pragma unroll
+      for (int u = 0; u < KU; ++u)
+        if (p + u < p1) comp_one(b[u], p + u);
+    };
+    load(ba, p0);
+    pdl_launch_dependents();
+    pdl_wait();
+    if constexpr (!PRE) {
+#pragma unroll
+      for (int q = 0; q < G; ++q) {
+        const int mq = mq_of(q);
+        rmsnorm_scale<RB>(nin.x + (size_t)RB * q * K, K, mq, K, nin.eps, red);
+        rr[PRE ? 0 : q] = red[256 + (g < mq ? g : 0)], rr2[PRE ? 0 : q] = red[256 + (g + 8 < mq ? g + 8 : 0)];
+        __syncthreads();
+      }
+    } else {
+      rr[0] = rr2[0] = 0.f;
+    }
+    for (int p = p0; p < p1; p += 2 * KU) {
+      if (p + KU < p1) load(bb, p + KU);
+      comp(ba, p);
+      if (p + KU >= p1) break;
+      if (p + 2 * KU < p1) load(ba, p + 2 * KU);
+      comp(bb, p + KU);
+    }
   }
 #pragma unroll
   for (int q = 0; q < G; ++q) {
-    if (g < mg[q])
+    const int mq = mq_of(q);
+    if (g < mq)
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const int r = wi_n * 8 * MT + 8 * i + 2 * t;
-        red[(wi_k * RB + g) * rows_cta + r] = c[q][i][0];
-        red[(wi_k * RB + g) * rows_cta + r + 1] = c[q][i][1];
+        *reinterpret_cast<float2*>(&red[(wi_k * RB + g) * rows_cta + r]) = make_float2(c[q][i][0], c[q][i][1]);
       }
-    if (g + 8 < mg[q])
+    if (g + 8 < mq)
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const int r = wi_n * 8 * MT + 8 * i + 2 * t;
-        red[(wi_k * RB + g + 8) * rows_cta + r] = c[q][i][2];
-        red[(wi_k * RB + g + 8) * rows_cta + r + 1] = c[q][i][3];
+        *reinterpret_cast<float2*>(&red[(wi_k * RB + g + 8) * rows_cta + r]) = make_float2(c[q][i][2], c[q][i][3]);
       }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < mg[q] * rows_cta; idx += blockDim.x) {
-      const int m = idx / rows_cta, r = idx - m * rows_cta;
-      float v = 0.f;
-      for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + r];
-      yf[(size_t)(RB * q + m) * N + n_cta + r] = v;
+    const int pairs = rows_cta >> 1;
+    for (int idx = threadIdx.x; idx < mq * pairs; idx += blockDim.x) {
+      const int m = idx / pairs, r2 = (idx - m * pairs) << 1;
+      float v0 = 0.f, v1 = 0.f;
+      for (int j = 0; j < wk; ++j) {
+        const float2 fp = *reinterpret_cast<const float2*>(&red[(j * RB + m) * rows_cta + r2]);
+        v0 += fp.x;
+        v1 += fp.y;
+      }
+      *reinterpret_cast<float2*>(yf + (size_t)(RB * q + m) * N + n_cta + r2) = make_float2(v0, v1);
     }
     __syncthreads();
   }
@@ -604,7 +726,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv16_rgx(const __nv_bfloat16* __re
   static_assert(FMT == kBF16 || FMT == kWOA, "bf16 or widened FP8 weights");
   constexpr int RB = kMaxRows;
   constexpr bool kB16 = FMT != kWOA;
-  constexpr int KU = kB16 ? 4 : 2, VPS = kB16 ? 32 : 64;
+  constexpr int KU = kB16 ? 4 : (G >= 3 ? 1 : 2), VPS = kB16 ? 32 : 64;
   extern __shared__ float red[];  // [wk][RB][rows_cta]
   const int rows_cta = wn * 8 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
@@ -901,8 +1023,7 @@ void launch16(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
   if (q && rows_cta % 32) die("gemv16: fused act_quant needs 32 rows per CTA (mt*wn = 4), got %d", rows_cta);
   size_t smem = (size_t)cfg.wk * RB * rows_cta * sizeof(float);
   if (NORM) {
-    smem = (size_t)std::max(cfg.wk * RB * rows_cta, 256 + RB) * sizeof(float) +
-           (RB == kLowRows ? (size_t)M * (K + 32) * 2 : 0);
+    smem = (size_t)std::max(cfg.wk * RB * rows_cta, 256 + RB) * sizeof(float);
     static size_t attr = 48 * 1024;
     if (smem > attr) {
       CUDA_CHECK(cudaFuncSetAttribute(gemv16_kernel<FMT, MT, CC, NORM, RB>(), cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1113,20 +1234,57 @@ void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float 
 }
 
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st) {
-  if (M < 1 || M > kLowRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, uint8_t invert,
+                            const int* M_ptr, bool force_r16) {
+  if (M < 1 || M > kMaxRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 256)
     die("gemv_bf16x_norm_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
   const NormIn nin{x, norm_w, eps, nullptr, nullptr, nullptr};
   const int rows_cta = cfg.wn * 8 * 2;
   if (N % rows_cta) die("gemv_bf16x_norm_masked: N=%d not a multiple of %d", N, rows_cta);
-  const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float) + (size_t)M * (K + 32) * 2;
+  const bool r16 = force_r16 || M > kLowRows;
+  if (r16) {
+    const size_t smem = (size_t)std::max(cfg.wk * kMaxRows * rows_cta, 256 + kMaxRows) * sizeof(float);
+    static size_t attr16 = 48 * 1024;
+    if (smem > attr16) {
+      CUDA_CHECK(cudaFuncSetAttribute(k_gemv16_masked<kBF16X, 2, true, kMaxRows>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+      attr16 = smem;
+    }
+    launch_pdl(k_gemv16_masked<kBF16X, 2, true, kMaxRows>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st,
+               cfg.pdl, mask, invert, M_ptr, (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf,
+               (__nv_bfloat16*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+    return;
+  }
+  const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float);
   static size_t attr = 48 * 1024;
   if (smem > attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_gemv16_masked<kBF16X, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv16_masked<kBF16X, 2, true, kLowRows>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     attr = smem;
   }
-  launch_pdl(k_gemv16_masked<kBF16X, 2, true>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, mask,
-             (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr,
+  launch_pdl(k_gemv16_masked<kBF16X, 2, true, kLowRows>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st,
+             cfg.pdl, mask, invert, M_ptr, (const __nv_bfloat16*)nullptr, M, X, (const uint8_t*)nullptr, N, K, N, yf,
+             (__nv_bfloat16*)nullptr, (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+}
+
+void gemv_bf16x_masked(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, GemvCfg cfg,
+                       const uint8_t* mask, cudaStream_t st, uint8_t invert, const int* M_ptr, bool force_r16) {
+  if (M < 1 || M > kMaxRows || cfg.mt != 2 || cfg.wn * cfg.wk > 16 || K % 32)
+    die("gemv_bf16x_masked: unsupported call M=%d K=%d mt=%d", M, K, cfg.mt);
+  const NormIn nin{};
+  const int rows_cta = cfg.wn * 8 * 2;
+  if (N % rows_cta) die("gemv_bf16x_masked: N=%d not a multiple of %d", N, rows_cta);
+  const bool r16 = force_r16 || M > kLowRows;
+  if (r16) {
+    const size_t smem = (size_t)cfg.wk * kMaxRows * rows_cta * sizeof(float);
+    launch_pdl(k_gemv16_masked<kBF16X, 2, false, kMaxRows>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st,
+               cfg.pdl, mask, invert, M_ptr, x, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr,
+               (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+    return;
+  }
+  const size_t smem = (size_t)cfg.wk * kLowRows * rows_cta * sizeof(float);
+  launch_pdl(k_gemv16_masked<kBF16X, 2, false, kLowRows>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st,
+             cfg.pdl, mask, invert, M_ptr, x, M, X, (const uint8_t*)nullptr, N, K, N, yf, (__nv_bfloat16*)nullptr,
              (uint8_t*)nullptr, (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
 }
 

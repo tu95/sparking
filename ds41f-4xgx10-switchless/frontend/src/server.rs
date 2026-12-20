@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_messages_prompt, Delta, EncodeOptions, EncodedPrompt, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 pub struct ServerConfig {
     pub model_name: String,
     pub api_key: Option<String>,
+    pub api_key_file: Option<std::path::PathBuf>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
     /// Copy drafts (`--prediction`): pass a request's `prediction` text to the engine as token ids (drafts
@@ -70,6 +71,23 @@ pub struct ServerConfig {
 /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
 
+/// Monotonic counters for /metrics (sparkDash reads them as `tensorfold:*`).
+///
+/// `CACHED_TOTAL` counts the prompt tokens whose KV was reused, and those sit *inside*
+/// `PROMPT_TOTAL` (see `Done::cached_tokens`): sparkDash derives prefill as `prompt - cached`,
+/// so the two are a subset relation, never a partition. The clamp at the update site keeps that
+/// true even if an engine ever reports a reuse length past the prompt it was handed.
+pub(crate) static GEN_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROMPT_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CACHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TTFT_US_SUM: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TTFT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Prefill time as the engine measured it (`Done::prefill_us`: prefill started -> first token),
+/// over completed requests. TTFT is not that quantity (it also covers the gate and the submit round
+/// trip), so the prefill rate divides the computed tokens, `prompt - cached`, by these.
+pub(crate) static PREFILL_US_SUM: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PREFILL_COUNT: AtomicU64 = AtomicU64::new(0);
+
 pub struct App {
     pub cfg: ServerConfig,
     pub tok: Arc<Tokenizer>,
@@ -77,8 +95,9 @@ pub struct App {
     pub gate: Arc<Gate>,
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
-    sessions: Mutex<SessionTable>,
-    think_end_id: Option<u32>,
+    pub(crate) sessions: Mutex<SessionTable>,
+    pub(crate) think_end_id: Option<u32>,
+    live_key: Mutex<(Option<String>, Option<SystemTime>, Instant)>,
     counter: AtomicU64,
 }
 
@@ -87,7 +106,43 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        let init_mtime = cfg.api_key_file.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
+        let live_key = Mutex::new((cfg.api_key.clone(), init_mtime, Instant::now()));
+        Arc::new(App {
+            cfg,
+            tok,
+            engine,
+            gate,
+            image_rows,
+            sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
+            think_end_id,
+            live_key,
+            counter: AtomicU64::new(0),
+        })
+    }
+
+    /// Return the active API key, hot-reloading from `--api-key-file` when its mtime changes.
+    pub fn current_api_key(&self) -> Option<String> {
+        let Some(ref path) = self.cfg.api_key_file else {
+            return self.cfg.api_key.clone();
+        };
+        let mut guard = self.live_key.lock().unwrap();
+        if guard.2.elapsed() >= Duration::from_millis(250) {
+            guard.2 = Instant::now();
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mtime = meta.modified().ok();
+                if mtime != guard.1 {
+                    if let Ok(raw) = std::fs::read_to_string(path) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            guard.0 = Some(trimmed.to_string());
+                            guard.1 = mtime;
+                        }
+                    }
+                }
+            }
+        }
+        guard.0.clone()
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -108,7 +163,7 @@ impl App {
         }
     }
 
-    fn random_hex(&self, n: usize) -> String {
+    pub(crate) fn random_hex(&self, n: usize) -> String {
         // splitmix64 over time and a counter: ids only need to be unique
         let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
@@ -126,10 +181,56 @@ impl App {
     }
 }
 
+pub(crate) fn with_cors(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert("access-control-allow-origin", "*".parse().unwrap());
+    h.insert("access-control-allow-methods", "GET, POST, HEAD, OPTIONS".parse().unwrap());
+    h.insert(
+        "access-control-allow-headers",
+        "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, \
+         anthropic-workspace-id, anthropic-dangerous-direct-browser-access, \
+         x-claude-code-session-id, x-claude-code-agent-id, x-claude-code-parent-agent-id, \
+         x-claude-code-request-class, x-claude-code-agent-type, x-claude-code-compaction, \
+         x-claude-code-context-compacted, x-claude-code-prev-tool-durations, \
+         x-claude-code-prompt-id, Accept"
+            .parse()
+            .unwrap(),
+    );
+    resp
+}
+
+pub(crate) fn with_retry_headers(mut resp: Response, status: StatusCode) -> Response {
+    let code = status.as_u16();
+    if code == 429 || code == 500 || code == 502 || code == 503 || code == 504 {
+        resp.headers_mut().insert("x-should-retry", "true".parse().unwrap());
+    } else if (400..500).contains(&code) {
+        resp.headers_mut().insert("x-should-retry", "false".parse().unwrap());
+    }
+    resp
+}
+
+async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.method() == axum::http::Method::OPTIONS {
+        return with_cors(StatusCode::NO_CONTENT.into_response());
+    }
+    with_cors(next.run(req).await)
+}
+
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
-    body_limit(routes, max_body).with_state(app)
+    let routes = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
+        .route("/models", get(models))
+        .route("/v1/models/{*id}", get(model_by_id))
+        .route("/models/{*id}", get(model_by_id))
+        .route("/v1/chat/completions", post(chat))
+        .route("/chat/completions", post(chat));
+    let routes = crate::agents::register_routes(routes);
+    body_limit(routes, max_body)
+        .layer(axum::middleware::from_fn(cors_middleware))
+        .with_state(app)
 }
 
 /// Bodies over `max` bytes are answered 413 before a handler runs.
@@ -137,29 +238,30 @@ fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -
     routes.layer(axum::extract::DefaultBodyLimit::max(max))
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
-fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
     ApiError(status, kind.to_string(), msg.into()).response()
 }
 
 /// A request's failure: its status, error type and message. The answer, or once a stream has started
 /// (a stream that waited at the gate), its error event.
-struct ApiError(StatusCode, String, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String, pub(crate) String);
 
 impl ApiError {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"error": {"message": self.2, "type": self.1, "param": null, "code": self.0.as_u16()}})
     }
-    fn response(&self) -> Response {
-        (self.0, [("content-type", "application/json")], self.json().to_string()).into_response()
+    pub(crate) fn response(&self) -> Response {
+        let r = (self.0, [("content-type", "application/json")], self.json().to_string()).into_response();
+        with_cors(with_retry_headers(r, self.0))
     }
 }
 
 /// Refused at the gate: 503, with Retry-After as an answer.
-fn refused(r: Refused) -> ApiError {
+pub(crate) fn refused(r: Refused) -> ApiError {
     let msg = match r {
         Refused::Held(t) => format!("the engine has been down for the {} s this request waited (the ring is lent to a development job, or the engine restarts); try again later", t.as_secs()),
         Refused::Closing => "the server is shutting down".into(),
@@ -212,27 +314,59 @@ pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::Ro
 
 /// A stream that waits for the engine carries an SSE comment this often, so that a client's idle
 /// timeout sees bytes (and so does a long prefill's wait for its first token).
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-fn bad_request(msg: impl Into<String>) -> Response {
+pub(crate) fn bad_request(msg: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
 
-fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(key) = &app.cfg.api_key else { return Ok(()) };
-    let got = headers
+/// Constant-time byte comparison that does not short-circuit on length mismatch.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let max = a.len().max(b.len());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..max {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= std::hint::black_box((x ^ y) as usize);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn anthropic_error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
+    let body = json!({"type": "error", "error": {"type": kind, "message": msg.into()}});
+    let r = (status, [("content-type", "application/json")], body.to_string()).into_response();
+    with_cors(with_retry_headers(r, status))
+}
+
+pub(crate) fn check_auth_fmt(app: &App, headers: &HeaderMap, anthropic: bool) -> Result<(), Response> {
+    let Some(key) = app.current_api_key() else { return Ok(()) };
+    let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
         .map(str::trim)
-        .unwrap_or("");
-    // constant-time comparison
-    let ok = got.len() == key.len() && got.bytes().zip(key.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    if ok {
+        .filter(|s| !s.is_empty());
+    let x_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let got = bearer.or(x_key).unwrap_or("");
+    if !got.is_empty() && ct_eq(got.as_bytes(), key.as_bytes()) {
         Ok(())
+    } else if anthropic {
+        Err(anthropic_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid x-api-key or Authorization header",
+        ))
     } else {
         Err(error(StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key"))
     }
+}
+
+pub(crate) fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
+    check_auth_fmt(app, headers, false)
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
@@ -246,14 +380,105 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     }
 }
 
+/// The `/metrics` body: the two gauges, the counters and the summaries, in the Prometheus text
+/// exposition format. Built from the statics alone, so a test reads the exposition without a server.
+fn metrics_body(running: u32, waiting: u32) -> String {
+    format!(
+        "# TYPE tensorfold:requests_running gauge\ntensorfold:requests_running {running}\n\
+# TYPE tensorfold:requests_waiting gauge\ntensorfold:requests_waiting {waiting}\n\
+# TYPE tensorfold:generation_tokens_total counter\ntensorfold:generation_tokens_total {}\n\
+# TYPE tensorfold:prompt_tokens_total counter\ntensorfold:prompt_tokens_total {}\n\
+# TYPE tensorfold:prompt_tokens_cached_total counter\ntensorfold:prompt_tokens_cached_total {}\n\
+# TYPE tensorfold:time_to_first_token_seconds summary\ntensorfold:time_to_first_token_seconds_sum {}\ntensorfold:time_to_first_token_seconds_count {}\n\
+# TYPE tensorfold:request_prefill_seconds summary\ntensorfold:request_prefill_seconds_sum {}\ntensorfold:request_prefill_seconds_count {}\n",
+        GEN_TOTAL.load(Ordering::Relaxed),
+        PROMPT_TOTAL.load(Ordering::Relaxed),
+        CACHED_TOTAL.load(Ordering::Relaxed),
+        TTFT_US_SUM.load(Ordering::Relaxed) as f64 / 1e6,
+        TTFT_COUNT.load(Ordering::Relaxed),
+        PREFILL_US_SUM.load(Ordering::Relaxed) as f64 / 1e6,
+        PREFILL_COUNT.load(Ordering::Relaxed)
+    )
+}
+
+/// Load gauges for the pipeline scheduler and sparkDash, under the names the TensorFold serve used
+/// (`tensorfold:requests_running`, `tensorfold:requests_waiting`). Unauthenticated, like /health.
+async fn metrics(State(app): State<Arc<App>>) -> Response {
+    let (running, waiting) = app.gate.load();
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], metrics_body(running, waiting)).into_response()
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    /// Every series a scraper reads is present and every sample is a number: a missing or misnamed
+    /// series is how a dashboard silently shows nothing.
+    #[test]
+    fn the_exposition_has_every_series() {
+        let body = metrics_body(2, 1);
+        let series = [
+            "tensorfold:requests_running 2",
+            "tensorfold:requests_waiting 1",
+            "tensorfold:generation_tokens_total ",
+            "tensorfold:prompt_tokens_total ",
+            "tensorfold:prompt_tokens_cached_total ",
+            "tensorfold:time_to_first_token_seconds_sum ",
+            "tensorfold:time_to_first_token_seconds_count ",
+            "tensorfold:request_prefill_seconds_sum ",
+            "tensorfold:request_prefill_seconds_count ",
+        ];
+        for want in series {
+            assert!(body.contains(want), "{want} missing from /metrics:\n{body}");
+        }
+        let samples: Vec<&str> = body.lines().filter(|l| l.starts_with("tensorfold:")).collect();
+        assert_eq!(samples.len(), series.len(), "/metrics:\n{body}");
+        for line in samples {
+            let (name, value) = line.rsplit_once(' ').expect("a sample line has a value");
+            assert!(value.parse::<f64>().is_ok(), "not a number: {line}");
+            assert!(name.starts_with("tensorfold:"), "unprefixed series: {line}");
+        }
+    }
+}
+
+fn make_model_json(app: &App, id: &str) -> Value {
+    let max_len = app.engine.info().map(|i| i.max_context).unwrap_or(1_048_576);
+    json!({
+        "id": id,
+        "display_name": id,
+        "description": "DeepSeek-V4.1-Flash on 4x NVIDIA DGX Spark (SparKing switchless 200G RDMA ring, 1M ctx, tools, vision, reasoning)",
+        "object": "model",
+        "created": 1740000000,
+        "owned_by": "SparKing",
+        "root": app.cfg.model_name,
+        "max_model_len": max_len,
+        "capabilities": {
+            "vision": app.cfg.vision_addr.is_some(),
+            "tools": true,
+            "reasoning": true,
+        }
+    })
+}
+
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let max_len = app.engine.info().map(|i| i.max_context);
-    let body = json!({"object": "list", "data": [{
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len}]});
+    let body = json!({"object": "list", "data": [make_model_json(&app, &app.cfg.model_name)]});
+    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+}
+
+async fn model_by_id(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(r) = check_auth(&app, &headers) {
+        return r;
+    }
+    let id = id.trim_matches('/');
+    let name = if id.is_empty() { app.cfg.model_name.as_str() } else { id };
+    let body = make_model_json(&app, name);
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -262,6 +487,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    pub special_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub stream: bool,
@@ -373,6 +599,9 @@ pub fn effort_budget(v: Option<&Value>, default: i64) -> Result<i64, String> {
         None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => {
             let t = s.trim().to_ascii_lowercase();
+            if t == "off" {
+                return Ok(0);
+            }
             if let Some((_, budget)) = EFFORT_LEVELS.iter().find(|(name, _)| *name == t) {
                 return Ok(budget.unwrap_or(default));
             }
@@ -424,7 +653,7 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
 
 /// A tool call for the API, as 1017's tool_calls_to_openai_format makes it: a `namespace::name` the
 /// model wrote is the bare name, with the namespace beside the function (api_tool_name).
-fn tool_call_json(enc: Encoding, index: Option<usize>, id_hex: String, name: &str, args: String) -> Value {
+pub(crate) fn tool_call_json(enc: Encoding, index: Option<usize>, id_hex: String, name: &str, args: String) -> Value {
     let (ns, name) = api_tool_name(enc, name);
     let mut call = json!({"id": format!("call_{id_hex}"), "type": "function", "function": {"name": name, "arguments": args}});
     if let Some(i) = index {
@@ -500,12 +729,31 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
 
+    if let Some(rf) = r.get("response_format").filter(|v| v.is_object()) {
+        crate::agents::apply_response_format_in_place(&mut messages, rf);
+    }
+
     // tools, hosted on a leading system message
-    let tool_choice_none = r.get("tool_choice").and_then(Value::as_str) == Some("none");
-    let tools: Vec<Value> = match r.get("tools") {
+    let (tool_choice_none, tool_choice_hint, forced_tool_name) = crate::agents::parse_tool_choice(r.get("tool_choice"));
+    let mut tools: Vec<Value> = match r.get("tools") {
         Some(Value::Array(ts)) if !ts.is_empty() && !tool_choice_none => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
         _ => Vec::new(),
     };
+    if let Some(ref target) = forced_tool_name {
+        let filtered: Vec<Value> = tools
+            .iter()
+            .filter(|t| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) == Some(target.as_str()))
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            tools = filtered;
+        }
+    }
+    if let Some(hint) = tool_choice_hint {
+        if !tools.is_empty() {
+            crate::agents::prepend_system_hint(&mut messages, &hint);
+        }
+    }
     if !tools.is_empty() {
         if messages[0]["role"] != "system" {
             messages.insert(0, json!({"role": "system", "content": ""}));
@@ -536,6 +784,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let switch = |v: Option<&'_ Value>| v.filter(|v| !v.is_null()).map(|v| truthy(Some(v)));
     let switches = [
         r.get("thinking").filter(|v| !v.is_null()).map(thinking_switch).transpose()?.flatten(),
+        switch(r.get("enable_thinking")),
         switch(ctk.and_then(|c| c.get("thinking"))),
         switch(ctk.and_then(|c| c.get("enable_thinking"))),
         switch(reasoning.and_then(|c| c.get("enabled"))),
@@ -552,7 +801,9 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let prompt = encoded.text;
+    let special_spans = encoded.special_spans;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
@@ -592,6 +843,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
     Ok(Prepared {
         prompt,
+        special_spans,
         mode,
         tools: !tools.is_empty(),
         stream,
@@ -613,14 +865,14 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
 // ------------------------------------------------------------------ generation
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Finish {
+pub(crate) enum Finish {
     Stop,
     Length,
     ToolCalls,
 }
 
 impl Finish {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Finish::Stop => "stop",
             Finish::Length => "length",
@@ -629,15 +881,15 @@ impl Finish {
     }
 }
 
-struct Usage {
-    prompt: usize,
-    cached: u32,
-    completion: usize,
-    reasoning: usize,
+pub(crate) struct Usage {
+    pub(crate) prompt: usize,
+    pub(crate) cached: u32,
+    pub(crate) completion: usize,
+    pub(crate) reasoning: usize,
 }
 
 impl Usage {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"prompt_tokens": self.prompt, "completion_tokens": self.completion,
                "total_tokens": self.prompt + self.completion,
                "prompt_tokens_details": {"cached_tokens": self.cached},
@@ -646,14 +898,15 @@ impl Usage {
 }
 
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
-struct Gen {
+pub(crate) struct Gen {
     app: Arc<App>,
     /// counts the request in flight at the gate until it ends (or its client goes away)
     _pass: Pass,
-    req_id: u64,
-    session_id: u64,
+    pub(crate) req_id: u64,
+    pub(crate) session_id: u64,
     prompt_text: String,
-    prompt_ids: Vec<u32>,
+    pub(crate) prompt_ids: Vec<u32>,
+    img_spans: Option<Vec<crate::session::ImageSpanKey>>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -672,9 +925,13 @@ struct Gen {
 }
 
 impl Gen {
+    pub(crate) fn matched_stop(&self) -> Option<&str> {
+        self.stopper.matched()
+    }
+
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
-    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<(Finish, Usage), String>> {
+    pub(crate) async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<(Finish, Usage), String>> {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
@@ -683,6 +940,7 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
+                    GEN_TOTAL.fetch_add(t.ids.len() as u64, Ordering::Relaxed);
                     for &id in &t.ids {
                         self.ids.push(id);
                         if self.stopped.is_some() {
@@ -750,10 +1008,23 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    if let Some(spans) = &self.img_spans {
+                        self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
+                    } else {
+                        self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                    }
+                    // cached is the reused prefix of the prompt, not an extra counter: sparkDash
+                    // derives prefill as prompt - cached, so clamp instead of letting it exceed.
+                    let prompt = self.prompt_ids.len();
+                    let usage = Usage { prompt, cached: d.cached_tokens.min(prompt as u32), completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    PROMPT_TOTAL.fetch_add(usage.prompt as u64, Ordering::Relaxed);
+                    CACHED_TOTAL.fetch_add(usage.cached as u64, Ordering::Relaxed);
+                    TTFT_US_SUM.fetch_add((ttft * 1e6) as u64, Ordering::Relaxed);
+                    TTFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                    PREFILL_US_SUM.fetch_add(d.prefill_us, Ordering::Relaxed);
+                    PREFILL_COUNT.fetch_add(1, Ordering::Relaxed);
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -802,12 +1073,16 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            if let Some(spans) = &self.img_spans {
+                self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
+            } else {
+                self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            }
         }
     }
 }
 
-async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
+pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError> {
     let unavailable = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
@@ -818,6 +1093,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let special_spans = p.special_spans.clone();
         let parts = p.prediction.clone();
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
@@ -832,8 +1108,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
-            let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = if special_spans.is_some() {
+                let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
+                let mut t = app2.sessions.lock().unwrap();
+                t.plan_ids(ids)
+            } else {
+                let mut t = app2.sessions.lock().unwrap();
+                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+            };
             (plan, released, pred)
         })
         .await
@@ -891,6 +1173,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         session_id: plan.session_id,
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
+        img_spans: None,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -921,8 +1204,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, ep) = (app.clone(), EncodedPrompt { text: p.prompt.clone(), special_spans: p.special_spans.clone() });
+        tokio::task::spawn_blocking(move || app2.tok.encode_prompt(&ep, app2.cfg.tokenize_threads))
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
@@ -941,28 +1224,51 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let session_id = (1u64 << 63) | u64::from_str_radix(&app.random_hex(15), 16).unwrap_or(1);
+    let img_spans: Vec<crate::session::ImageSpanKey> = starts
+        .iter()
+        .zip(&enc.rows)
+        .zip(&enc.hashes)
+        .map(|((&start, &rows), &hash)| crate::session::ImageSpanKey { start, rows, hash })
+        .collect();
+    let (plan, released) = app.sessions.lock().unwrap().plan_images(ids, &img_spans);
+    for id in released {
+        app.engine.release(id);
+    }
+    let session_id = plan.session_id;
     let submit = Submit {
         req_id: 0,
         session_id,
-        base_session_id: 0,
+        base_session_id: plan.base_session_id,
         seed: p.seed.unwrap_or(0),
         temperature: p.temperature,
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
+        flags: FLAG_KEEP | crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
         n_top_logprobs: 0,
-        prefix_hint: 0,
+        prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
+        prompt: plan.ids.clone(),
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = app.engine.submit(submit).map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e))?;
+    let (req_id, rx) = match app.engine.submit(submit) {
+        Ok(v) => v,
+        Err(e) => {
+            app.sessions.lock().unwrap().abandon(session_id);
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
+        }
+    };
+    let how = if plan.base_session_id != 0 {
+        format!("session {session_id} fork of {} (reused {} ids)", plan.base_session_id, plan.reused)
+    } else if plan.reused > 0 {
+        format!("session {session_id} in place (reused {} ids)", plan.reused)
+    } else {
+        format!("session {session_id} new (kept)")
+    };
     eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; session {session_id} (not kept)",
-        ids.len()
+        "req {req_id} images: {n_images} ({n_rows} rows), encoder {encoder_ms:.0} ms; prompt {} ids; {how}",
+        plan.ids.len()
     );
     Ok(Gen {
         app: app.clone(),
@@ -970,7 +1276,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         req_id,
         session_id,
         prompt_text: p.prompt.clone(),
-        prompt_ids: ids,
+        prompt_ids: plan.ids,
+        img_spans: Some(img_spans),
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1065,11 +1372,11 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
         "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish.as_str()}],
         "usage": usage.json()});
-    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+    (StatusCode::OK, [("content-type", "application/json"), ("x-reasoning-included", "1")], body.to_string()).into_response()
 }
 
 /// The request's record, with --dump-dir.
-fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
+pub(crate) fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
     if let Some(dir) = &app.cfg.dump_dir {
         let rec = json!({"request": req, "prompt": p.prompt, "ids": gen.prompt_ids, "session": gen.session_id, "req_id": gen.req_id});
         if let Err(e) = std::fs::write(dir.join(format!("{:06}.json", gen.req_id)), rec.to_string()) {
@@ -1160,7 +1467,9 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response()
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response();
+    resp.headers_mut().insert("x-reasoning-included", "1".parse().unwrap());
+    resp
 }
 
 #[cfg(test)]
@@ -1171,6 +1480,7 @@ pub(crate) mod tests {
         ServerConfig {
             model_name: "m".into(),
             api_key: None,
+            api_key_file: None,
             max_tokens_cap: 32768,
             prediction: true,
             prediction_max: 65536,

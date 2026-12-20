@@ -20,14 +20,17 @@ __device__ __forceinline__ float block_sum128(float v, float* red) {
 __device__ __forceinline__ void emit_row(int r, bool prev, const float* kv, const float* score, const int* pos,
                                          const CompressorWeights& w, const CompressorCarry& carry,
                                          const float2* table, const Compressed& ckv, const IndexKeys& ik,
-                                         uint16_t* dbg_latent, int dbg_base) {
+                                         uint16_t* dbg_latent, int dbg_base, const TreeMeta* tree = nullptr,
+                                         int ckv_s_rel = 0, int ik_s_rel = 0) {
   __shared__ float lat[kHead];
   __shared__ float ikv[kIdxDim];
   __shared__ float red[4];
   int t = threadIdx.x, ratio = w.ratio;
   int p = pos[r];
   if ((p + 1) % ratio != 0) return;
+  const bool tree_on = tree && tree->on;
   int j = p / ratio;
+  const int par = tree_on ? (int)tree->parent[r] : (prev ? (r - 1) : -1);
   // pool the group (ratio 2: per-channel softmax over its two positions), round to bf16
   float v[4];
 #pragma unroll
@@ -36,8 +39,8 @@ __device__ __forceinline__ void emit_row(int r, bool prev, const float* kv, cons
     if (ratio == 1) {
       v[i] = kv[(size_t)r * kHead + c];
     } else {
-      const float* kv0 = prev ? kv + (size_t)(r - 1) * kHead : carry.kv + (size_t)((p - 1) & 15) * kHead;
-      const float* s0p = prev ? score + (size_t)(r - 1) * kHead : carry.score + (size_t)((p - 1) & 15) * kHead;
+      const float* kv0 = par >= 0 ? kv + (size_t)par * kHead : carry.kv + (size_t)((p - 1) & 15) * kHead;
+      const float* s0p = par >= 0 ? score + (size_t)par * kHead : carry.score + (size_t)((p - 1) & 15) * kHead;
       float a0 = kv0[c], s0 = s0p[c];
       float a1 = kv[(size_t)r * kHead + c], s1 = score[(size_t)r * kHead + c];
       float m = fmaxf(s0, s1);
@@ -102,13 +105,16 @@ __device__ __forceinline__ void emit_row(int r, bool prev, const float* kv, cons
     ikv[65 + 2 * t] = bfround(x1);
   }
   __syncthreads();
+  const int out_ik = tree_on ? (ik_s_rel + r) : j;
+  const int out_ckv = tree_on ? (ckv_s_rel + r) : j;
   {
     float x = ikv[t];
     float s = fp4_e8m0_scale(warp_max(fabsf(x)));
     uint32_t code = fp4_code(x, s);
     uint32_t hi = __shfl_down_sync(0xffffffffu, code, 1);
-    if ((lane & 1) == 0) ik.k[(size_t)j * (kIdxDim / 2) + fp4x128_byte(t / 2)] = (uint8_t)(code | (hi << 4));
-    if (lane == 0) ik.sc[(size_t)j * 4 + wid] = f_to_ue8m0(s);
+    if ((lane & 1) == 0) ik.k[(size_t)out_ik * (kIdxDim / 2) + fp4x128_byte(t / 2)] = (uint8_t)(code | (hi << 4));
+    if (lane == 0) ik.sc[(size_t)out_ik * 4 + wid] = f_to_ue8m0(s);
+    if (t == 0 && ik.max_ksc && !tree_on) ik.max_ksc[j >> 6] = 255u;  // conservative uncertified sentinel until 64-key page finalizes
   }
   // KV entry: RoPE on the latent's last 64 dims at j*ratio, then fp4 with an e4m3 scale per 16.
   // Thread t owns channels [4t, 4t+4): four threads per 16-block, threads 112..127 hold the RoPE dims.
@@ -130,15 +136,24 @@ __device__ __forceinline__ void emit_row(int r, bool prev, const float* kv, cons
   am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
   float s = fp4_e4m3_scale(am);
   uint32_t c0 = fp4_code(e[0], s), c1 = fp4_code(e[1], s), c2 = fp4_code(e[2], s), c3 = fp4_code(e[3], s);
-  uint8_t* dst = ckv.kv + (size_t)j * (kHead / 2) + 2 * t;
+  uint8_t* dst = ckv.kv + (size_t)out_ckv * (kHead / 2) + 2 * t;
   dst[0] = (uint8_t)(c0 | (c1 << 4));
   dst[1] = (uint8_t)(c2 | (c3 << 4));
-  if ((t & 3) == 0) ckv.sc[(size_t)j * 32 + t / 4] = f_to_e4m3(s);
+  if ((t & 3) == 0) ckv.sc[(size_t)out_ckv * 32 + t / 4] = f_to_e4m3(s);
 }
 
 // ratio 2: keep row r's projections in the carry slot of its position (carry: row r's session's)
 __device__ __forceinline__ void carry_row(int r, const float* kv, const float* score, const int* pos,
-                                          const CompressorCarry& carry) {
+                                          const CompressorCarry& carry, const TreeMeta* tree = nullptr) {
+  if (tree && tree->on) {
+    if (carry.tree_kv && carry.tree_score) {
+      for (int c = threadIdx.x; c < kHead; c += blockDim.x) {
+        carry.tree_kv[(size_t)r * kHead + c] = kv[(size_t)r * kHead + c];
+        carry.tree_score[(size_t)r * kHead + c] = score[(size_t)r * kHead + c];
+      }
+    }
+    return;
+  }
   int slot = pos[r] & 15;
   for (int c = threadIdx.x; c < kHead; c += blockDim.x) {
     carry.kv[slot * kHead + c] = kv[(size_t)r * kHead + c];

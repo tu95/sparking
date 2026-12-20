@@ -40,6 +40,10 @@ struct PLayer {
   uint8_t *ckv = nullptr, *cgate = nullptr;  // compressor wkv / wgate [512] (kv sources), bf16 tiled (L2)
   uint8_t *ewkv = nullptr, *eskv = nullptr;  // Engram wkv: [rank][6400] (L1), scales [rank][200][192]
   uint8_t *wob = nullptr, *sob = nullptr;    // wo_b: [rank][5120][2048] (L1, each rank's K slice), scales
+  // TOA (DSGB10_PF_TOA=1, L < 20): 3-remote-rank zero-self-copy pointers & owned remote buffers
+  const uint8_t *wqb_p[kRanks] = {}, *sqb_p[kRanks] = {}, *woa_p[kRanks] = {}, *soa_p[kRanks] = {};
+  uint8_t *wqb_buf = nullptr, *sqb_buf = nullptr, *woa_buf = nullptr, *soa_buf = nullptr;
+  float* sink64 = nullptr;  // [kRanks][kHeads] = 64 floats
 };
 
 struct Prefill {
@@ -61,6 +65,7 @@ struct Prefill {
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
   int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
+  int idx_batch = kIdxBatch;
   uint16_t *keys, *bkeys, *topkey, *poolkey;
   uint8_t* iqf;  // the dense scans' queries (attn::IndexQ): codes, scales, head weights of this rank's rows
   uint32_t* iqsc;
@@ -68,6 +73,15 @@ struct Prefill {
   void* moe_ws;
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
   cudaEvent_t ev_grp[kColGroups], ev_cs;
+  cudaStream_t l2s = nullptr, ps = nullptr;
+  cudaEvent_t ev_l2_up = nullptr, ev_l2_d[6] = {}, ev_l2_r[4] = {}, ev_l2_p[4] = {}, ev_l2_a[4] = {};
+  size_t l2_persist_max = 0, l2_win_bytes = 0;
+  void* l2_win_ptr = nullptr;
+  void* l2_zero_ptr = nullptr;
+  size_t l2_zero_bytes = 0;
+  bool yq_h0_inflight = false;
+  int yq_h0_q0 = 0;
+  bool toa = false;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last
@@ -84,6 +98,18 @@ struct Prefill {
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
   std::vector<uint32_t> ids[2];
   PLayer pl[kLayers];
+  // Static CUDA Graphs for M=1 (slot 0) and M=128 CED replay (slot 1) FFN + distributed wo_b tail
+  cudaGraphExec_t ffn_g[2][kLayers] = {};
+  cudaGraphExec_t wob_g[2][kLayers] = {};
+  uint8_t ffn_seen[2][kLayers] = {};
+  uint8_t wob_seen[2][kLayers] = {};
+  ~Prefill() {
+    for (int m = 0; m < 2; ++m)
+      for (int l = 0; l < kLayers; ++l) {
+        if (ffn_g[m][l]) cudaGraphExecDestroy(ffn_g[m][l]);
+        if (wob_g[m][l]) cudaGraphExecDestroy(wob_g[m][l]);
+      }
+  }
 };
 
 }  // namespace model::detail
