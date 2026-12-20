@@ -2,7 +2,7 @@
 # SPEED-Bench (qualitative split) with NVIDIA AIPerf against an OpenAI-compatible endpoint,
 # plus timestamped copies of the engine's per-request log lines so that draft acceptance
 # can be attributed to categories afterwards (tools/bench/speed_bench_table.py).
-# Results and method: ds41f-4xgx10-switchless/docs/speed-bench.md
+# Results and method: docs/speed-bench.md
 #
 # usage: speed_bench.sh NAME CONCURRENCY INPUT.jsonl [extra aiperf args...]
 #   NAME         run name; artifacts go to runs/NAME/artifacts, logs to runs/NAME/logs

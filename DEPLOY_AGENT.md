@@ -1,19 +1,19 @@
-# SparKing (`v0.2.0`) — Autonomous Agent Deployment Playbook (4× NVIDIA DGX Spark)
+# sparking (`v0.2.1`) — Autonomous Agent Deployment Playbook (4× NVIDIA DGX Spark)
 
-> **SparKing — 专注最快的无交换机方案的 DGX Spark 推理引擎**
+> **sparking — Fastest Switchless 4× NVIDIA DGX Spark Inference Engine**
 >
 > This document is designed to be fetched and executed directly by a Coding Agent (**Claude Code / Codex / OpenClaw / Cursor**) running on Rank 0 of a **4× NVIDIA DGX Spark (`GB10`, `sm_121a`, 128 GiB unified memory per node)** cluster connected via a **switchless 200G ConnectX-7 ring** (or a 200G RoCE switch) — including stock DGX OS boxes running **580-series drivers with no CUDA 13.5 toolkit and no local build needed**. Execute every step in order, verify every check, and report final endpoints, memory headroom, and verification numbers to the user.
 
 ---
 
-## 0. Target Architecture & Default Production Profile (`SparKing v0.2.0` — 100% Full-Precision DeepSeek)
+## 0. Target Architecture & Default Production Profile (`sparking v0.2.1` — 100% Full-Precision DeepSeek)
 
 - **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` native weights (official FP8/BF16 format — **zero added quantization, zero expert pruning, zero relaxed acceptance (`RELAX=0`), and `ENABLE_OEA=0` zero lossy multi-user MoE re-routing by default**; optional `.safetensors` overlays supported via `dsw_patch`).
 - **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity), with automatic `3003 MHz` GPU clock lock, Cortex-X925 core/IRQ isolation, and `0 MiB` Swap across all 4 nodes.
 - **Default Local NVMe KV Cache Pool (`io_uring` Zero-Copy `READ_FIXED/WRITE_FIXED`, Explicit Disk Notice to User)**: **`128 GiB` per node on local PCIe 5.0 ×4 NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`, **`14.84 GB/s/disk` (`102.3%` spec) read / `13.08 GB/s/disk` (`100.6%` spec) write**, `59.36 GB/s` 4-node aggregate). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool; users with tighter disks can override via `DISK_GIB=<N>`.
-- **Engine**: `SparKing v0.2.0` — 100% full-precision Blackwell `sm_121a` Prefill (`17.2k–18.5k tok/s` cold `4K–256K`, `16.2k tok/s` cold `1M` in `60.7s`, `95.0%–98.3%` roofline) & Wide Speculative Decode (MiaAI-Lab `sparkDash`: `Code c1/c4/c8/c16 = 210.8 / 327.7 / 427.9 / 561.5 tok/s`, `Structured c1/c8/c16 = 201.2 / 827.9 / 1,206.0 tok/s`, `JSON c1/c8/c16 = 169.6 / 643.0 / 943.6 tok/s`, `Prose c1/c8/c16 = 118.8 / 332.4 / 477.4 tok/s`, `distinct 16 = 423.9 tok/s`, `Pi-Agent x16 Interleaved P/D = 1,890.4 new_pf+gen tok/s`, `DSGB10_CERT_CHECK=1` `11,304` checks `0 mismatches`), CUDA 13.5.1 `FULL-LTO` static binary, native `--encoding 1214`, `--max-tokens 262144`.
+- **Engine**: `sparking v0.2.1` — 100% full-precision Blackwell `sm_121a` Prefill (`16.2k–17.2k tok/s` end-to-end cold `16K–1M`, `60.7s` cold `1M`, `17.5k–18.5k tok/s` GPU Tensor-Core roofline) & Wide Speculative Decode + Dynamic Mixed `P+D` Scheduler (`DSGB10_SCHED_PD=1`, live zero-restart hot-tunable `DSGB10_PD_POLICY=normal|auto|prefill|custom` [default `normal` / `decode` max-speed mode] via `~/dsgb10/pd-policy.conf` & `:8000` `/api/admin/pd-policy`; `Code 1x/8x/16x = 210.8 / 435.5 / 597.0 tok/s`, `Structured 1x/8x/16x = 201.2 / 867.6 / 1,304.2 tok/s`, `JSON 16x = 943.6 tok/s`, `Prose 16x = 477.4 tok/s`, `distinct 16 = 429.3 tok/s`, `Claude Code /v1/messages 16x Interleaved P/D = 261.8 gen tok/s [675ms Warm TTFT, 7,543 ctx+gen tok/s]`, `DSGB10_CERT_CHECK=1` `11,304` checks `0 mismatches`), CUDA 13.5.1 `FULL-LTO` static binary, native `--encoding 1214`, `--max-tokens 262144`.
 - **Services on Rank 0**:
-  - Unified Single-Port Pure C++20 Single-Page Console & Multi-Protocol Agent Gateway (`sparking_webui` / `dsgb10_webui`, ~14 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load, live zero-restart API Key viewing/editing/rotation, live Request Inspector, and full OpenAI Chat/Completions/Responses + Anthropic Messages + SGLang APIs): `http://<rank0-ip>:8000/`
+  - Unified Single-Port Pure C++20 Single-Page Console & Multi-Protocol Agent Gateway (`sparking_webui` / `dsgb10_webui`, ~14 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load, live zero-restart API Key viewing/editing/rotation, live zero-restart P/D scheduler policy switching `prefill/auto/decode/custom`, live Request Inspector, and full OpenAI Chat/Completions/Responses + Anthropic Messages + SGLang APIs): `http://<rank0-ip>:8000/`
   - Internal high-throughput Rust frontend (`dsfront`, `--encoding 1214`, hot-reloads `--api-key-file` in `<250 ms`): `http://127.0.0.1:8888/v1` (proxied seamlessly through `:8000`)
   - Optional ConnectX-7 Hardware ASIC Hairpin RDMA unit on all 4 nodes: `cx7-hairpin.service` (auto-detected by `serve-tp4-ring-cu135.sh`)
   - Vision Encoder sidecar (optional, enabled by default, DNS-pinned SSRF-hardened, 1024 MiB SHA-256 LRU cache): `127.0.0.1:18950`
@@ -49,12 +49,12 @@ Checklist:
 
 ---
 
-## 2. Pull Prebuilt `SparKing v0.2.0` ARM64 Release Bundle (Zero Compilation)
+## 2. Pull Prebuilt `sparking v0.2.1` ARM64 Release Bundle (Zero Compilation)
 
 Fetch the verified `aarch64` `sm_121a` CUDA 13.5 Full-LTO release tarball on Rank 0:
 
 ```bash
-RELEASE_TAG="v0.2.0"
+RELEASE_TAG="v0.2.1"
 TARBALL="sparking-${RELEASE_TAG}-aarch64-sm121a-cu135.tar.gz"
 BASE_URL="${GH_MIRROR:-}https://github.com/tu95/sparking/releases/download/${RELEASE_TAG}"
 
@@ -72,7 +72,7 @@ ls -la "$BUNDLE_DIR/bin" "$BUNDLE_DIR/scripts"
 ```
 
 Included prebuilt binaries in `$BUNDLE_DIR/bin/` (all verified `aarch64` / `sm_121a`):
-- `dsgb10_rank` — 4-rank TP=4 `SparKing` inference engine (CUDA 13.5.1 `FULL-LTO`, `0` spill kernels, lossless Prefill & Wide Speculative Decode)
+- `dsgb10_rank` — 4-rank TP=4 `sparking` inference engine (CUDA 13.5.1 `FULL-LTO`, `0` spill kernels, lossless Prefill & Wide Speculative Decode)
 - `dsfront` — OpenAI-compatible Rust HTTP frontend (`--encoding 1214`, Prometheus `/metrics`, Vision/Video, predicted outputs)
 - `dsgb10_webui` — Pure C++20 4-node real-time GPU telemetry & multi-concurrency benchmark Web UI
 - `cx7_tx_tag` — ConnectX-7 RDMA-TX EtherType tagging daemon for switchless hardware ASIC hairpin forwarding
@@ -95,13 +95,13 @@ if [ ! -f ~/dsgb10/api-key ]; then
 fi
 ```
 
-*(Optional build from source: `git clone https://github.com/tu95/sparking.git`, build engine with `cmake -S ds41f-4xgx10-switchless/engine -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc -DDSGB10_LTO=FULL && cmake --build build -j20`, and build `dsfront` with `cd ds41f-4xgx10-switchless/frontend && cargo build --release`.)*
+*(Optional build from source: `git clone https://github.com/tu95/sparking.git`, build engine with `cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc -DDSGB10_LTO=FULL && cmake --build build -j20`, and build `dsfront` with `cd frontend && cargo build --release`.)*
 
 ---
 
 ## 3. Configure 200G ConnectX-7 Switchless Ring & Optional Hardware Hairpin (`cx7-hairpin.service`)
 
-Ensure `~/dsgb10/fleet.conf` defines your 4-node ConnectX-7 topology (template in `ds41f-4xgx10-switchless/fleet/homelab.conf`), verify RDMA links with `ring_test` (`0 errors`, `> 20 GB/s` per link), and on switchless 4-node rings optionally enable persistent ConnectX-7 hardware ASIC hairpin forwarding across all 4 nodes:
+Ensure `~/dsgb10/fleet.conf` defines your 4-node ConnectX-7 topology (template in `fleet/homelab.conf`), verify RDMA links with `ring_test` (`0 errors`, `> 20 GB/s` per link), and on switchless 4-node rings optionally enable persistent ConnectX-7 hardware ASIC hairpin forwarding across all 4 nodes:
 
 ```bash
 # Generate per-node hairpin.conf from fleet.conf on Rank 0, then install cx7-hairpin.service on each node:
@@ -161,7 +161,7 @@ done
 
 ---
 
-## 6. Start `SparKing v0.2.0` (`:8888`) and Pure C++20 Multi-Node Web UI (`:8000`)
+## 6. Start `sparking v0.2.1` (`:8888`) and Pure C++20 Multi-Node Web UI (`:8000`)
 
 > **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent `io_uring` KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
 
@@ -175,6 +175,7 @@ MAX_TOKENS=262144 \
 DISK_GIB=128 \
 ENGRAM_PREFAULT=1 \
 ENABLE_OEA=0 \
+DSGB10_PD_POLICY=normal \
 "$BUNDLE_DIR/scripts/serve-tp4-ring-cu135.sh" start
 ```
 
@@ -190,6 +191,7 @@ nohup "$BUNDLE_DIR/bin/dsgb10_webui" \
   --slots 16 --max-ctx 1048576 \
   --upstream "http://127.0.0.1:${DSGB10_PORT:-8888}" \
   --upstream-key "$HOME/dsgb10/api-key" \
+  --pd-policy "$HOME/dsgb10/pd-policy.conf" \
   --rank-log "$HOME/dsgb10/service/logs/rank.0.log" \
   --front-log "$HOME/dsgb10/service/logs/front.log" \
   --scrape-metrics \

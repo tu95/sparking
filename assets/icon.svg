@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="SparKing">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="sparking">
   <defs>
     <radialGradient id="glow" cx="50%" cy="48%" r="52%">
       <stop offset="0%" stop-color="#FFB547" stop-opacity="0.22"/>

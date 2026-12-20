@@ -1,4 +1,4 @@
-# repo-wide; each configuration keeps its own .gitignore beside its files
+# Build outputs & toolchains
 .claude/
 build/
 build-*/
@@ -6,7 +6,8 @@ target/
 __pycache__/
 *.o
 *.so
-# never commit secrets or local cluster topology configs
+
+# Never commit secrets or local cluster topology configs
 *.key
 .env
 fleet/*.conf
@@ -15,3 +16,15 @@ networking/hairpin.conf
 networking/*.conf
 !networking/hairpin.conf.example
 networking/cx7_tx_tag
+
+# Large or regenerable local artifacts
+golden/*.pt
+golden/*.log
+ref/techreport.txt
+ref/inventory.json
+ref/ext/
+ref/inference/examples/
+micro/bw
+micro/mma
+micro/rdma_lat
+micro/hostmem
