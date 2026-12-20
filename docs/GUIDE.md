@@ -111,15 +111,15 @@ Every metric in the built-in benchmark runner uses **100% raw wall-clock measure
 
 1. **Decode Concurrency Benchmark (`1x .. 16x`)**:
    - Submits all `N` concurrent streams directly from the C++20 server (bypassing browser 6-connection HTTP/1.1 limits).
-   - When `Start Context > 0` (`4K .. 256K`), pre-warms all `N` KV slots with the matching `thinking_level` (`off / low / high / xhigh`) before running the timed wave.
+   - When `Start Context > 0` (`4K .. 256K`), pre-warms all `N` KV slots before the timed run.
    - Honors `ignore_eos: true` end-to-end through `dsfront`'s `StreamParser` so SSE tokens stream continuously past `<｜end▁of▁sentence｜>` up to `max_tokens`.
    - **Exact formulas**:
      - `Aggregate tok/s = sum(max(0, completion_tokens_i - 1)) / (max_i(t_last_i) - min_i(t_first_i))`
      - `Per-Stream tok/s = sum(max(0, completion_tokens_i - 1)) / sum_i(t_last_i - t_first_i)` (time-weighted active per-stream throughput, mathematically guaranteeing `Aggregate tok/s = avg_active_streams × Per-Stream tok/s ≤ N × Per-Stream tok/s` and exact equality at `1x`).
-     - Live progress bar `tok/s` excludes prefill TTFT (`post_first_tokens / (now - first_token_time)`).
+     - Live progress estimates the rate from streamed chunks. The final result uses completion token counts reported by the server.
    - **Practical Benchmarking Tip**:
      - Run benchmarks when no external background jobs are active on `:8888` / `:8000` (if external requests run concurrently or if long `max_tokens` such as `4096` cause short-answer streams to hit repetition guard early, the result card transparently annotates `avg X.X active` and `external traffic`).
-     - Use **`max_tokens = 256`** (`400` for `Thinking`) to keep all `16/16` streams fully occupied from start to finish when measuring peak `16x` cluster throughput.
+     - Set `max_tokens = 256` and temperature to 0 to reproduce the README results.
 
 2. **Cold Prefill Benchmark (`4K .. 960K`)**:
    - Calls `POST /flush_cache` prior to every context size (`cachedTokens = 0`) and requests `max_tokens = 1`.
@@ -227,13 +227,14 @@ Under **API & Key**, choose **Normal Max-Speed**. For Decode, turn off cache
 flushing and set the start context to 0. Test 1, 2, 4, 8 and 16 streams
 separately. The console requests a 32-token warm-up before each sweep.
 
-| Workload | Prompt type | Tokens per stream | Temperature | Thinking |
-|---|---|---:|---:|---|
-| Python functions | code | 256 | 0 | off |
-| Count from 1 to 200 | structured | 256 | 0 | off |
-| Synthetic GPU records | json | 256 | 0 | off |
-| Explain a hash map | prose | 256 | 0 | off |
-| Explain with reasoning | prose | 400 | 1 | high |
+Set the output limit to 256 tokens per stream and temperature to 0.
+
+| Workload | Prompt type |
+|---|---|
+| Python functions | code |
+| Count from 1 to 200 | structured |
+| Synthetic GPU records | json |
+| Explain a hash map | prose |
 
 Record the first complete wave at each setting. Exclude waves with a failed
 stream, an early stop or an external traffic flag. This flag relies on counters

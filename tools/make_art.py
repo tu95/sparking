@@ -212,8 +212,8 @@ def render_decode_scaling(cfg, out):
             label(first+(j+1)*col-20, mid, f"{rate:,.1f}", 20,
                   (255, 189, 83) if last else WHITE, last, "right")
 
-    label(left+10, end+22, tr("256 tokens per stream  ·  400 for reasoning",
-                            "每路生成 256 个 token，思考模式为 400 个"), 12, GRAY)
+    label(left+10, end+22, tr("256 tokens per stream  ·  Temperature 0",
+                            "每路生成 256 个 token  ·  温度 0"), 12, GRAY)
     label(right-10, end+22, cfg["version"] + "  ·  " + cfg["date"], 12, GRAY, False, "right")
     im.resize((W, height*S), Image.Resampling.LANCZOS).save(out)
 

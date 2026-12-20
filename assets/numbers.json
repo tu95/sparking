@@ -46,16 +46,10 @@
         461.5,
         "32.5 per stream  ·  14.2 active",
         "emerald"
-      ],
-      [
-        "Reasoning",
-        255.5,
-        "17.6 per stream  ·  14.6 active",
-        "rose"
       ]
     ],
     "title": "Aggregate decode throughput at 16 streams (tok/s)",
-    "sub": "v0.2.1  ·  256 tokens per stream, 400 for reasoning  ·  Start context 0",
+    "sub": "v0.2.1  ·  256 tokens per stream  ·  Start context 0",
     "note": "Average active streams = sum of stream decode times / batch decode time. Staggered starts reduce this value."
   },
   "decode_scaling": {
@@ -137,24 +131,6 @@
           231.6,
           309.5,
           472.6
-        ]
-      },
-      {
-        "name": "Reasoning",
-        "name_zh": "思考模式",
-        "task": "Prose · High",
-        "task_zh": "散文 · 高强度思考",
-        "color": [
-          251,
-          113,
-          133
-        ],
-        "vals": [
-          90.4,
-          121.1,
-          166.9,
-          226.9,
-          255.5
         ]
       }
     ],
@@ -285,16 +261,10 @@
         461.5,
         "单路均值 32.5  ·  平均活跃 14.2 路",
         "emerald"
-      ],
-      [
-        "思考模式",
-        255.5,
-        "单路均值 17.6  ·  平均活跃 14.6 路",
-        "rose"
       ]
     ],
     "title": "16 路并发解码吞吐量（tok/s）",
-    "sub": "v0.2.1  ·  每路生成 256 个 token，思考模式为 400 个  ·  起始上下文为 0",
+    "sub": "v0.2.1  ·  每路生成 256 个 token  ·  起始上下文为 0",
     "note": "平均活跃路数 = 各路解码时长之和 ÷ 整批解码时长。各路首字到达时间不同，平均值会低于 16。"
   }
 }

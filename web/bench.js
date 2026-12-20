@@ -8,7 +8,6 @@
   const MAX_HISTORY = 20;
 
   const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8, 12, 16];
-  const THINKING_LEVELS = ["off", "low", "high", "xhigh"];
   const PREFILL_SIZES_DEFAULT = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 983040];
   const START_CTX_PRESETS = [0, 4096, 16384, 65536, 131072, 262144];
 
@@ -78,7 +77,6 @@
     promptType: "code", // "code" | "structured" | "prose" | "json"
     maxTokens: 256,
     temperature: 0,
-    thinkingLevel: "off", // "off" | "low" | "high" | "xhigh"
     startCtx: 0,
     flushCache: true,
 
@@ -97,15 +95,23 @@
     copiedUntil: 0,
   };
 
-  if (state.history.length && !state.activeJob) {
-    state.activeJob = state.history[0];
+  // Keep earlier runs in storage without mixing incompatible results into this view.
+  function visibleHistory() {
+    return state.history.filter(job => {
+      if (job?.kind === "prefill") return true;
+      const cfg = job?.config;
+      return job?.kind === "decode" && cfg && !cfg.thinking &&
+        (!cfg.thinkingLevel || cfg.thinkingLevel === "off");
+    });
   }
+
+  state.activeJob = visibleHistory()[0] || null;
 
   async function runServerBench(payload, job, ctrl) {
     const res = await fetch("api/bench", {
       method: "POST",
       headers: { ...authHeaders(), Accept: "text/event-stream" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, thinking_level: "off", thinking: false }),
       signal: ctrl.signal,
     });
     if (!res.ok || !res.body) {
@@ -220,8 +226,6 @@
         promptType: state.promptType,
         maxTokens: state.maxTokens,
         temperature: state.temperature,
-        thinkingLevel: state.thinkingLevel,
-        thinking: state.thinkingLevel !== "off",
         startCtx: state.startCtx,
       },
       results: [],
@@ -236,8 +240,6 @@
         prompt_type: state.promptType,
         max_tokens: state.maxTokens,
         temperature: state.temperature,
-        thinking_level: state.thinkingLevel,
-        thinking: state.thinkingLevel !== "off",
         start_ctx: state.startCtx,
         flush_cache: state.flushCache,
       }, job, ctrl);
@@ -307,8 +309,7 @@
     if (job.kind === "decode") {
       const cfg = job.config || {};
       const ctx = cfg.startCtx ? `, ctx=${fmtSize(cfg.startCtx)}` : "";
-      const tl = cfg.thinkingLevel || (cfg.thinking ? "high" : "off");
-      const head = `${job.model} | decode tok/s (${cfg.promptType}, max=${cfg.maxTokens}, T=${cfg.temperature}, think=${tl}${ctx}):`;
+      const head = `${job.model} | decode tok/s (${cfg.promptType}, max=${cfg.maxTokens}, T=${cfg.temperature}${ctx}):`;
       const lines = job.results.map(r => {
         if (r.streamsOk > 0) {
           const al = r.al > 0 ? ` · AL ${r.al.toFixed(2)}` : "";
@@ -365,9 +366,8 @@
         + `<div class="bn-prog"><i style="width:${state.progressPct}%"></i></div>`;
     } else if (job) {
       const stLabel = job.status === "completed" ? t("bench.completed") : job.status === "cancelled" ? t("bench.cancelled") : t("bench.failed");
-      const decThink = job.config?.thinkingLevel || (job.config?.thinking ? "high" : "off");
       const meta = job.kind === "decode"
-        ? `${job.config.promptType} · max ${job.config.maxTokens} · T=${job.config.temperature} · think=${decThink}${job.config.startCtx ? ` · ctx ${fmtSize(job.config.startCtx)}` : ""}`
+        ? `${job.config.promptType} · max ${job.config.maxTokens} · T=${job.config.temperature}${job.config.startCtx ? ` · ctx ${fmtSize(job.config.startCtx)}` : ""}`
         : `${(job.config.sizes || []).map(fmtSize).join(" / ")}`;
       const copied = Date.now() < state.copiedUntil;
       statusBar = `<div class="bn-stat"><span>${esc(stLabel)} · ${esc(meta)}</span>`
@@ -445,7 +445,8 @@
   }
 
   function renderHistoryHtml() {
-    const rows = state.history.map(h => {
+    const history = visibleHistory();
+    const rows = history.map(h => {
       const peak = h.kind === "decode"
         ? Math.max(0, ...(h.results || []).map(r => r.aggregateDecodeTps || 0))
         : Math.max(0, ...(h.results || []).map(r => r.prefillTps || 0));
@@ -457,9 +458,9 @@
         + `<div class="bn-hrow-top"><span>${fmtTime(h.startedAt)} · ${h.kind === "decode" ? "DEC" : "PRE"}</span><b>${peak > 0 ? `${peak.toFixed(1)} tok/s` : "-"}</b></div>`
         + `<div class="bn-hrow-sub">${esc(label)}</div></button>`;
     }).join("");
-    return `<h3>${esc(t("bench.history"))} <span>${state.history.length}</span></h3>`
+    return `<h3>${esc(t("bench.history"))} <span>${history.length}</span></h3>`
       + (rows || `<div class="qnone">-</div>`)
-      + (state.history.length ? `<button type="button" class="bn-btn" id="bn-clear-hist" style="margin-top:6px">${esc(t("bench.clearHistory"))}</button>` : "");
+      + (history.length ? `<button type="button" class="bn-btn" id="bn-clear-hist" style="margin-top:6px">${esc(t("bench.clearHistory"))}</button>` : "");
   }
 
   function render() {
@@ -477,10 +478,6 @@
         const on = state.startCtx === n;
         return `<button type="button" class="bn-chip" data-sctx="${n}" aria-pressed="${on}"${dis}>${esc(fmtSize(n))}</button>`;
       }).join("");
-      const thinkChips = THINKING_LEVELS.map(lv => {
-        const on = state.thinkingLevel === lv;
-        return `<button type="button" class="bn-chip" data-think="${lv}" aria-pressed="${on}"${dis}>${esc(lv)}</button>`;
-      }).join("");
       const overSlots = state.concurrency.some(c => c > state.maxSlots);
       cfgBody = `<div class="bn-grp"><span class="bn-lbl">${esc(t("bench.concurrency"))}</span><div class="bn-chips">${cChips}</div>`
         + (overSlots ? `<span class="bn-hint">${esc(t("bench.queueNote", { slots: state.maxSlots }))}</span>` : "")
@@ -496,7 +493,6 @@
         + `<div class="bn-grp"><label class="bn-lbl" for="bn-maxtok">${esc(t("bench.maxTokens"))}</label><input class="bn-in" id="bn-maxtok" type="number" min="32" max="4096" step="32" value="${state.maxTokens}"${dis}></div>`
         + `<div class="bn-grp"><label class="bn-lbl" for="bn-temp">${esc(t("bench.temperature"))}</label><input class="bn-in" id="bn-temp" type="number" min="0" max="2" step="0.1" value="${state.temperature}"${dis}></div>`
         + `</div>`
-        + `<div class="bn-grp"><span class="bn-lbl">${esc(t("bench.thinkingLevel"))}</span><div class="bn-chips">${thinkChips}</div></div>`
         + `<div class="bn-grp"><span class="bn-lbl">${esc(t("bench.startCtx"))}</span><div class="bn-chips">${ctxChips}</div></div>`
         + `<div class="bn-grp"><label class="bn-check"><input type="checkbox" id="bn-flush"${state.flushCache ? " checked" : ""}${dis}><span>${esc(t("bench.flushCache"))}</span></label></div>`;
     } else {
@@ -544,9 +540,6 @@
     });
     root.querySelectorAll("[data-sctx]").forEach(b => {
       b.onclick = () => { state.startCtx = Number(b.dataset.sctx); render(); };
-    });
-    root.querySelectorAll("[data-think]").forEach(b => {
-      b.onclick = () => { state.thinkingLevel = b.dataset.think || "off"; render(); };
     });
     root.querySelectorAll("[data-psz]").forEach(b => {
       b.onclick = () => {
@@ -596,7 +589,7 @@
     root.querySelectorAll("[data-hid]").forEach(b => {
       b.onclick = () => {
         if (state.running) return;
-        const found = state.history.find(x => x.id === b.dataset.hid);
+        const found = visibleHistory().find(x => x.id === b.dataset.hid);
         if (found) { state.activeJob = found; render(); }
       };
     });

@@ -16,12 +16,12 @@ Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruni
 
 ## 1. Decode throughput
 
-<img src="assets/chart-decode-scaling.png" alt="Aggregate tok/s at 1, 2, 4, 8 and 16 streams for code, JSON, structured output, prose and reasoning" width="100%">
+<img src="assets/chart-decode-scaling.png" alt="Aggregate tok/s at 1, 2, 4, 8 and 16 streams for code, JSON, structured output and prose" width="100%">
 
 ### Test settings
 
 - In **API & Key**, select **Normal Max-Speed**. In **Decode Sweep**, choose **Empty** and disable **Flush cache before wave**.
-- Use 256 tokens per stream, temperature 0 and thinking off. For reasoning, use Prose with 400 tokens, temperature 1 and high thinking effort.
+- Set the output limit to 256 tokens per stream and temperature to 0.
 - Test each level separately. Take the first complete run with no external traffic flagged. Decode excludes each stream’s first token.
 
 ### Per-stream throughput (tok/s)
@@ -32,7 +32,6 @@ Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruni
 | JSON | 167.2 | 111.8 | 99.0 | 75.9 | 58.3 |
 | Structured | 206.2 | 160.5 | 134.4 | 111.3 | 80.6 |
 | Prose | 103.4 | 75.5 | 59.7 | 40.1 | 31.2 |
-| Reasoning | 90.4 | 62.6 | 42.9 | 30.4 | 17.6 |
 
 ### Mean time to first token (ms)
 
@@ -42,7 +41,6 @@ Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruni
 | JSON | 151.7 | 224.3 | 424.1 | 507.8 | 655.6 |
 | Structured | 125.7 | 174.5 | 280.1 | 346.9 | 444.8 |
 | Prose | 140.2 | 205.3 | 320.9 | 400.8 | 519.3 |
-| Reasoning | 121.9 | 179.1 | 286.6 | 515.9 | 950.5 |
 
 ### Average active streams
 
@@ -52,7 +50,6 @@ Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruni
 | JSON | 1.0 | 1.9 | 3.9 | 7.7 | 15.5 |
 | Structured | 1.0 | 1.9 | 4.0 | 7.9 | 15.7 |
 | Prose | 1.0 | 1.9 | 3.9 | 7.7 | 15.1 |
-| Reasoning | 1.0 | 1.9 | 3.9 | 7.5 | 14.6 |
 
 Streams can start and finish at different times. This reduces average concurrency. See [the measurements](assets/benchmarks.json) and [historical peaks](CHANGES.md).
 
