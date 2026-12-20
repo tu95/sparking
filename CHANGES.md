@@ -10,22 +10,29 @@ Pure C++20 / CUDA 13.5 (`sm_121a`) native inference engine, Rust HTTP/SSE tokeni
 
 Full-precision non-PD-disaggregated Claude Code (`/v1/messages`) & multi-turn agent scheduling/kernel saturation release on the switchless 4× NVIDIA DGX Spark (`GB10`, `sm_121a`) cluster, preserving **100% full-precision target execution (`ENABLE_OEA=0`, `RELAX=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`, `DSGB10_PF_IDX_PRUNE=0`, 0 target quantization, 0 expert pruning)**.
 
-### Verified 100% Full-Precision Benchmarks (`sparking v0.2.1` on Unified `:8000`)
-- **Native Claude Code (`/v1/messages` Anthropic SSE Protocol) Multi-Turn Interleaved P/D Suite (`bench_pi_agent.py --protocol anthropic`, Default `auto`, `16 × 1M` slots, `0 MiB` Swap)**:
-  - **`×16` Concurrent Claude Code Agents (64 staggered turns)**:
-    - **Wall Time**: **`38.94 s`** (vs `41.17 s` in `v0.2.0`, **`-2.23 s` faster**).
-    - **`Gen tok/s`**: **`261.8 tok/s`** (**`262.7` steady** vs `231.2 / 226.3` in `v0.2.0` — **`+13.2%` Gen / `+16.1%` Steady Gen**), **`Ctx + Gen = 7,543 tok/s`** (`+6.4%`), `100.0%` GPU duty cycle, **`100.0%` local tool-wait hidden** (`14.34` active flights = `2.03P + 12.31D`).
-    - **Warm Turn 2–4 TTFT P50 / P95 / Max**: **`675.0 / 1,584.0 / 1,725.1 ms`** (vs `3,147.1 / 6,265.5 / 6,821.7 ms` in `v0.2.0` — **`-78.6%` P50 [`4.66×` faster], `-74.7%` P95 [`3.96×` faster]**); Cold Turn-1 TTFT P50 / P95 **`2,451.5 / 4,489.7 ms`**.
-    - **Wide Step Efficiency**: **`57.20 tok/step`** (vs `45.93`, **`+24.5%`**), **`85.57 rows/step`** (vs `70.37`, **`+21.6%`**), **`62.6%` draft acceptance**, `>250ms` stalls reduced from `14.53%` to **`11.71%`** (`-19.4%`).
-  - **`×8` Concurrent Claude Code Agents (32 staggered turns)**:
-    - **Wall Time**: **`22.81 s`** (`-2.03 s` faster), **`Gen = 207.4 tok/s`** (`211.8` steady), **`Ctx + Gen = 6,021 tok/s` (`+8.4%`)**, Warm TTFT P50 / P95 **`578.1 / 1,089.3 ms`** (`-38.0%` P95), `31.86 tok/step`, `52.50 rows/step`, `7.63%` stalls `>250ms`.
-  - **`×1` Single Claude Code Agent (4 turns)**:
-    - Cold TTFT **`396.7 ms`**, Warm TTFT P50 **`210.1 ms`** (`-20.1%`), Step-ITL P50 / P95 **`35.9 / 67.0 ms`** (`-33.0%` P95 jitter), `>250ms` stalls **`0.00%`**.
-- **OpenAI `/v1/chat/completions` Multi-Agent Interleaved P/D Suite**:
-  - **`×16` (`auto` / `prefill` vs `decode` wide-batch)**: **`39.19 s` / `2,411.6 new_pf+gen tok/s` (`+27.6%`) / `695.5 ms` Warm TTFT (`-77.9%`)** in `auto`/`prefill` mode; **`254.6 gen tok/s` (`53.42 tok/step`)** in `decode` wide-batch mode; `×8` Warm `<128` TTFT **`396.2 ms`** (`-30.3%`).
+### v0.2.1 benchmark records
+
+See the [latest Decode sweep](README.md#1-decode-throughput) and [run data](assets/benchmarks.json).
+The older OpenAI measurements used a different API than the Messages tests below.
+
+- **Messages** (`/v1/messages`, Auto scheduling, 4 turns per agent)
+
+  | Agents | Wall time | Output tok/s | Follow-up TTFT P50 / P95 | Tokens/step |
+  |---:|---:|---:|---:|---:|
+  | 1 | 6.126 s | 117.4 | 210.1 / 307.1 ms | — |
+  | 8 | 22.814 s | 207.4 | 578.1 / 1,089.3 ms | 31.86 |
+  | 16 | 38.939 s | 261.8 | 675.0 / 1,584.0 ms | 57.20 |
+
+- **Chat Completions** (`/v1/chat/completions`, 16 agents, 4 turns each)
+
+  | Policy | Wall time | Output tokens | Output tok/s | Follow-up TTFT P50 / P95 |
+  |---|---:|---:|---:|---:|
+  | Decode | 40.035 s | 10,192 | 254.6 | 2,542.3 / 5,124.7 ms |
+  | Prefill | 39.189 s | 9,387 | 239.5 | 695.5 / 2,107.3 ms |
+
 - **Pure Decode, End-to-End Cold Prefill & Regression Gates**:
   - **`3× bench.py distinct 16` (`512 tok, T=0, OEA=0`)**: **`429.3 tok/s` mean / `427.2 tok/s` median** (`433.8 / 427.2 / 426.8`, up from `423.9 tok/s` in `v0.2.0`).
-  - **Honest `:8000` End-to-End Cold Prefill (`cached_tokens = 0`, `promptTokens / TTFT_s`)**: `4K` **`12,796.5 tok/s`** (`321 ms`), `8K` **`15,484.4 tok/s`** (`530 ms`), `16K` **`16,194.9 tok/s`** (`1.01 s`), `32K` **`16,914.2 tok/s`** (`1.94 s`), `64K` **`17,198.5 tok/s`** (`3.81 s`), `128K` **`17,241.7 tok/s`** (`7.60 s`), `256K` **`17,078.9 tok/s`** (`15.35 s`), `512K` **`16,634.0 tok/s`** (`31.52 s`), `1M (983K)` **`16,195.4 tok/s`** (`60.70 s`).
+  - **Honest `:8000` End-to-End Cold Prefill (`cached_tokens = 0`, `promptTokens / TTFT_s`)**: `4K` **`12,796.5 tok/s`** (`321 ms`), `8K` **`15,484.4 tok/s`** (`530 ms`), `16K` **`16,194.9 tok/s`** (`1.01 s`), `32K` **`16,914.2 tok/s`** (`1.94 s`), `64K` **`17,198.5 tok/s`** (`3.81 s`), `128K` **`17,241.7 tok/s`** (`7.60 s`), `256K` **`17,078.9 tok/s`** (`15.35 s`), `512K` **`16,634.0 tok/s`** (`31.52 s`), `960K (983,059 tokens)` **`16,195.4 tok/s`** (`60.70 s`).
   - **Invariants & Test Suites**: **`0` `LOCAL>0` spill kernels** (`FULL-LTO`), `spec_batch_test` **`15,648,990 / 0`** (`20,000` randomized mixed `P+D` + `given_verify_mask` iterations), **`0 MiB` Swap** across all 4 nodes.
 
 ### Key Engineering Additions in `v0.2.1`
@@ -41,15 +48,17 @@ Full-precision non-PD-disaggregated Claude Code (`/v1/messages`) & multi-turn ag
 
 ---
 
-## v0.2.0 (2026-12-20) — >=95% All-Subsystem Hardware Roofline Attainment · PCIe 5.0 NVMe 102.3% Zero-Copy Pool · `WIDE=128` Lossless Decode · `3003 MHz` X925 Topology Isolation · Interleaved P/D Agent Scheduler
+## v0.2.0 (2026-12-20) — PCIe 5.0 NVMe 102.3% Zero-Copy Pool · `WIDE=128` Lossless Decode · `3003 MHz` X925 Topology Isolation · Interleaved P/D Agent Scheduler
 
-Major full-precision systems & kernel release pushing all 4 physical subsystems of the switchless 4× NVIDIA DGX Spark (`GB10`, `sm_121a`) cluster to **`95.0% – 102.3%`** of their hardware physical ceilings while maintaining **100% full-precision target execution (`ENABLE_OEA=0`, `RELAX=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`, 0 target weight quantization, 0 expert pruning)**.
+This version retains **100% full-precision target execution (`ENABLE_OEA=0`, `RELAX=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`, 0 target weight quantization, 0 expert pruning)**.
 
-- **All 4 Hardware Physical Rooflines >= 95%**:
+- **Hardware microbenchmarks**:
   1. **PCIe 5.0 ×4 NVMe `io_uring` KV Pool (`READ_FIXED / WRITE_FIXED` + 2MiB THP + X925 `mq` 1:1 pinning + 512 KiB first-slice D2H split + PS0 lock)**: **`14.84 GB/s/disk`** Read (**`102.3%`** spec; **`59.36 GB/s`** 4-node) & **`13.08 GB/s/disk`** Write (**`100.6%`** spec; **`52.32 GB/s`** 4-node), `0` mismatches.
   2. **200G ConnectX-7 Switchless Ring RDMA (`SCHED_FIFO` zero-sleep proxy on isolated X925 `Core 19` + A725 IRQ isolation)**: **`196.0 Gb/s`** (**`98.0%`** physical line rate, `~99.5%` RoCEv2 payload ceiling) + **`2.30 µs`** 2-hop ASIC Hairpin.
   3. **GPU Tensor-Core Prefill Roofline (`4K–1M`, `cached_tokens = 0`)**: **`95.0% – 98.3%`** of 4× GB10 full-precision Tensor-Core ceiling (`0` `LOCAL>0` spill kernels).
-  4. **Decode `k=1` Memory Bandwidth & TP=4 Coupled Ceiling (`--no-spec`, `3003 MHz` + `L2PF c0` + `cert_head(1)` + X925 isolation)**: **`96.0% – 99.5%`** kernel DRAM ceiling (`255–271.5 GB/s/node`), end-to-end `k=1` reduced to **`16.05 ms/step` (`62.3 tok/s`)** = **`96.3%`** of the 4-node TP=4 DRAM + 81-collective hardware floor (`15.45 ms`); 100% lossless speculation achieves **`3.38×`** (`c=1 Code 210.8 tok/s`) to **`16.74×`** (`c=16 Structured 1,206.0–1,304.2 tok/s`, **`15,860 GB/s`** effective bandwidth) over the single-step DRAM wall.
+  4. **Decode and DRAM**. Streaming kernels delivered 255–270 GB/s per node,
+     or 93.9–99.4% of the 271.5 GB/s reference. With speculation disabled,
+     a single decode step took 16.05 ms (62.3 tok/s) against a 15.45 ms estimated floor.
 - **Pure Decode Matrix (`T=0, thinking=off, 256 tok`, `c=1 / c=2 / c=4 / c=8 / c=16`)**:
   - **Code**: **`210.8 / 260.3 / 327.7 / 427.9` (peak `435.5`) `/ 561.5` (peak `597.0`) `tok/s`**.
   - **Structured**: **`201.2 / 339.1 / 539.7 / 827.9` (peak `867.6`) `/ 1,206.0` (peak `1,304.2`) `tok/s`**.

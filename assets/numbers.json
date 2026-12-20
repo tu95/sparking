@@ -1,91 +1,288 @@
 {
- "banner": {
-  "subtitle": "Fastest Switchless 4x NVIDIA DGX Spark Engine  ·  DeepSeek V4.1 Flash 1214 (100% Lossless)",
-  "stats": [
-   [
-    "211 / 597",
-    "1x / 16x code decode, tok/s"
-   ],
-   [
-    "1,304",
-    "16x peak decode, tok/s"
-   ],
-   [
-    "17.2k",
-    "e2e cold prefill (1M in 60.7s)"
-   ],
-   [
-    "59.4 GB/s",
-    "4x PCIe5 NVMe KV (102.3% spec)"
-   ]
-  ]
- },
- "decode_peak": {
-  "file": "chart-decode-peak.png",
-  "title": "Peak 16-Stream & Single-Stream Decode Throughput (tok/s)",
-  "sub": "4x NVIDIA DGX Spark (GB10 @ 3003 MHz, 0-Switch 200G CX-7 Ring)  ·  100% Full-Precision (ENABLE_OEA=0, RELAX=0)",
-  "rows": [
-   ["Structured     16x", 1206.0, "peak 1,304.2  ·  76.9/stream  ·  TTFT 246 ms", "gold"],
-   ["JSON Stream    16x", 943.6,  "60.7/stream   ·  TTFT 457 ms  ·  256t", "gold"],
-   ["Code (Python)  16x", 561.5,  "peak 597.0    ·  39.6/stream  ·  TTFT 678 ms", "gold"],
-   ["Copy Drafts     1K", 487.5,  "SHA-256 exact 0-byte diff", "emerald"],
-   ["Prose          16x", 477.4,  "31.6/stream   ·  TTFT 311 ms  ·  256t", "gold"],
-   ["Distinct-16   512t", 429.3,  "16 distinct prompts  ·  3-run mean", "emerald"],
-   ["Tool-Call JSON 16x", 335.1,  "8.70 tok/step  ·  100% valid tool schema", "emerald"],
-   ["Thinking T=1.0 16x", 323.3,  "reasoning on   ·  21.3/stream  ·  400t", "cyan"],
-   ["MATH-500 L5    16c", 318.9,  "83.58% accuracy  ·  134 problems  ·  reasoning on", "cyan"],
-   ["HumanEval      16c", 230.1,  "95.73% pass@1    ·  164 problems in 63.0 s", "cyan"],
-   ["Code (Python)   1x", 210.8,  "single stream    ·  TTFT 114 ms", "gold"]
-  ],
-  "note": "DSGB10_CERT_CHECK=1 across all 4 ranks: 11,304 row checks with 0 mismatches  ·  0 target quantization  ·  0 pruning"
- },
- "decode_scaling": {
-  "concurrencies": [1, 2, 4, 8, 16],
-  "series": [
-   {
-    "name": "Structured",
-    "color": [245, 158, 11],
-    "vals": [201.2, 339.1, 539.7, 827.9, 1206.0],
-    "scale": "6.00x"
-   },
-   {
-    "name": "JSON Stream",
-    "color": [56, 189, 248],
-    "vals": [169.6, 283.1, 365.8, 643.0, 943.6],
-    "scale": "5.56x"
-   },
-   {
-    "name": "Code (Python)",
-    "color": [34, 197, 94],
-    "vals": [210.8, 260.3, 327.7, 427.9, 561.5],
-    "scale": "2.66x"
-   },
-   {
-    "name": "Prose",
-    "color": [192, 132, 252],
-    "vals": [118.8, 161.1, 230.3, 332.4, 477.4],
-    "scale": "4.02x"
-   },
-   {
-    "name": "Thinking (T=1)",
-    "color": [251, 113, 133],
-    "vals": [90.2, 123.3, 165.9, 241.9, 323.3],
-    "scale": "3.58x"
-   }
-  ]
- },
- "prefill_1m": {
-  "labels": ["4K", "8K", "16K", "32K", "64K", "128K", "256K", "512K", "1M"],
-  "tokens": [4108, 8204, 16396, 32780, 65548, 131083, 262162, 524304, 983059],
-  "ttft_s": [0.321, 0.530, 1.012, 1.938, 3.811, 7.603, 15.35, 31.52, 60.70],
-  "e2e_tps": [12796.5, 15484.4, 16194.9, 16914.2, 17198.5, 17241.7, 17078.9, 16634.0, 16195.4]
- },
- "claude_pd": {
-  "levels": ["1x Agent", "8x Agents", "16x Agents"],
-  "warm_ttft_v020": [262.8, 631.0, 3147.1],
-  "warm_ttft_v021": [210.1, 578.1, 675.0],
-  "gen_tps_v021": [117.4, 207.4, 261.8],
-  "ctx_gen_v021": [3258, 6021, 7543],
-  "tok_per_step_v021": [6.15, 31.86, 57.20]
- }
+  "banner": {
+    "subtitle": "DeepSeek V4.1 Flash 1214  ·  4× DGX Spark  ·  Switchless 200G ring",
+    "stats": [
+      [
+        "200.6",
+        "Python 1× · tok/s"
+      ],
+      [
+        "461.5",
+        "Python 16× · tok/s"
+      ],
+      [
+        "16,195",
+        "Cold 960K · tok/s"
+      ],
+      [
+        "675 ms",
+        "16 agents · warm TTFT P50"
+      ]
+    ]
+  },
+  "decode_peak": {
+    "file": "chart-decode-peak.png",
+    "rows": [
+      [
+        "Counting",
+        1263.8,
+        "80.6 per stream  ·  15.7 active",
+        "gold"
+      ],
+      [
+        "JSON",
+        901.6,
+        "58.3 per stream  ·  15.5 active",
+        "cyan"
+      ],
+      [
+        "Prose",
+        472.6,
+        "31.2 per stream  ·  15.1 active",
+        "violet"
+      ],
+      [
+        "Python",
+        461.5,
+        "32.5 per stream  ·  14.2 active",
+        "emerald"
+      ],
+      [
+        "Reasoning",
+        255.5,
+        "17.6 per stream  ·  14.6 active",
+        "rose"
+      ]
+    ],
+    "title": "Aggregate decode throughput at 16 streams (tok/s)",
+    "sub": "v0.2.1  ·  256 tokens per stream, 400 for reasoning  ·  Start context 0",
+    "note": "Average active streams = sum of stream decode times / batch decode time. Staggered starts reduce this value."
+  },
+  "decode_scaling": {
+    "concurrencies": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "series": [
+      {
+        "name": "Counting",
+        "name_zh": "连续计数",
+        "color": [
+          245,
+          158,
+          11
+        ],
+        "vals": [
+          206.2,
+          307.7,
+          532.8,
+          882.6,
+          1263.8
+        ]
+      },
+      {
+        "name": "JSON",
+        "name_zh": "JSON 生成",
+        "color": [
+          56,
+          189,
+          248
+        ],
+        "vals": [
+          167.2,
+          212.9,
+          384.5,
+          583.9,
+          901.6
+        ]
+      },
+      {
+        "name": "Python",
+        "name_zh": "Python 代码",
+        "color": [
+          34,
+          197,
+          94
+        ],
+        "vals": [
+          200.6,
+          229.2,
+          324.9,
+          437.2,
+          461.5
+        ]
+      },
+      {
+        "name": "Prose",
+        "name_zh": "散文",
+        "color": [
+          192,
+          132,
+          252
+        ],
+        "vals": [
+          103.4,
+          146.4,
+          231.6,
+          309.5,
+          472.6
+        ]
+      },
+      {
+        "name": "Reasoning",
+        "name_zh": "思考模式",
+        "color": [
+          251,
+          113,
+          133
+        ],
+        "vals": [
+          90.4,
+          121.1,
+          166.9,
+          226.9,
+          255.5
+        ]
+      }
+    ]
+  },
+  "prefill_1m": {
+    "labels": [
+      "4K",
+      "8K",
+      "16K",
+      "32K",
+      "64K",
+      "128K",
+      "256K",
+      "512K",
+      "960K"
+    ],
+    "tokens": [
+      4108,
+      8204,
+      16396,
+      32780,
+      65548,
+      131083,
+      262162,
+      524304,
+      983059
+    ],
+    "ttft_s": [
+      0.321,
+      0.53,
+      1.012,
+      1.938,
+      3.811,
+      7.603,
+      15.35,
+      31.52,
+      60.7
+    ],
+    "e2e_tps": [
+      12796.5,
+      15484.4,
+      16194.9,
+      16914.2,
+      17198.5,
+      17241.7,
+      17078.9,
+      16634.0,
+      16195.4
+    ],
+    "sub": "Console preset size  ·  Uncached prompt tokens / TTFT  ·  Includes all fixed overhead",
+    "sub_zh": "横轴为面板档位  ·  冷预填充速度 = 未缓存的输入 token 数 ÷ 首字耗时，保留全部固定开销"
+  },
+  "claude_pd": {
+    "levels": [
+      "1 agent",
+      "8 agents",
+      "16 agents"
+    ],
+    "levels_zh": [
+      "1 路",
+      "8 路",
+      "16 路"
+    ],
+    "first_p50_ms": [
+      396.7,
+      1464.5,
+      2451.5
+    ],
+    "followup_p50_ms": [
+      210.1,
+      578.1,
+      675.0
+    ],
+    "gen_tps": [
+      117.4,
+      207.4,
+      261.8
+    ],
+    "sub": "/v1/messages  ·  Auto scheduling  ·  Generated tokens divided by total elapsed time",
+    "sub_zh": "/v1/messages  ·  自动调度  ·  生成吞吐量按四轮输出总量除以总耗时计算"
+  },
+  "banner_zh": {
+    "subtitle": "DeepSeek V4.1 Flash 1214  ·  4 台 DGX Spark 无交换机直连",
+    "stats": [
+      [
+        "200.6",
+        "单路代码 · tok/s"
+      ],
+      [
+        "461.5",
+        "16 路代码 · tok/s"
+      ],
+      [
+        "16,195",
+        "960K 冷预填充 · tok/s"
+      ],
+      [
+        "675 ms",
+        "16 路后续轮 · 首字 P50"
+      ]
+    ]
+  },
+  "decode_peak_zh": {
+    "file": "chart-decode-peak.png",
+    "rows": [
+      [
+        "连续计数",
+        1263.8,
+        "单路均值 80.6  ·  平均活跃 15.7 路",
+        "gold"
+      ],
+      [
+        "JSON 生成",
+        901.6,
+        "单路均值 58.3  ·  平均活跃 15.5 路",
+        "cyan"
+      ],
+      [
+        "散文",
+        472.6,
+        "单路均值 31.2  ·  平均活跃 15.1 路",
+        "violet"
+      ],
+      [
+        "Python 代码",
+        461.5,
+        "单路均值 32.5  ·  平均活跃 14.2 路",
+        "emerald"
+      ],
+      [
+        "思考模式",
+        255.5,
+        "单路均值 17.6  ·  平均活跃 14.6 路",
+        "rose"
+      ]
+    ],
+    "title": "16 路并发解码吞吐量（tok/s）",
+    "sub": "v0.2.1  ·  每路生成 256 个 token，思考模式为 400 个  ·  起始上下文为 0",
+    "note": "平均活跃路数 = 各路解码时长之和 ÷ 整批解码时长。各路首字到达时间不同，平均值会低于 16。"
+  }
 }

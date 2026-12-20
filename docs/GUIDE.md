@@ -66,11 +66,11 @@ Prerequisites on Rank 0 (`aarch64` Ubuntu 24.04 / DGX OS):
 python3 tools/embed_web_assets.py
 
 # 2. Build the TP=4 CUDA engine (FULL-LTO, 0 register-spill kernels) and C++20 WebUI/Gateway
-cmake -S engine -B build \
+cmake -S engine -B engine/build \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_COMPILER="$HOME/cuda135/bin/nvcc" \
   -DDSGB10_LTO=FULL
-cmake --build build -j20
+cmake --build engine/build -j20
 
 # (Fast standalone WebUI + unit-test build in ~5 seconds, no nvcc required:)
 cmake -S engine/webui -B build-webui -DCMAKE_BUILD_TYPE=Release
@@ -142,6 +142,8 @@ Switch policies in `<200 ms` from **`API & Key -> P/D Allocation Policy`** or vi
 
 All protocols are served natively on **`http://<rank0-ip>:8000`** with standard `Authorization: Bearer <KEY>` or `x-api-key: <KEY>` authentication.
 
+Use the model ID returned by your deployment’s `GET /v1/models` in place of the example ID below.
+
 ### 4.1 Claude Code (Anthropic Messages API `/v1/messages`)
 
 ```bash
@@ -191,7 +193,14 @@ Supported Responses features: `instructions`, string & structured item `input` (
 
 ### 5.2 Automated Verification Suite
 
-Run all unit, security, statistical-accuracy, and live end-to-end protocol tests via `./scripts/run_tests.sh` (or individually):
+Use `./scripts/run_tests.sh` with no URL and `SPARKING_URL` unset for local tests.
+
+> **Use an isolated deployment for the live suite.** The tests flush the prefix
+> cache, temporarily rotate the API key and switch scheduling policies. Other
+> clients can receive HTTP 401 during key rotation. Do not run this suite on
+> an instance serving users.
+
+Run individual checks from the repository root. Replace `<rank0-ip>` with the address bound by the isolated test server.
 
 ```bash
 # 1. C++20 WebUI, Honest Statistics, CSRF, Path-Traversal & Memory-Bounds Unit Suite
@@ -203,5 +212,89 @@ cmake --build build-webui --target dswebui_test -j8
 (cd frontend && cargo test --release)
 
 # 3. Live :8000 End-to-End Multi-Protocol, Agent Tool-Call, Security & Honest Benchmark Gate
-SPARKING_API_KEY="$(cat ~/dsgb10/api-key)" python3 tools/test_sparking_api.py http://127.0.0.1:8000 assets/banner.png
+SPARKING_API_KEY="$(cat ~/dsgb10/api-key)" python3 tools/test_sparking_api.py "http://<rank0-ip>:8000" assets/banner.png
 ```
+
+## Benchmark records
+
+Use [the run data](../assets/benchmarks.json) for individual Decode and Agent
+measurements. [The chart data](../assets/numbers.json) also lists the archived
+cold-prefill sizes, prompt counts, TTFTs and rates. Displayed times are rounded.
+
+### Decode and prefill
+
+Under **API & Key**, choose **Normal Max-Speed**. For Decode, turn off cache
+flushing and set the start context to 0. Test 1, 2, 4, 8 and 16 streams
+separately. The console requests a 32-token warm-up before each sweep.
+
+| Workload | Prompt type | Tokens per stream | Temperature | Thinking |
+|---|---|---:|---:|---|
+| Python functions | code | 256 | 0 | off |
+| Count from 1 to 200 | structured | 256 | 0 | off |
+| Synthetic GPU records | json | 256 | 0 | off |
+| Explain a hash map | prose | 256 | 0 | off |
+| Explain with reasoning | prose | 400 | 1 | high |
+
+Record the first complete wave at each setting. Exclude waves with a failed
+stream, an early stop or an external traffic flag. This flag relies on counters
+and may miss short overlaps. A quiet run can still average fewer active streams
+than requested when the first tokens arrive at different times.
+
+**Cold prefill clears the shared KV cache.** On an idle test cluster, select
+Prefill, use the nine presets from 4K to 960K and confirm zero cached tokens.
+The largest preset is 983,040 tokens before prompt formatting. The archived
+run measured 983,059 tokens, below the 1,048,576-token slot capacity.
+
+### Agent simulation and distinct prompts
+
+Run these from the source checkout on rank 0. Select the policy in the
+console first. These commands generate real traffic but simulate tool delays.
+Replace `<rank0-ip>` with the address bound by your own server.
+
+```bash
+BASE="http://<rank0-ip>:8000"
+KEY_FILE="$HOME/dsgb10/api-key"
+test -s "$KEY_FILE" || exit 1
+
+# Auto policy, Messages
+python3 tools/bench_pi_agent.py --url "$BASE" --key-file "$KEY_FILE" --protocol anthropic --concurrency 1,8,16 \
+  --turns 4 --ctx-tokens 2400 --thinking off --out-json messages-auto.json
+
+# Normal (decode) policy, Chat Completions
+python3 tools/bench_pi_agent.py --url "$BASE" --key-file "$KEY_FILE" --protocol openai --concurrency 1,8,16 \
+  --turns 4 --ctx-tokens 2400 --thinking off --out-json chat-decode.json
+
+# Prefill policy, Chat Completions
+python3 tools/bench_pi_agent.py --url "$BASE" --key-file "$KEY_FILE" --protocol openai --concurrency 16 \
+  --turns 4 --ctx-tokens 2400 --thinking off --out-json chat-prefill.json
+```
+
+Restore the original policy when finished. The agent benchmark counts generated
+tokens over the full session, including the first turn and tool waits. Compare
+turns 2–4 separately for follow-up latency. Total context includes cached input.
+
+The separate **distinct 16** test caps each request at 512 tokens, including
+time to first token in elapsed time. Reuse `BASE` and `KEY_FILE` above.
+Replace `<model-id>` with the ID returned by `/v1/models`.
+
+```bash
+(
+unset DSGB10_KEY
+export DSGB10_KEY_FILE="$KEY_FILE"
+export DSGB10_MODEL="<model-id>"
+for run in 1 2 3; do
+  python3 tools/bench/bench.py "$BASE/v1/chat/completions" distinct 16
+done
+)
+```
+
+The archived runs measured 433.8, 426.8 and 427.2 tok/s. Their mean is
+429.3 tok/s. These runs use different prompts and timing from console Decode.
+
+### Hardware measurements
+
+The 200G ring test reached 196.0 Gb/s and measured 2.30 µs over two hops.
+Per-node streaming kernels reached 255–270 GB/s against a 271.5 GB/s
+reference. The single-step test with speculation disabled took 16.05 ms.
+Per-drive sequential reads and writes reached 14.84 and 13.08 GB/s.
+These microbenchmarks measure individual components independently of HTTP.

@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""make_art.py: render full-width 1:1 GitHub-column Retina English charts for sparking README.
+"""make_art.py: render full-width 1:1 GitHub-column Retina English and Chinese charts for sparking README.
 
 Designed at 920px logical width (S=2 -> 1840px Retina, SS=4 -> 3680px supersampled) so every chart
-displays at 100% width in GitHub's ~880px README column with zero downscaling blur or tiny text.
+fits GitHub's README column at full width. Requires Python 3.10+ and macOS Menlo and Heiti fonts.
 
-  uv run --offline --with pillow --with pyfiglet python3 tools/make_art.py assets/numbers.json assets/
+  uv run --offline --with pillow python3 tools/make_art.py assets/numbers.json assets/
+  uv run --offline --with pillow python3 tools/make_art.py assets/numbers.json assets/zh/ --zh
 """
-import json, math, os, sys
+import argparse, json, math, os
 from PIL import Image, ImageDraw, ImageFont
-import pyfiglet
 
 FONT = "/System/Library/Fonts/Menlo.ttc"
+ZH = False
+WORKLOAD_ZH = {
+    "Structured": "结构化输出",
+    "JSON Stream": "JSON 数据流",
+    "Code (Python)": "代码生成（Python）",
+    "Code": "代码生成",
+    "Prose": "散文生成",
+    "Thinking (T=1)": "推理模式（T=1）",
+    "Thinking": "推理模式",
+}
 S = 2   # Output Retina scale (1840px wide for 920px logical width)
 SS = 4  # Supersampling scale for anti-aliased vector curves
 LW = 920
@@ -23,20 +33,27 @@ FRAME = (58, 62, 74)
 WHITE = (248, 250, 252)
 LIGHT = (214, 219, 228)
 GRAY = (154, 160, 172)
-DIM = (112, 118, 130)
 GOLD = (245, 158, 11)
-GOLD_SOFT = (180, 114, 8)
 EMERALD = (34, 197, 94)
 CYAN = (56, 189, 248)
 
 
-def fm(size, bold=False, scale=S):
+def tr(en, zh):
+    return zh if ZH else en
+
+
+def fm(size, bold=False, scale=S, text=""):
+    # Heiti SC is face 1 in both bundled macOS collections. Keep Menlo for numbers.
+    if any("\u3400" <= c <= "\u9fff" for c in text):
+        weight = "Medium" if bold else "Light"
+        return ImageFont.truetype(f"/System/Library/Fonts/STHeiti {weight}.ttc",
+                                  int(round((size + 1) * scale)), index=1)
     return ImageFont.truetype(FONT, int(round(size * scale)), index=1 if bold else 0)
 
 
-def center(d, y, text, font, fill, width):
+def center(d, y, text, font, fill, width, **kwargs):
     w = d.textlength(text, font=font)
-    d.text(((width - w) / 2, y), text, font=font, fill=fill)
+    d.text(((width - w) / 2, y), text, font=font, fill=fill, **kwargs)
 
 
 def rtext(d, x_right, y, text, font, fill):
@@ -56,17 +73,34 @@ def draw_bolt(d, cx, cy, h, color=GOLD):
     d.polygon(pts, fill=color)
 
 
-def draw_dashed_line(d, x0, y0, x1, y1, fill, width, dash=12, gap=8):
-    dx, dy = x1 - x0, y1 - y0
-    dist = math.hypot(dx, dy)
-    if dist <= 0:
-        return
-    ux, uy = dx / dist, dy / dist
-    pos = 0.0
-    while pos < dist:
-        end = min(dist, pos + dash)
-        d.line([x0 + ux * pos, y0 + uy * pos, x0 + ux * end, y0 + uy * end], fill=fill, width=width)
-        pos += dash + gap
+def fit(text, width, size, bold=False, k=SS):
+    """Fit to a measured column, preserving a consistent size for short labels."""
+    f = fm(size, bold, k, text)
+    while f.getlength(text) > width and size > 3:
+        size -= 1 / k
+        f = fm(size, bold, k, text)
+    return f
+
+
+def axis_limit(values, intervals=6, room=1.08):
+    high = max(values) * room
+    order = 10 ** math.floor(math.log10(max(1, high / intervals)))
+    step = next(v * order for v in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10)
+                if v * order >= high / intervals)
+    return math.ceil(high / step) * step, step
+
+
+def panel(height, title, subtitle):
+    k = SS
+    w, h = LW * k, height * k
+    im = Image.new("RGB", (w, h), BG)
+    d = ImageDraw.Draw(im)
+    m = 14 * k
+    d.rounded_rectangle([m, m, w - m, h - m], radius=10 * k, fill=CARD_BG, outline=FRAME, width=2 * k)
+    draw_bolt(d, 38 * k, 46 * k, 26 * k)
+    d.text((58 * k, 31 * k), title, font=fit(title, w - 92 * k, 19, True), fill=WHITE)
+    d.text((58 * k, 62 * k), subtitle, font=fit(subtitle, w - 92 * k, 13.5), fill=GRAY)
+    return im, d
 
 
 def render_banner(nums, out):
@@ -75,31 +109,21 @@ def render_banner(nums, out):
     im = Image.new("RGB", (bw, bh), (0, 0, 0))
     d = ImageDraw.Draw(im)
     m = 18 * S
-    center(d, 30 * S, "~/sparking  ·  switchless 4x nvidia dgx spark", fm(13), GRAY, bw)
-    art = pyfiglet.figlet_format("SPARKING", font="ansi_shadow", width=400).rstrip("\n").split("\n")
-    art = [l for l in art if l.strip()]
-    af = fm(15)
-    lh = 17 * S
-    aw = max(d.textlength(l, font=af) for l in art)
-    bolt_h = len(art) * lh * 0.86
-    gap = 24 * S
-    total_w = bolt_h * 0.72 + gap + aw
-    x_start = (bw - total_w) / 2
-    y = 60 * S
-    draw_bolt(d, x_start + bolt_h * 0.36, y + (len(art) * lh) / 2 - 3 * S, bolt_h)
-    tx = x_start + bolt_h * 0.72 + gap
-    for l in art:
-        d.text((tx, y), l, font=af, fill=WHITE)
-        y += lh
-    center(d, y + 12 * S, nums["subtitle"], fm(13.5), LIGHT, bw)
+    brand = "sparking"
+    face = fm(66, True)
+    left = (bw - d.textlength(brand, font=face) - 60 * S) / 2
+    draw_bolt(d, left + 20 * S, 70 * S, 61 * S)
+    d.text((left + 60 * S, 24 * S), brand, font=face, fill=WHITE)
+    y = 104 * S
+    center(d, y + 12 * S, nums["subtitle"], fit(nums["subtitle"], bw - 80 * S, 14, k=S), LIGHT, bw)
     stats = nums["stats"]
     n = len(stats)
     colw = (bw - 2 * 44 * S) / n
     ys = y + 50 * S
     for i, (big, small) in enumerate(stats):
         cx = 44 * S + colw * (i + 0.5)
-        bf = fm(32, True)
-        sf = fm(11.5)
+        bf = fit(big, colw - 18 * S, 32, True, S)
+        sf = fit(small, colw - 16 * S, 14, k=S)
         tw = d.textlength(big, font=bf)
         d.text((cx - tw / 2, ys), big, font=bf, fill=WHITE)
         sw = d.textlength(small, font=sf)
@@ -118,256 +142,214 @@ def render_decode_peak(cfg, out):
     k = SS
     rows = cfg["rows"]
     lh = 38
-    H_log = 128 + lh * len(rows) + 46
-    w, h = LW * k, H_log * k
-    im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
-    m = 14 * k
-    d.rounded_rectangle([m, m, w - m, h - m], radius=10 * k, fill=CARD_BG, outline=FRAME, width=2 * k)
-
-    draw_bolt(d, 38 * k, 46 * k, 26 * k)
-    d.text((58 * k, 31 * k), cfg["title"], font=fm(18.5, True, k), fill=WHITE)
-    d.text((58 * k, 62 * k), cfg["sub"], font=fm(11, False, k), fill=GRAY)
+    H_log = 102 + lh * len(rows) + 54
+    im, d = panel(H_log, cfg["title"], cfg["sub"])
+    w, h = im.size
 
     vmax = max(r[1] for r in rows)
     bx0 = 216 * k
     bx1 = 484 * k
     y = 104 * k
-    cmap = {"gold": GOLD, "emerald": EMERALD, "cyan": CYAN}
+    cmap = {"gold": GOLD, "emerald": EMERALD, "cyan": CYAN,
+            "violet": (192, 132, 252), "rose": (251, 113, 133)}
 
     for lab, v, detail, cname in rows:
         bcol = cmap.get(cname, GOLD)
-        d.text((34 * k, y + 3 * k), lab, font=fm(13.5, True, k), fill=WHITE)
+        d.text((34 * k, y + 3 * k), lab, font=fit(lab, bx0 - 44 * k, 14, True), fill=WHITE)
         bh = 21 * k
         d.rounded_rectangle([bx0, y + 2 * k, bx1, y + 2 * k + bh], radius=4 * k, fill=(22, 25, 34))
         bw = max(10 * k, int((bx1 - bx0) * (v / vmax)))
         d.rounded_rectangle([bx0, y + 2 * k, bx0 + bw, y + 2 * k + bh], radius=4 * k, fill=bcol)
         v_str = f"{v:,.1f}"
         rtext(d, bx1 + 78 * k, y + 2 * k, v_str, fm(14.5, True, k), bcol)
-        d.text((bx1 + 92 * k, y + 4 * k), detail, font=fm(11, False, k), fill=LIGHT)
+        d.text((bx1 + 92 * k, y + 4 * k), detail, font=fit(detail, w - bx1 - 125 * k, 13.5), fill=LIGHT)
         y += lh * k
 
-    d.text((34 * k, h - 38 * k), cfg["note"], font=fm(10.5, False, k), fill=DIM)
+    d.text((34 * k, h - 44 * k), cfg["note"], font=fit(cfg["note"], w - 68 * k, 12.5), fill=GRAY)
     im.resize((W, H_log * S), Image.Resampling.LANCZOS).save(out)
 
 
 def render_decode_scaling(cfg, out):
     k = SS
-    H_log = 500
-    w, h = LW * k, H_log * k
-    im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
-    m = 14 * k
-    d.rounded_rectangle([m, m, w - m, h - m], radius=10 * k, fill=CARD_BG, outline=FRAME, width=2 * k)
-
-    draw_bolt(d, 38 * k, 46 * k, 26 * k)
-    d.text((58 * k, 31 * k), "Multi-Concurrency Decode Scaling (1x -> 16x Aggregate tok/s)", font=fm(18, True, k), fill=WHITE)
-    d.text((58 * k, 62 * k), "16 x 1M Full-Context Slots Resident  ·  WIDE=128 Tensor-Core Batching  ·  0 MiB Swap", font=fm(11, False, k), fill=GRAY)
-
-    px0, py0, px1, py1 = 88 * k, 118 * k, 668 * k, 422 * k
-    ymax = 1300.0
     concs = cfg["concurrencies"]
+    series = sorted(cfg["series"], key=lambda s: s["vals"][-1], reverse=True)
+    height = max(500, 184 + 46 * len(series))
+    im, d = panel(height, tr("Decode throughput by concurrency", "不同并发路数的解码吞吐量"),
+                  tr(cfg.get("sub", "Aggregate tok/s  ·  Speedup from 1 to 16 streams"),
+                     cfg.get("sub_zh", "总吞吐量（tok/s）  ·  倍数为 16 路与单路的速度比")))
+    px0, py0, px1, py1 = 88 * k, 118 * k, 654 * k, (height - 78) * k
+    ymax, step = axis_limit([v for s in series for v in s["vals"]])
     xs = [px0 + (px1 - px0) * i / (len(concs) - 1) for i in range(len(concs))]
 
     def y_of(val):
         return py1 - (py1 - py0) * (val / ymax)
 
-    for yv in [0, 200, 400, 600, 800, 1000, 1200]:
-        yy = y_of(yv)
-        d.line([px0, yy, px1, yy], fill=FRAME if yv == 0 else GRID, width=(2 if yv == 0 else 1) * k)
-        rtext(d, px0 - 12 * k, yy - 8 * k, f"{yv:,}", fm(12, False, k), GRAY)
-    d.text((34 * k, py0 - 26 * k), "Aggregate tok/s", font=fm(11, True, k), fill=GRAY)
+    for i in range(round(ymax / step) + 1):
+        yy = y_of(i * step)
+        d.line([px0, yy, px1, yy], fill=GRID if i else FRAME, width=k)
+        rtext(d, px0 - 12 * k, yy - 8 * k, f"{i * step:,.0f}", fm(12, False, k), GRAY)
 
-    for i, c in enumerate(concs):
-        xx = xs[i]
-        d.line([xx, py0, xx, py1], fill=GRID, width=1 * k)
-        lbl = f"{c}x"
-        lw = d.textlength(lbl, font=fm(13.5, True, k))
-        d.text((xx - lw / 2, py1 + 12 * k), lbl, font=fm(13.5, True, k), fill=WHITE)
-    center(d, py1 + 40 * k, "Concurrent Active Streams", fm(12, False, k), GRAY, px0 + px1)
+    for x, c in zip(xs, concs):
+        d.line([x, py0, x, py1], fill=GRID, width=k)
+        center(d, py1 + 12 * k, f"{c}x", fm(13.5, True, k), WHITE, x * 2)
+    axis = tr("Requested streams", "设定并发路数")
+    center(d, py1 + 40 * k, axis, fm(12, False, k, axis), GRAY, px0 + px1)
 
-    label_ys = []
-    x8_ys = []
-    for s in cfg["series"]:
+    # Sort by measured throughput, reserve space for the remaining labels and
+    # clamp the last entry to the plot. This also handles tied endpoints.
+    prev = py0 - 46 * k
+    for i, s in enumerate(series):
         col = tuple(s["color"])
-        pts = [(xs[i], y_of(v)) for i, v in enumerate(s["vals"])]
-        for i in range(len(pts) - 1):
-            d.line([pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]], fill=col, width=5 * k)
-        for i, (x, y) in enumerate(pts):
-            r = 6 * k
-            d.ellipse([x - r, y - r, x + r, y + r], fill=col, outline=BG, width=2 * k)
-            if i == 3:
-                v8 = s["vals"][i]
-                ly8 = y - 23 * k
-                for py8 in x8_ys:
-                    if abs(ly8 - py8) < 20 * k:
-                        ly8 = y + 10 * k
-                x8_ys.append(ly8)
-                d.text((x - 20 * k, ly8), f"{v8:.0f}", font=fm(11.5, True, k), fill=col)
-
-        end_y = pts[-1][1] - 12 * k
-        for prev_y in label_ys:
-            if abs(end_y - prev_y) < 38 * k:
-                end_y = prev_y + 38 * k
-        label_ys.append(end_y)
-        v1, v16 = s["vals"][0], s["vals"][-1]
-        d.line([pts[-1][0] + 8 * k, pts[-1][1], px1 + 14 * k, end_y + 10 * k], fill=col, width=2 * k)
-        d.text((px1 + 20 * k, end_y), f"{s['name']} ({s['scale']})", font=fm(12.5, True, k), fill=col)
-        d.text((px1 + 20 * k, end_y + 17 * k), f"1x {v1:.1f} -> 16x {v16:,.1f}", font=fm(11, False, k), fill=LIGHT)
-
-    im.resize((W, H_log * S), Image.Resampling.LANCZOS).save(out)
+        pts = [(x, y_of(v)) for x, v in zip(xs, s["vals"], strict=True)]
+        d.line(pts, fill=col, width=4 * k, joint="curve")
+        for x, y in pts:
+            r = 5 * k
+            d.ellipse([x - r, y - r, x + r, y + r], fill=col, outline=BG, width=k)
+        bottom = py1 - (len(series) - i - 1) * 46 * k
+        yy = min(bottom, max(prev + 46 * k, pts[-1][1]))
+        prev = yy
+        v0, v1 = s["vals"][0], s["vals"][-1]
+        name = tr(s["name"], s.get("name_zh", WORKLOAD_ZH.get(s["name"], s["name"])))
+        label = name + (f"  {v1 / v0:.2f}x" if v0 else "")
+        values = f"{concs[0]}x {v0:,.1f}  →  {concs[-1]}x {v1:,.1f}"
+        d.line([px1 + 7 * k, pts[-1][1], px1 + 27 * k, yy], fill=col, width=2 * k)
+        left = px1 + 34 * k
+        d.text((left, yy - 17 * k), label, font=fit(label, 200 * k, 13.5, True), fill=col)
+        d.text((left, yy + k), values, font=fit(values, 200 * k, 12), fill=LIGHT)
+    im.resize((W, height * S), Image.Resampling.LANCZOS).save(out)
 
 
 def render_prefill_1m(cfg, out):
     k = SS
-    H_log = 480
-    w, h = LW * k, H_log * k
-    im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
-    m = 14 * k
-    d.rounded_rectangle([m, m, w - m, h - m], radius=10 * k, fill=CARD_BG, outline=FRAME, width=2 * k)
-
-    draw_bolt(d, 38 * k, 46 * k, 26 * k)
-    d.text((58 * k, 31 * k), "Full-Range Cold Prefill Throughput & TTFT (4K -> 1M, cached = 0)", font=fm(17.5, True, k), fill=WHITE)
-    d.text((58 * k, 62 * k), "100% Raw Wall-Clock Rate = Prompt Tokens / Cold TTFT (Zero Overhead Subtraction)", font=fm(11, False, k), fill=GRAY)
-
     labels = cfg["labels"]
     e2e = cfg["e2e_tps"]
     ttft = cfg["ttft_s"]
-    n = len(labels)
-
-    px0, py0, px1, py1 = 92 * k, 122 * k, 872 * k, 392 * k
-    ymin, ymax = 10000.0, 20000.0
+    tokens = cfg["tokens"]
+    im, d = panel(480, tr("Cold prefill throughput and time to first token", "冷启动预填充吞吐量与首字延迟"),
+                  tr(cfg.get("sub", "Uncached prompt tokens / time to first token  ·  No fixed overhead subtracted"),
+                     cfg.get("sub_zh", "未命中缓存的输入 token 数 ÷ 首字耗时  ·  保留全部固定开销")))
+    px0, py0, px1, py1 = 135 * k, 122 * k, 852 * k, 382 * k
+    spread = max(max(e2e) - min(e2e), max(e2e) * 0.15)
+    _, step = axis_limit([spread], 5)
+    ymin = max(0, math.floor(min(e2e) / step - 1.2) * step)
+    ymax = math.ceil(max(e2e) / step + 0.9) * step
 
     def y_of(v):
         return py1 - (py1 - py0) * ((v - ymin) / (ymax - ymin))
 
-    for yv in range(10000, 20001, 2000):
+    for i in range(round((ymax - ymin) / step) + 1):
+        yv = ymin + i * step
         yy = y_of(yv)
-        d.line([px0, yy, px1, yy], fill=FRAME if yv == 10000 else GRID, width=(2 if yv == 10000 else 1) * k)
-        rtext(d, px0 - 12 * k, yy - 8 * k, f"{yv // 1000}k", fm(12, False, k), GRAY)
-    d.text((34 * k, py0 - 26 * k), "Cold Prefill tok/s", font=fm(11, True, k), fill=GOLD)
+        d.line([px0, yy, px1, yy], fill=GRID if i else FRAME, width=k)
+        rtext(d, px0 - 42 * k, yy - 8 * k, f"{yv:,.0f}", fm(12, False, k), GRAY)
+    axis = tr("Tokens/s", "吞吐量（tok/s）")
+    d.text((38 * k, py0 - 29 * k), axis, font=fm(11, True, k, axis), fill=GOLD)
 
-    ry_hi, ry_lo = y_of(18500), y_of(17500)
-    d.rectangle([px0 + 2 * k, ry_hi, px1, ry_lo], fill=(32, 26, 12))
-    draw_dashed_line(d, px0, ry_hi, px1, ry_hi, GOLD_SOFT, 2 * k, 10 * k, 6 * k)
-    d.text((px0 + 14 * k, ry_hi + 5 * k), "GPU Tensor-Core Kernel Roofline Band: 17.5k - 18.5k tok/s (95% - 98.3%)", font=fm(11, True, k), fill=GOLD)
+    spacing = (px1 - px0) / (len(labels) - 1)
+    pts = []
+    for i, (lb, ts, rate) in enumerate(zip(labels, ttft, e2e, strict=True)):
+        x = px0 + spacing * i
+        pts.append((x, y_of(rate)))
+        d.line([x, py0, x, py1], fill=GRID, width=k)
+        center(d, py1 + 10 * k, lb, fit(lb, spacing - k, 13, True), WHITE, x * 2)
+        t_str = f"{ts * 1000:.0f} ms" if ts < 1.0 else f"{ts:.2f} s"
+        center(d, py1 + 30 * k, t_str, fit(t_str, spacing - k, 12), CYAN, x * 2)
 
-    xs = [px0 + (px1 - px0) * i / (n - 1) for i in range(n)]
-    for i, (lb, ts) in enumerate(zip(labels, ttft)):
-        d.line([xs[i], py0, xs[i], py1], fill=GRID, width=1 * k)
-        lw = d.textlength(lb, font=fm(13, True, k))
-        d.text((xs[i] - lw / 2, py1 + 10 * k), lb, font=fm(13, True, k), fill=WHITE)
-        t_str = f"{ts * 1000:.0f}ms" if ts < 1.0 else f"{ts:.2f}s"
-        tw = d.textlength(t_str, font=fm(11, False, k))
-        d.text((xs[i] - tw / 2, py1 + 30 * k), t_str, font=fm(11, False, k), fill=CYAN)
-
-    pts = [(xs[i], y_of(v)) for i, v in enumerate(e2e)]
-    for i in range(len(pts) - 1):
-        d.line([pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]], fill=GOLD, width=6 * k)
-    for i, (x, y) in enumerate(pts):
-        r = 7 * k
+    d.line(pts, fill=GOLD, width=5 * k, joint="curve")
+    for i, ((x, y), rate) in enumerate(zip(pts, e2e)):
+        r = 6 * k
         d.ellipse([x - r, y - r, x + r, y + r], fill=GOLD, outline=BG, width=2 * k)
-        v_txt = f"{e2e[i] / 1000:.2f}k"
-        vw = d.textlength(v_txt, font=fm(12, True, k))
-        if i == 0:
-            d.text((x + 6 * k, y - 26 * k), v_txt, font=fm(12, True, k), fill=WHITE)
-        elif i in (4, 5, 6, 8):
-            d.text((x - vw / 2, y + 15 * k), v_txt, font=fm(12, True, k), fill=WHITE)
-        else:
-            d.text((x - vw / 2, y - 26 * k), v_txt, font=fm(12, True, k), fill=WHITE)
-
-    d.text((34 * k, h - 34 * k), "Bottom row (cyan) = Cold TTFT  ·  4K includes ~75ms 1-pass draft-window build; 1M (983,059 tok) completes in 60.70 s", font=fm(10.5, False, k), fill=DIM)
-    im.resize((W, H_log * S), Image.Resampling.LANCZOS).save(out)
+        txt = f"{rate:,.1f}"
+        font = fit(txt, spacing - 5 * k, 13, True)
+        # Label the low side of a steep segment below the line where possible.
+        neighbors = pts[max(i - 1, 0):i + 2]
+        steep = any(y - other_y > 38 * k for _, other_y in neighbors)
+        top = y + 11 * k if steep and y + 32 * k < py1 else y - 29 * k
+        d.text((x - font.getlength(txt) / 2, top), txt, font=font, fill=WHITE,
+               stroke_width=2 * k, stroke_fill=CARD_BG)
+    note = tr(f"Bottom row (cyan) shows cold TTFT  ·  {labels[-1]} test used {tokens[-1]:,} prompt tokens.",
+              f"下方青色数字表示首字延迟  ·  {labels[-1]} 档实际输入 {tokens[-1]:,} 个 token")
+    center(d, 440 * k, note, fit(note, 844 * k, 12), GRAY, im.width)
+    im.resize((W, 480 * S), Image.Resampling.LANCZOS).save(out)
 
 
 def render_claude_pd(cfg, out):
     k = SS
-    H_log = 480
-    w, h = LW * k, H_log * k
-    im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
-    m = 14 * k
-    d.rounded_rectangle([m, m, w - m, h - m], radius=10 * k, fill=CARD_BG, outline=FRAME, width=2 * k)
-
-    draw_bolt(d, 38 * k, 46 * k, 26 * k)
-    d.text((58 * k, 31 * k), "Claude Code (/v1/messages) Multi-Turn Interleaved P+D Benchmark", font=fm(18, True, k), fill=WHITE)
-    d.text((58 * k, 62 * k), "Non-Disaggregated 4-Node Ring  ·  Hot Draft Continuation (given_verify_mask) + 16-Row P+D Piggyback", font=fm(11, False, k), fill=GRAY)
-
+    im, d = panel(480, tr("Messages API  ·  Four-turn agent simulation", "Messages API  ·  四轮智能体模拟测试"),
+                  tr(cfg.get("sub", "/v1/messages  ·  Four turns per agent  ·  Turn 1 is excluded from warm TTFT"),
+                     cfg.get("sub_zh", "/v1/messages  ·  每个智能体对话四轮  ·  热启动首字延迟只统计第 2 至 4 轮")))
     levels = cfg["levels"]
+    if ZH:
+        levels = cfg.get("levels_zh", [s.replace("x Agents", " 路").replace("x Agent", " 路") for s in levels])
+    cold, warm, gen = cfg["first_p50_ms"], cfg["followup_p50_ms"], cfg["gen_tps"]
+    baseline = (106, 115, 133)
+    top, bottom = 145 * k, 388 * k
 
-    # Left half: Warm Turn TTFT P50 (ms, lower is faster)
-    lx0, ly0, lx1, ly1 = 76 * k, 134 * k, 434 * k, 398 * k
-    d.text((lx0 - 10 * k, ly0 - 28 * k), "Warm Turn TTFT P50 (ms, lower = faster)", font=fm(12.5, True, k), fill=GOLD)
-    tmax = 3500.0
-    for yv in [0, 1000, 2000, 3000]:
-        yy = ly1 - (ly1 - ly0) * (yv / tmax)
-        d.line([lx0, yy, lx1, yy], fill=FRAME if yv == 0 else GRID, width=1 * k)
-        rtext(d, lx0 - 8 * k, yy - 7 * k, f"{yv}", fm(11.5, False, k), GRAY)
+    def grid(x0, values, title, color):
+        d.text((x0, 99 * k), title, font=fit(title, 362 * k, 13, True), fill=color)
+        limit, step = axis_limit(values, 5, 1.13)
+        def y(v):
+            return bottom - (bottom - top) * v / limit
+        for i in range(round(limit / step) + 1):
+            yy = y(i * step)
+            d.line([x0, yy, x0 + 360 * k, yy], fill=GRID if i else FRAME, width=k)
+            rtext(d, x0 - 8 * k, yy - 7 * k, f"{i * step:,.0f}", fm(11.5, False, k), GRAY)
+        return y
 
-    gw = (lx1 - lx0) / len(levels)
-    bw = 36 * k
-    for i, lv in enumerate(levels):
-        cx = lx0 + gw * (i + 0.5)
-        v0 = cfg["warm_ttft_v020"][i]
-        v1 = cfg["warm_ttft_v021"][i]
-        y0 = ly1 - (ly1 - ly0) * (v0 / tmax)
-        y1 = ly1 - (ly1 - ly0) * (v1 / tmax)
-        d.rounded_rectangle([cx - bw - 4 * k, y0, cx - 4 * k, ly1], radius=4 * k, fill=(75, 82, 96))
-        d.rounded_rectangle([cx + 4 * k, y1, cx + bw + 4 * k, ly1], radius=4 * k, fill=GOLD)
-        rtext(d, cx - 4 * k, y0 - 20 * k, f"{v0:,.0f}", fm(11, False, k), GRAY)
-        d.text((cx + 4 * k, y1 - 21 * k), f"{v1:,.0f}ms", font=fm(11.5, True, k), fill=GOLD)
-        if i == 2:
-            btxt = "4.66x faster"
-            btw = d.textlength(btxt, font=fm(11.5, True, k))
-            bx = cx + 4 * k + bw / 2 - (btw + 16 * k) / 2
-            d.rounded_rectangle([bx, y1 - 54 * k, bx + btw + 16 * k, y1 - 28 * k], radius=5 * k, fill=(20, 42, 26), outline=EMERALD, width=2 * k)
-            d.text((bx + 8 * k, y1 - 49 * k), btxt, font=fm(11.5, True, k), fill=EMERALD)
-        lw = d.textlength(lv, font=fm(12, True, k))
-        d.text((cx - lw / 2, ly1 + 12 * k), lv, font=fm(12, True, k), fill=WHITE)
+    left, right = 80 * k, 516 * k
+    latency = grid(left, cold + warm, tr("Median TTFT (ms)  ·  Lower is better", "首字延迟中位数（ms）  ·  越低越好"), GOLD)
+    rate = grid(right, gen, tr("Generated tokens/s  ·  Higher is better", "生成吞吐量（tok/s）  ·  越高越好"), EMERALD)
+    group = 360 * k / len(levels)
+    for i, (label, v0, v1, speed) in enumerate(zip(levels, cold, warm, gen, strict=True)):
+        mid = group * (i + 0.5)
+        for off, val, color, text_color in ((-0.21, v0, baseline, LIGHT), (0.21, v1, GOLD, GOLD)):
+            x = left + mid + off * group
+            y = latency(val)
+            half = 0.17 * group
+            d.rounded_rectangle([x - half, y, x + half, bottom], radius=4 * k, fill=color)
+            txt = f"{val:,.1f}"
+            center(d, y - 22 * k, txt, fit(txt, group * 0.4, 12, True), text_color, x * 2,
+                   stroke_width=2 * k, stroke_fill=CARD_BG)
 
-    # Right half: Pure Generation tok/s + Total Ctx+Gen tok/s
-    rx0, ry0, rx1, ry1 = 496 * k, 134 * k, 854 * k, 398 * k
-    d.text((rx0 - 8 * k, ry0 - 28 * k), "Interleaved Pure Gen & Total Ctx+Gen (tok/s)", font=fm(12.5, True, k), fill=EMERALD)
-    gmax = 300.0
-    for yv in [0, 100, 200, 300]:
-        yy = ry1 - (ry1 - ry0) * (yv / gmax)
-        d.line([rx0, yy, rx1, yy], fill=FRAME if yv == 0 else GRID, width=1 * k)
-        rtext(d, rx0 - 8 * k, yy - 7 * k, f"{yv}", fm(11.5, False, k), GRAY)
+        x, y = right + mid, rate(speed)
+        d.rounded_rectangle([x - group / 4, y, x + group / 4, bottom], radius=5 * k, fill=EMERALD)
+        txt = f"{speed:,.1f}"
+        center(d, y - 23 * k, txt, fit(txt, group - 2 * k, 14, True), EMERALD, x * 2,
+               stroke_width=2 * k, stroke_fill=CARD_BG)
+        for x0 in (left, right):
+            center(d, bottom + 11 * k, label, fit(label, group - 3 * k, 12, True), WHITE, (x0 + mid) * 2)
 
-    gw2 = (rx1 - rx0) / len(levels)
-    bw2 = 58 * k
-    for i, lv in enumerate(levels):
-        cx = rx0 + gw2 * (i + 0.5)
-        g1 = cfg["gen_tps_v021"][i]
-        cg1 = cfg["ctx_gen_v021"][i]
-        s1 = cfg["tok_per_step_v021"][i]
-        y1 = ry1 - (ry1 - ry0) * (g1 / gmax)
-        d.rounded_rectangle([cx - bw2 / 2, y1, cx + bw2 / 2, ry1], radius=5 * k, fill=EMERALD)
-        g_txt = f"{g1:.1f} gen/s"
-        gw_t = d.textlength(g_txt, font=fm(12, True, k))
-        d.text((cx - gw_t / 2, y1 - 40 * k), g_txt, font=fm(12, True, k), fill=EMERALD)
-        sub_txt = f"{cg1:,} ctx+gen · {s1:.1f}/step"
-        sw_t = d.textlength(sub_txt, font=fm(10, False, k))
-        d.text((cx - sw_t / 2, y1 - 21 * k), sub_txt, font=fm(10, False, k), fill=LIGHT)
-        lw = d.textlength(lv, font=fm(12, True, k))
-        d.text((cx - lw / 2, ry1 + 12 * k), lv, font=fm(12, True, k), fill=WHITE)
-
-    d.rectangle([36 * k, h - 36 * k, 50 * k, h - 24 * k], fill=(75, 82, 96))
-    d.text((58 * k, h - 38 * k), "v0.2.0 Baseline", font=fm(11, False, k), fill=GRAY)
-    d.rectangle([196 * k, h - 36 * k, 210 * k, h - 24 * k], fill=GOLD)
-    d.text((218 * k, h - 38 * k), "v0.2.1 Auto Policy (:8000 supports <200ms zero-restart switch: Normal / Auto / Prefill / Custom)", font=fm(11, False, k), fill=LIGHT)
-
-    im.resize((W, H_log * S), Image.Resampling.LANCZOS).save(out)
+    for x, color, label in (
+        (80, baseline, tr("Turn 1", "首轮")),
+        (264, GOLD, tr("Turns 2–4", "第 2 至 4 轮")),
+        (516, EMERALD, tr("v0.2.1 Auto  ·  Generation only", "v0.2.1 自动调度  ·  仅计生成 token")),
+    ):
+        d.rectangle([x * k, 438 * k, (x + 12) * k, 450 * k], fill=color)
+        d.text(((x + 19) * k, 436 * k), label, font=fm(12, False, k, label), fill=LIGHT)
+    im.resize((W, 480 * S), Image.Resampling.LANCZOS).save(out)
 
 
 if __name__ == "__main__":
-    nums = json.load(open(sys.argv[1]))
-    od = sys.argv[2]
+    parser = argparse.ArgumentParser(description="Render sparking README charts")
+    parser.add_argument("numbers", type=argparse.FileType("r", encoding="utf-8"))
+    parser.add_argument("output")
+    parser.add_argument("--zh", action="store_true", help="Use Simplified Chinese labels")
+    args = parser.parse_args()
+    ZH = args.zh
+    with args.numbers as f:
+        nums = json.load(f)
+    od = args.output
     os.makedirs(od, exist_ok=True)
-    render_banner(nums["banner"], os.path.join(od, "banner.png"))
-    render_decode_peak(nums["decode_peak"], os.path.join(od, nums["decode_peak"]["file"]))
+    banner = nums["banner"]
+    peak = nums["decode_peak"]
+    if ZH:
+        banner = {**banner, **nums.get("banner_zh", {})}
+        peak = {**peak, **nums.get("decode_peak_zh", {})}
+        if [r[1] for r in peak["rows"]] != [r[1] for r in nums["decode_peak"]["rows"]]:
+            raise ValueError("English and Chinese decode charts must use the same results")
+    render_banner(banner, os.path.join(od, "banner.png"))
+    render_decode_peak(peak, os.path.join(od, peak["file"]))
     render_decode_scaling(nums["decode_scaling"], os.path.join(od, "chart-decode-scaling.png"))
     render_prefill_1m(nums["prefill_1m"], os.path.join(od, "chart-prefill-1m.png"))
     render_claude_pd(nums["claude_pd"], os.path.join(od, "chart-claude-pd.png"))
-    print("ok: generated all 5 full-width Retina English sparking assets")
+    print("ok: generated all 5 sparking charts in", od)

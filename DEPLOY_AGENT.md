@@ -8,10 +8,13 @@
 
 ## 0. Target Architecture & Default Production Profile (`sparking v0.2.1` — 100% Full-Precision DeepSeek)
 
-- **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` native weights (official FP8/BF16 format — **zero added quantization, zero expert pruning, zero relaxed acceptance (`RELAX=0`), and `ENABLE_OEA=0` zero lossy multi-user MoE re-routing by default**; optional `.safetensors` overlays supported via `dsw_patch`).
+- **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` native weights (native FP8/MXFP4/BF16 format — **zero added quantization, zero expert pruning, zero relaxed acceptance (`RELAX=0`), and `ENABLE_OEA=0` zero lossy multi-user MoE re-routing by default**; optional `.safetensors` overlays supported via `dsw_patch`).
 - **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity), with automatic `3003 MHz` GPU clock lock, Cortex-X925 core/IRQ isolation, and `0 MiB` Swap across all 4 nodes.
 - **Default Local NVMe KV Cache Pool (`io_uring` Zero-Copy `READ_FIXED/WRITE_FIXED`, Explicit Disk Notice to User)**: **`128 GiB` per node on local PCIe 5.0 ×4 NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`, **`14.84 GB/s/disk` (`102.3%` spec) read / `13.08 GB/s/disk` (`100.6%` spec) write**, `59.36 GB/s` 4-node aggregate). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool; users with tighter disks can override via `DISK_GIB=<N>`.
-- **Engine**: `sparking v0.2.1` — 100% full-precision Blackwell `sm_121a` Prefill (`16.2k–17.2k tok/s` end-to-end cold `16K–1M`, `60.7s` cold `1M`, `17.5k–18.5k tok/s` GPU Tensor-Core roofline) & Wide Speculative Decode + Dynamic Mixed `P+D` Scheduler (`DSGB10_SCHED_PD=1`, live zero-restart hot-tunable `DSGB10_PD_POLICY=normal|auto|prefill|custom` [default `normal` / `decode` max-speed mode] via `~/dsgb10/pd-policy.conf` & `:8000` `/api/admin/pd-policy`; `Code 1x/8x/16x = 210.8 / 435.5 / 597.0 tok/s`, `Structured 1x/8x/16x = 201.2 / 867.6 / 1,304.2 tok/s`, `JSON 16x = 943.6 tok/s`, `Prose 16x = 477.4 tok/s`, `distinct 16 = 429.3 tok/s`, `Claude Code /v1/messages 16x Interleaved P/D = 261.8 gen tok/s [675ms Warm TTFT, 7,543 ctx+gen tok/s]`, `DSGB10_CERT_CHECK=1` `11,304` checks `0 mismatches`), CUDA 13.5.1 `FULL-LTO` static binary, native `--encoding 1214`, `--max-tokens 262144`.
+- **Engine**: `sparking v0.2.1` for CUDA 13.5.1, built with full LTO.
+  Use `--encoding 1214`, `--max-tokens 262144` and `DSGB10_SCHED_PD=1`.
+  Start with `DSGB10_PD_POLICY=normal` and select `auto` for interleaved agents.
+  See the [benchmark results](README.md) and [measurement guide](docs/GUIDE.md#benchmark-records).
 - **Services on Rank 0**:
   - Unified Single-Port Pure C++20 Single-Page Console & Multi-Protocol Agent Gateway (`sparking_webui` / `dsgb10_webui`, ~14 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load, live zero-restart API Key viewing/editing/rotation, live zero-restart P/D scheduler policy switching `prefill/auto/decode/custom`, live Request Inspector, and full OpenAI Chat/Completions/Responses + Anthropic Messages + SGLang APIs): `http://<rank0-ip>:8000/`
   - Internal high-throughput Rust frontend (`dsfront`, `--encoding 1214`, hot-reloads `--api-key-file` in `<250 ms`): `http://127.0.0.1:8888/v1` (proxied seamlessly through `:8000`)
@@ -95,7 +98,7 @@ if [ ! -f ~/dsgb10/api-key ]; then
 fi
 ```
 
-*(Optional build from source: `git clone https://github.com/tu95/sparking.git`, build engine with `cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc -DDSGB10_LTO=FULL && cmake --build build -j20`, and build `dsfront` with `cd frontend && cargo build --release`.)*
+*(Optional build from source: `git clone https://github.com/tu95/sparking.git`, build engine with `cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc -DDSGB10_LTO=FULL && cmake --build engine/build -j20`, and build `dsfront` with `cd frontend && cargo build --release`.)*
 
 ---
 
