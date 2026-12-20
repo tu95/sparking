@@ -69,6 +69,8 @@ struct BlockW {
   const float *attn_fn_all = nullptr, *ffn_fn_all = nullptr;
   const uint8_t* gate_all = nullptr;
   // Optional drafter-only quantized copies (DSGB10_DRAFT_FP4): target model stays 100% untouched.
+  const uint8_t *wq_a_fp4 = nullptr, *wq_a_fp4_s = nullptr;
+  const uint8_t *wkv_fp4 = nullptr, *wkv_fp4_s = nullptr;
   const uint8_t *wq_b_fp4 = nullptr, *wq_b_fp4_s = nullptr;
   const uint8_t *wo_b_fp4 = nullptr, *wo_b_fp4_s = nullptr;
   const uint8_t *gate_fp8 = nullptr, *gate_fp8_s = nullptr;

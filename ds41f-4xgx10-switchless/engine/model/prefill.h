@@ -75,7 +75,7 @@ struct Prefill {
   cudaEvent_t ev_grp[kColGroups], ev_cs;
   cudaStream_t l2s = nullptr, ps = nullptr;
   cudaEvent_t ev_l2_up = nullptr, ev_l2_d[6] = {}, ev_l2_r[4] = {}, ev_l2_p[4] = {}, ev_l2_a[4] = {};
-  size_t l2_persist_max = 0, l2_win_bytes = 0;
+  size_t l2_persist_max = 0, l2_win_bytes = 0, l2_plimit = 0;
   void* l2_win_ptr = nullptr;
   void* l2_zero_ptr = nullptr;
   size_t l2_zero_bytes = 0;

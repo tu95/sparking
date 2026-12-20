@@ -1597,14 +1597,14 @@ void Model::Impl::ffn_p(int L, int M) {
                                 use_hq_perm))
       die("ffn_p: moe_down_p24a_dmr unexpectedly declined (M=%d Q=%d)", M, Q);
   } else if (l2_gcols > 0) {
-    static size_t cur_plimit = 0;
     const int ngrp = kDim / l2_gcols;
     const size_t ybytes = (size_t)M * (size_t)l2_gcols * (half_y ? 2u : 4u);
     const size_t pbytes = (l2mode == 1 ? 2u : 1u) * ybytes;
     float* y_l2 = dsk::moe_l2_accum_buf(p.moe_ws, M, kExperts);
     const int l2rsb = pf_l2rsb(rank);
     // Dedicated p.l2s stream holds the persisting window so st NEVER gets missProp=Streaming!
-    // l2sync: 1 = full sync before+after (baseline), 2 = single hidden sync on p.l2s under p.cs rs_tail (default!)
+    // l2sync: 3 (default) = zero st-sync + zero per-layer cudaDeviceSetLimit; resets persisting L2 lines via
+    // cudaCtxResetPersistingL2Cache() after p.l2s finishes (hidden under p.cs RDMA RS tail).
     const size_t cap_pb = std::min(pbytes, std::min<size_t>(p.l2_persist_max, 18u << 20));
     static const int l2sync_m = [&]() {
       const char* e = std::getenv("DSGB10_PF_L2SYNC");
@@ -1620,27 +1620,27 @@ void Model::Impl::ffn_p(int L, int M) {
     }
     if (do_fp) CUDA_CHECK(cudaEventRecord(ev_ff1, st));
     if (l2sync_m == 0) {
-      if (cur_plimit != 0 || p.l2_win_bytes != 0) {
+      if (p.l2_plimit != 0 || p.l2_win_bytes != 0) {
         if (p.l2_win_bytes != 0) {
           set_l2_persist_window(p.l2s, nullptr, 0);
           p.l2_win_ptr = nullptr;
           p.l2_win_bytes = 0;
         }
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
-        cur_plimit = 0;
+        p.l2_plimit = 0;
       }
     } else if (l2sync_m == 1) {
       CUDA_CHECK(cudaStreamSynchronize(st));
       CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap_pb));
+      p.l2_plimit = cap_pb;
       set_l2_persist_window(p.l2s, y_l2, cap_pb);
       p.l2_win_ptr = y_l2;
       p.l2_win_bytes = cap_pb;
     } else {
-      size_t hw_plim = 0;
-      if (cudaDeviceGetLimit(&hw_plim, cudaLimitPersistingL2CacheSize) != cudaSuccess || hw_plim < cap_pb) {
+      if (p.l2_plimit < cap_pb) {
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, cap_pb));
+        p.l2_plimit = cap_pb;
       }
-      cur_plimit = cap_pb;
       if (p.l2_win_ptr != y_l2 || p.l2_win_bytes != cap_pb) {
         set_l2_persist_window(p.l2s, y_l2, cap_pb);
         p.l2_win_ptr = y_l2;
@@ -1797,6 +1797,7 @@ void Model::Impl::ffn_p(int L, int M) {
       p.l2_win_ptr = nullptr;
       p.l2_win_bytes = 0;
       CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+      p.l2_plimit = 0;
     } else if (l2sync_m == 3 && l2mode != 1) {
       // Zero st-sync mode: p.l2s finishes before p.cs RDMA tail; reset persisting lines in hardware L2
       // without touching cudaLimitPersistingL2CacheSize so next layer needs ZERO cudaStreamSynchronize(st)!
@@ -1817,6 +1818,7 @@ void Model::Impl::ffn_p(int L, int M) {
       p.l2_win_ptr = nullptr;
       p.l2_win_bytes = 0;
       CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
+      p.l2_plimit = 0;
     }
   } else if (fuses && (size_t)Q * kDim * 4 * kRanks <= ch.cap) {
     // 0-bit exact 1-shot fused down + RS for short prefill & M=128 CED replay (1 RDMA barrier instead of 4!)
@@ -2104,13 +2106,17 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (ced && sp && a + M < kReplay) die("model: CED prefill ending at %d (the replay needs %d positions)", a + M, kReplay);
   drain();  // the decode buffers and the Engram sets are free; earlier steps' state is in place
   dsk::prefill_tune_poll();  // DSGB10_PF_TUNE=@FILE
-  // this chunk's Engram lookups, unless prefill_lookup() started them
+  // this chunk's Engram lookups, unless prefill_lookup() started them.
+  // When cold (set < 0) and L == 0 is non-Engram, enqueue tok + embed + L0 attention on GPU FIRST so CPU
+  // hash_positions + CellMap build + store->submit overlap 100% with L0 GPU execution (eliminates Chunk-0 idle gap).
   int set = -1;
+  bool defer_engram = false;
   for (int k = 0; k < 2; ++k)
     if (p.e_pos0[k] == a && p.e_n[k] == M) set = k;
   if (set < 0) {  // after the drain either set is free on the device
     set = 1 - p.e_last;
-    prefill_engram(a, M, set);
+    if (store && !engram_layer(0)) defer_engram = true;
+    else prefill_engram(a, M, set);
   }
   p.e_last = set;
   std::vector<std::pair<int, uint8_t*>> snaps;
@@ -2175,6 +2181,10 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       if (do_p) CUDA_CHECK(cudaEventRecord(ep0, st));
       attention_p(L, a, M, snaps);
       if (do_p) CUDA_CHECK(cudaEventRecord(ep1, st));
+      if (L == 0 && defer_engram) {
+        prefill_engram(a, M, set);
+        defer_engram = false;
+      }
       if (L == 2 && next_rows > 0 && (int)hist.size() >= a + M + next_rows) prefill_engram(a + M, next_rows, 1 - set);
       if ((opt.wave_probe >> L & 1) && a == opt.wave_probe_at) wave_probe(L, a, M);
       ffn_p(L, M);
@@ -2190,7 +2200,17 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
       }
     }
   }
+  if (defer_engram) prefill_engram(a, M, set);
   p.e_pos0[set] = -1;  // used
+  // Clear p.l2s persisting window right after the encoder/full-layer loop (p.l2s is already done in ffn_p)
+  // without calling cudaDeviceSetLimit(0) or syncing st after spec_prefill_accept, so tok0 streams immediately!
+  if (p.l2_win_bytes > 0 && (sp != nullptr || next_rows <= 0)) {
+    CUDA_CHECK(cudaStreamSynchronize(p.l2s));
+    set_l2_persist_window(p.l2s, nullptr, 0);
+    p.l2_win_ptr = nullptr;
+    p.l2_win_bytes = 0;
+    CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+  }
   CUDA_CHECK(cudaEventRecord(ev_pf[1], st));
   if (!ced && !feat_dir().empty()) feat_write(p, ch, a, M, rank, hist.data() + a, st);  // drafter2: feature dump
   if (ced) {
@@ -2214,10 +2234,16 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
     n = n_steps;
     if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
     const int32_t t = hist[a + M - 1] < 0 ? 129264 : hist[a + M - 1];  // vision: -1 marks an image position
-    next_in(n, 1, a + M - 1, &t, *sp);
+    const ops::StepIn& sin = next_in(n, 1, a + M - 1, &t, *sp);
     ops::step_in(in_h, in_ctr, fb, in_d, st);
-    if (head_coded) dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
-    else dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    if (cert.on && head_coded && ops::cert_row_ok(sin.samp[0], cert.sampled, false)) {
+      CUDA_CHECK(cudaMemcpyAsync(yraw, last, (size_t)kDim * sizeof(bf16), cudaMemcpyDeviceToDevice, st));
+      cert_head(1);
+    } else if (head_coded) {
+      dsk::gemv_bf16x_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    } else {
+      dsk::gemv_bf16_norm(last, norm_w, kNormEps, 1, head, kVocabPart, kDim, logits, nullptr, chead, st);
+    }
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st);
     n_steps = n + 1;
   }
@@ -2225,18 +2251,6 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   if (spec) spec_prefill_accept(a, M, handle, snap_pos, ced, sp);  // into the draft module's windows
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   CUDA_CHECK(cudaEventRecord(ev_pf[4], st));
-  if (p.l2_persist_max > 0 && (sp != nullptr || next_rows <= 0)) {
-    size_t cur_plim = 0;
-    if (cudaDeviceGetLimit(&cur_plim, cudaLimitPersistingL2CacheSize) == cudaSuccess && cur_plim > 0) {
-      CUDA_CHECK(cudaStreamSynchronize(st));
-      CUDA_CHECK(cudaStreamSynchronize(p.l2s));
-      set_l2_persist_window(st, nullptr, 0);
-      set_l2_persist_window(p.l2s, nullptr, 0);
-      p.l2_win_ptr = nullptr;
-      p.l2_win_bytes = 0;
-      CUDA_CHECK(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0));
-    }
-  }
   return n;
 }
 

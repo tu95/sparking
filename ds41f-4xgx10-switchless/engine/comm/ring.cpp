@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -537,6 +538,30 @@ inline uint32_t load_relaxed(const uint32_t* p) { return __atomic_load_n(p, __AT
 // acquire (LDAR); this also orders it against the doorbell for observers in the outer domain.
 inline void io_fence() { asm volatile("dmb osh" ::: "memory"); }
 
+inline void cpu_relax() {
+#if defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+  asm volatile("pause" ::: "memory");
+#else
+  asm volatile("" ::: "memory");
+#endif
+}
+
+// Linux kernel.sched_rt_runtime_us defaults to 950000 (throttling a 100%-spinning SCHED_FIFO thread
+// for 50 ms every second unless set to -1 by tune_gb10_node()). Allow SCHED_FIFO when spinning only
+// if RT throttling is disabled (-1), DSGB10_PROXY_FORCE_FIFO=1, or idle backoff (> 0 ms) is enabled.
+bool can_use_sched_fifo(int idle_backoff_ms) {
+  if (const char* f = std::getenv("DSGB10_PROXY_FORCE_FIFO"); f && *f) return std::atoi(f) != 0;
+  if (idle_backoff_ms > 0) return true;
+  FILE* fp = std::fopen("/proc/sys/kernel/sched_rt_runtime_us", "r");
+  if (!fp) return true;
+  long val = 0;
+  const int ok = std::fscanf(fp, "%ld", &val);
+  std::fclose(fp);
+  return ok == 1 && val < 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- Ring
@@ -644,6 +669,16 @@ int rank_from_hostname(const std::string& fleet_file) {
 Ring::Ring(const Options& o) : impl_(new Impl) {
   Impl& I = *impl_;
   I.opt = o;
+  if (const char* ena = std::getenv("DSGB10_NO_AFFINITY"); ena && *ena && std::strcmp(ena, "0") != 0) {
+    I.opt.proxy_cpu = -1;
+  } else if (const char* epc = std::getenv("DSGB10_PROXY_CPU"); epc && *epc && o.proxy_cpu == Options{}.proxy_cpu) {
+    I.opt.proxy_cpu = std::atoi(epc);
+  }
+  if (const char* ebo = std::getenv("DSGB10_PROXY_BACKOFF_MS"); ebo && *ebo) {
+    I.opt.idle_backoff_ms = std::max(0, std::atoi(ebo));
+  } else if (const char* esp = std::getenv("DSGB10_PROXY_SPIN"); esp && *esp) {
+    if (std::atoi(esp) != 0) I.opt.idle_backoff_ms = 0;
+  }
   const bool net = o.mode == Options::kRing;
   if (net) {
     const char* e = std::getenv("DSGB10_RING_DIRECT");
@@ -774,11 +809,17 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
   I.tr.assign(o.trace > 0 ? o.trace + 2 : 0, TraceRec{});
   barrier();  // every QP is ready to receive before anyone sends
   if (o.mode != Options::kLoopNone) I.proxy = std::thread([&I] {
-    if (I.opt.proxy_cpu >= 0) {
+    if (I.opt.proxy_cpu >= 0 && I.opt.proxy_cpu < CPU_SETSIZE) {
       cpu_set_t cs;
       CPU_ZERO(&cs);
       CPU_SET(I.opt.proxy_cpu, &cs);
       pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+      (void)setpriority(PRIO_PROCESS, 0, -20);
+      if (can_use_sched_fifo(I.opt.idle_backoff_ms)) {
+        sched_param sp{};
+        sp.sched_priority = 50;
+        (void)pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+      }
     }
     if (I.opt.mode == Options::kRing) I.proxy_loop();
     else I.loopback_loop();
@@ -1446,6 +1487,8 @@ void Ring::Impl::loopback_loop() {
       for (int k : {kFromPrevA, kFromPrevB, kFromNextA, kFromNextB, kOpp0a, kOpp0b, kOpp1a, kOpp1b}) __atomic_store_n(&flag(p, k)->seq, next_post, __ATOMIC_RELEASE);
       st.posted++;
       next_post++;
+    } else {
+      cpu_relax();
     }
   }
 }
@@ -1458,10 +1501,11 @@ void Ring::Impl::loopback_loop() {
 // without any, it polls every opt.idle_poll_us (checked every 1024 rounds, off the hot path).
 void Ring::Impl::proxy_loop() {
   const uint64_t backoff_ns = (uint64_t)opt.idle_backoff_ms * 1000000ull;
-  uint64_t last_work = now_ns();
+  uint64_t last_work = backoff_ns ? now_ns() : 0;
   unsigned rounds = 0;
   bool worked = false;
   while (!stop.load(std::memory_order_relaxed)) {
+    bool step_work = false;
     {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1487,7 +1531,7 @@ void Ring::Impl::proxy_loop() {
             next_relay_next = next_post + 1;
           }
           next_post++;
-          worked = true;
+          step_work = true;
         }
       }
     }
@@ -1496,7 +1540,7 @@ void Ring::Impl::proxy_loop() {
       if (relay_slice_prev == 0) {
         if (done_relay_next + (uint64_t)relay_slack < next_relay_prev) {
           for (int d = 0; d < kDomains; d++)
-            if (to_next[d].signaled_pending && poll(to_next[d])) worked = true;
+            if (to_next[d].signaled_pending && poll(to_next[d])) step_work = true;
         }
         if (done_relay_next + (uint64_t)relay_slack >= next_relay_prev) {
           Flag* f0 = flag(p, kFromNextA0);
@@ -1519,7 +1563,7 @@ void Ring::Impl::proxy_loop() {
             } else {
               relay_slice_prev = s_end;
             }
-            worked = true;
+            step_work = true;
           } else if (load_acquire(&fa->seq) == next_relay_prev) {
             const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
             if (!use_direct(op, nb)) {
@@ -1529,7 +1573,7 @@ void Ring::Impl::proxy_loop() {
                 post_relay(true, next_relay_prev, nb, op);
                 if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
                 next_relay_prev++;
-                worked = true;
+                step_work = true;
               }
             }
           }
@@ -1553,7 +1597,7 @@ void Ring::Impl::proxy_loop() {
           } else {
             relay_slice_prev = s_end;
           }
-          worked = true;
+          step_work = true;
         }
       }
     }
@@ -1562,7 +1606,7 @@ void Ring::Impl::proxy_loop() {
       if (relay_slice_next == 0) {
         if (done_relay_prev + (uint64_t)relay_slack < next_relay_next) {
           for (int d = 0; d < kDomains; d++)
-            if (to_prev[d].signaled_pending && poll(to_prev[d])) worked = true;
+            if (to_prev[d].signaled_pending && poll(to_prev[d])) step_work = true;
         }
         if (done_relay_prev + (uint64_t)relay_slack >= next_relay_next) {
           Flag* f0 = flag(p, kFromPrevA0);
@@ -1585,7 +1629,7 @@ void Ring::Impl::proxy_loop() {
             } else {
               relay_slice_next = s_end;
             }
-            worked = true;
+            step_work = true;
           } else if (load_acquire(&fa->seq) == next_relay_next) {
             const uint32_t nb = load_relaxed(&fa->nbytes), op = load_relaxed(&fa->op);
             if (!use_direct(op, nb)) {
@@ -1595,7 +1639,7 @@ void Ring::Impl::proxy_loop() {
                 post_relay(false, next_relay_next, nb, op);
                 if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
                 next_relay_next++;
-                worked = true;
+                step_work = true;
               }
             }
           }
@@ -1619,24 +1663,30 @@ void Ring::Impl::proxy_loop() {
           } else {
             relay_slice_next = s_end;
           }
-          worked = true;
+          step_work = true;
         }
       }
     }
     for (int d = 0; d < kDomains; d++) {
-      if (to_next[d].signaled_pending && poll(to_next[d])) worked = true;
-      if (to_prev[d].signaled_pending && poll(to_prev[d])) worked = true;
-      if (direct && to_opp[d].signaled_pending && poll(to_opp[d])) worked = true;
+      if (to_next[d].signaled_pending && poll(to_next[d])) step_work = true;
+      if (to_prev[d].signaled_pending && poll(to_prev[d])) step_work = true;
+      if (direct && to_opp[d].signaled_pending && poll(to_opp[d])) step_work = true;
     }
-    if (backoff_ns && ++rounds == 1024) {
-      rounds = 0;
-      const uint64_t t = now_ns();
-      if (worked) {
-        last_work = t;
-        worked = false;
-      } else if (t - last_work > backoff_ns) {
-        usleep(opt.idle_poll_us);
-        rounds = 1023;  // backed off: check after every round
+    if (!backoff_ns) {
+      if (!step_work) cpu_relax();
+    } else {
+      if (step_work) worked = true;
+      else cpu_relax();
+      if (++rounds == 1024) {
+        rounds = 0;
+        const uint64_t t = now_ns();
+        if (worked) {
+          last_work = t;
+          worked = false;
+        } else if (t - last_work > backoff_ns) {
+          usleep(opt.idle_poll_us);
+          rounds = 1023;  // backed off: check after every round
+        }
       }
     }
     if (stats_s) stat_step();

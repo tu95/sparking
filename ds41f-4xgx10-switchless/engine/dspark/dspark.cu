@@ -11,6 +11,7 @@
 #include "attn/attn_common.cuh"
 #include "attn/launch.h"
 #include "common/check.h"
+#include "kernels/common.cuh"
 #include "weights/loader.h"
 
 namespace dspark {
@@ -2354,6 +2355,299 @@ void tap_mix(float* dst, const float* pre, const float* post, const float* comb,
   CUDA_CHECK(cudaMemcpy2DAsync(dst + 4, 24 * 4, post, 16, 16, kDraft, cudaMemcpyDeviceToDevice, s));
   CUDA_CHECK(cudaMemcpy2DAsync(dst + 8, 24 * 4, comb, 64, 64, kDraft, cudaMemcpyDeviceToDevice, s));
 }
+
+bool wide_draft_fp4_on() {
+  static const bool on = !getenv("DSGB10_WIDE_DRAFT_FP4") || atoi(getenv("DSGB10_WIDE_DRAFT_FP4")) != 0;
+  return on;
+}
+
+bool head4_wide_gemm_on() {
+  static const bool on = !getenv("DSGB10_HEAD4_WIDE_GEMM") || atoi(getenv("DSGB10_HEAD4_WIDE_GEMM")) != 0;
+  return on;
+}
+
+bool wide_draft_prep_on() {
+  static const bool on = !getenv("DSGB10_WIDE_DRAFT_PREP") || atoi(getenv("DSGB10_WIDE_DRAFT_PREP")) != 0;
+  return on;
+}
+
+// Exact nibble-to-BF16 widener matching dsk::gemv_fp4w_f32 (gemv_fp4.cu).
+__device__ __forceinline__ void dspark_widen16_fp4(uint32_t lo, uint32_t hi, uint32_t s, uint32_t (&o)[8]) {
+  const __nv_bfloat162 f = __bfloat162bfloat162(__ushort_as_bfloat16((uint16_t)((s + 126u) << 7)));
+  const uint32_t v[2] = {lo, hi};
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t w4 = v[h] >> 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t y = __byte_perm(v[h], w4, (4 + j) << 12 | (4 + j) << 8 | j << 4 | j);
+      uint32_t b = ((y << 12) & 0x80008000u) | ((y << 6) & 0x01C001C0u);
+      __nv_bfloat162 r = __hmul2(*reinterpret_cast<__nv_bfloat162*>(&b), f);
+      o[4 * h + j] = *reinterpret_cast<uint32_t*>(&r);
+    }
+  }
+}
+
+// Single-pass wide MXFP4-weight x BF16-act -> FP32 Tensor Core GEMM for DSpark head4 (R > 32, e.g. S=8 R=56, S=16 R=112).
+// Streams the 87.9 MB head4 tensor ONCE into double-buffered SMEM per 64/128-row M-tile instead of 2..4x gemv_fp4w_f32 passes.
+template <int WM, int WN, int MT>
+__global__ void __launch_bounds__(32 * WM * WN, 2)
+    k_gemm_fp4w_f32_wide(const __nv_bfloat16* __restrict__ x, int M, const uint8_t* __restrict__ W,
+                         const uint8_t* __restrict__ S, int N, int K, float* __restrict__ yf) {
+  constexpr int kThreads = 32 * WM * WN;
+  constexpr int kNT = WN * MT;
+  __shared__ uint4 sW[2][kNT][32];
+  __shared__ uint32_t sS[2][kNT][8];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wi_m = warp / WN, wi_n = warp % WN;
+  const int n_cta = (int)blockIdx.x * (WN * 8 * MT);
+  const int m_base = (int)blockIdx.y * (WM * 32) + wi_m * 32;
+  const int r0 = m_base + g, r1 = m_base + g + 8, r2 = m_base + g + 16, r3 = m_base + g + 24;
+  const bool live0 = r0 < M, live1 = r1 < M, live2 = r2 < M, live3 = r3 < M;
+
+  const __nv_bfloat16* xrow0 = x + (size_t)(live0 ? r0 : 0) * K + 16 * t;
+  const __nv_bfloat16* xrow1 = x + (size_t)(live1 ? r1 : 0) * K + 16 * t;
+  const __nv_bfloat16* xrow2 = x + (size_t)(live2 ? r2 : 0) * K + 16 * t;
+  const __nv_bfloat16* xrow3 = x + (size_t)(live3 ? r3 : 0) * K + 16 * t;
+  const int sh = 8 * (t >> 1);
+  const int J = K / 128;
+
+  float c0[MT][4], c1[MT][4];
+#pragma unroll
+  for (int i = 0; i < MT; ++i) {
+    c0[i][0] = c0[i][1] = c0[i][2] = c0[i][3] = 0.f;
+    c1[i][0] = c1[i][1] = c1[i][2] = c1[i][3] = 0.f;
+  }
+
+  auto issue_load = [&](int stg, int j) {
+    for (int idx = tid; idx < kNT * 32; idx += kThreads) {
+      const int nt = idx >> 5, l = idx & 31;
+      const size_t n8 = (size_t)((n_cta >> 3) + nt);
+      dsk::cp_async16(&sW[stg][nt][l], W + (n8 * (size_t)J + j) * 512 + 16 * l);
+    }
+    for (int idx = tid; idx < kNT * 8; idx += kThreads) {
+      const int nt = idx >> 3, gg = idx & 7;
+      const size_t n8 = (size_t)((n_cta >> 3) + nt);
+      dsk::cp_async4(&sS[stg][nt][gg], S + (n8 * (size_t)J + j) * 32 + 4 * gg);
+    }
+    dsk::cp_async_commit();
+  };
+
+  pdl_trigger();
+  issue_load(0, 0);
+  if (J > 1) issue_load(1, 1);
+  pdl_wait();
+
+  for (int j = 0; j < J; ++j) {
+    const int stg = j & 1;
+    if (j + 1 < J)
+      dsk::cp_async_wait<1>();
+    else
+      dsk::cp_async_wait<0>();
+    __syncthreads();
+
+    uint4 w_reg[MT];
+    uint32_t s_reg[MT];
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+      w_reg[i] = sW[stg][wi_n * MT + i][lane];
+      s_reg[i] = sS[stg][wi_n * MT + i][g];
+    }
+
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int k0 = (2 * j + h) * 64;
+      uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0, b0 = a0, b1 = a0;
+      uint4 d0 = a0, d1 = a0, e0 = a0, e1 = a0;
+      if (live0) a0 = __ldg(reinterpret_cast<const uint4*>(xrow0 + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow0 + k0 + 8));
+      if (live1) b0 = __ldg(reinterpret_cast<const uint4*>(xrow1 + k0)), b1 = __ldg(reinterpret_cast<const uint4*>(xrow1 + k0 + 8));
+      if (live2) d0 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), d1 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8));
+      if (live3) e0 = __ldg(reinterpret_cast<const uint4*>(xrow3 + k0)), e1 = __ldg(reinterpret_cast<const uint4*>(xrow3 + k0 + 8));
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        uint32_t wv[8];
+        dspark_widen16_fp4(h ? w_reg[i].z : w_reg[i].x, h ? w_reg[i].w : w_reg[i].y,
+                           (s_reg[i] >> (sh + 16 * h)) & 0xFFu, wv);
+        dsk::mma_bf16(c0[i], a0.x, b0.x, a0.y, b0.y, wv[0], wv[1]);
+        dsk::mma_bf16(c0[i], a0.z, b0.z, a0.w, b0.w, wv[2], wv[3]);
+        dsk::mma_bf16(c0[i], a1.x, b1.x, a1.y, b1.y, wv[4], wv[5]);
+        dsk::mma_bf16(c0[i], a1.z, b1.z, a1.w, b1.w, wv[6], wv[7]);
+        dsk::mma_bf16(c1[i], d0.x, e0.x, d0.y, e0.y, wv[0], wv[1]);
+        dsk::mma_bf16(c1[i], d0.z, e0.z, d0.w, e0.w, wv[2], wv[3]);
+        dsk::mma_bf16(c1[i], d1.x, e1.x, d1.y, e1.y, wv[4], wv[5]);
+        dsk::mma_bf16(c1[i], d1.z, e1.z, d1.w, e1.w, wv[6], wv[7]);
+      }
+    }
+
+    if (j + 2 < J) {
+      __syncthreads();
+      issue_load(stg, j + 2);
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < MT; ++i) {
+    const int col = n_cta + wi_n * 8 * MT + 8 * i + 2 * t;
+    if (live0) *reinterpret_cast<float2*>(yf + (size_t)r0 * N + col) = make_float2(c0[i][0], c0[i][1]);
+    if (live1) *reinterpret_cast<float2*>(yf + (size_t)r1 * N + col) = make_float2(c0[i][2], c0[i][3]);
+    if (live2) *reinterpret_cast<float2*>(yf + (size_t)r2 * N + col) = make_float2(c1[i][0], c1[i][1]);
+    if (live3) *reinterpret_cast<float2*>(yf + (size_t)r3 * N + col) = make_float2(c1[i][2], c1[i][3]);
+  }
+}
+
+void gemm_fp4w_f32_wide(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                        cudaStream_t st) {
+  if (M < 1 || N % 64 != 0 || K % 128 != 0) die("gemm_fp4w_f32_wide: M=%d N=%d K=%d", M, N, K);
+  if (M <= 64) {
+    launch(k_gemm_fp4w_f32_wide<2, 4, 2>, dim3(N / 64, 1), dim3(256), 0, st, true, x, M, W, S, N, K, yf);
+  } else {
+    launch(k_gemm_fp4w_f32_wide<4, 2, 2>, dim3(N / 32, (M + 127) / 128), dim3(256), 0, st, true, x, M, W, S, N, K, yf);
+  }
+}
+
+// Single-pass wide hardware block-scaled FP8-act x L3-MXFP4-weight -> BF16 Tensor Core GEMM (sm_121a mma_e4m3_e2m1)
+// for DSpark wide drafter (wq_b_fp4, wo_b_fp4, wq_a_fp4, wkv_fp4) and 64/128-row accept_batch (main_proj_fp4).
+template <int WM, int WN>
+__global__ void __launch_bounds__(32 * WM * WN, (32 * WM * WN <= 128) ? 4 : 2)
+    k_gemm_fp8x4_bf16_wide(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs, int M,
+                           const uint8_t* __restrict__ W4, const uint8_t* __restrict__ S4, int N, int K,
+                           __nv_bfloat16* __restrict__ y) {
+  constexpr int kThreads = 32 * WM * WN;
+  __shared__ uint4 sW[2][2 * WN][32];
+  __shared__ uint32_t sS[2][2 * WN][8];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, t = lane & 3, odd = lane & 1;
+  const int wi_m = warp / WN, wi_n = warp % WN;
+  const int n_cta = (int)blockIdx.x * (WN * 16);
+  const int m_base = (int)blockIdx.y * (WM * 32) + wi_m * 32;
+
+  const int r_a0 = m_base + g, r_a1 = m_base + g + 8;
+  const int r_b0 = m_base + 16 + g, r_b1 = m_base + 16 + g + 8;
+  const int r_sa0 = m_base + g + 8 * odd, r_sa1 = m_base + 16 + g + 8 * odd;
+  const bool live_a0 = r_a0 < M, live_a1 = r_a1 < M;
+  const bool live_b0 = r_b0 < M, live_b1 = r_b1 < M;
+  const bool slive0 = r_sa0 < M, slive1 = r_sa1 < M;
+
+  const int KB = K >> 5, P = K >> 6;
+  const int S_stages = (P + 1) >> 1;
+
+  const uint8_t* arow0 = xq + (size_t)(live_a0 ? r_a0 : 0) * K + 8 * t;
+  const uint8_t* arow1 = xq + (size_t)(live_a1 ? r_a1 : 0) * K + 8 * t;
+  const uint8_t* brow0 = xq + (size_t)(live_b0 ? r_b0 : 0) * K + 8 * t;
+  const uint8_t* brow1 = xq + (size_t)(live_b1 ? r_b1 : 0) * K + 8 * t;
+  const uint8_t* srow0 = xs + (size_t)(slive0 ? r_sa0 : 0) * KB;
+  const uint8_t* srow1 = xs + (size_t)(slive1 ? r_sa1 : 0) * KB;
+
+  float c0[2][4], c1[2][4];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    c0[h][0] = c0[h][1] = c0[h][2] = c0[h][3] = 0.f;
+    c1[h][0] = c1[h][1] = c1[h][2] = c1[h][3] = 0.f;
+  }
+
+  auto issue_load = [&](int stg, int st_idx) {
+    const int p_base = 2 * st_idx;
+    for (int idx = tid; idx < 2 * WN * 32; idx += kThreads) {
+      const int slot = idx >> 5, l = idx & 31;
+      const int u = slot / WN, wn_i = slot % WN;
+      const int pp = p_base + u;
+      if (pp < P) {
+        const size_t n16 = (size_t)((n_cta >> 4) + wn_i);
+        dsk::cp_async16(&sW[stg][slot][l], W4 + (n16 * (size_t)P + pp) * 512 + 16 * l);
+      }
+    }
+    for (int idx = tid; idx < 2 * WN * 8; idx += kThreads) {
+      const int slot = idx >> 3, gg = idx & 7;
+      const int u = slot / WN, wn_i = slot % WN;
+      const int pp = p_base + u;
+      if (pp < P) {
+        const size_t n16 = (size_t)((n_cta >> 4) + wn_i);
+        dsk::cp_async4(&sS[stg][slot][gg], S4 + (n16 * (size_t)P + pp) * 32 + 4 * gg);
+      }
+    }
+    dsk::cp_async_commit();
+  };
+
+  pdl_trigger();
+  issue_load(0, 0);
+  if (S_stages > 1) issue_load(1, 1);
+  pdl_wait();
+
+  for (int st_idx = 0; st_idx < S_stages; ++st_idx) {
+    const int stg = st_idx & 1;
+    if (st_idx + 1 < S_stages)
+      dsk::cp_async_wait<1>();
+    else
+      dsk::cp_async_wait<0>();
+    __syncthreads();
+
+    const int p_base = 2 * st_idx;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int pp = p_base + u;
+      if (pp >= P) break;
+      const uint4 w = sW[stg][u * WN + wi_n][lane];
+      const uint32_t sc = sS[stg][u * WN + wi_n][g];
+      const uint32_t wx0 = dsk::e2m1x4_expand(w.x & 0xFFFFu), wx1 = dsk::e2m1x4_expand_hi(w.x);
+      const uint32_t wy0 = dsk::e2m1x4_expand(w.y & 0xFFFFu), wy1 = dsk::e2m1x4_expand_hi(w.y);
+      const uint32_t wz0 = dsk::e2m1x4_expand(w.z & 0xFFFFu), wz1 = dsk::e2m1x4_expand_hi(w.z);
+      const uint32_t ww0 = dsk::e2m1x4_expand(w.w & 0xFFFFu), ww1 = dsk::e2m1x4_expand_hi(w.w);
+      const uint32_t sb0 = sc & 0xFFu, sb1 = (sc >> 8) & 0xFFu, sb2 = (sc >> 16) & 0xFFu, sb3 = sc >> 24;
+
+      uint2 a0[2], a1[2], b0[2], b1[2];
+      uint32_t sfa0[2], sfa1[2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int koff = (2 * pp + h) * 32;
+        a0[h] = live_a0 ? __ldg(reinterpret_cast<const uint2*>(arow0 + koff)) : make_uint2(0, 0);
+        a1[h] = live_a1 ? __ldg(reinterpret_cast<const uint2*>(arow1 + koff)) : make_uint2(0, 0);
+        b0[h] = live_b0 ? __ldg(reinterpret_cast<const uint2*>(brow0 + koff)) : make_uint2(0, 0);
+        b1[h] = live_b1 ? __ldg(reinterpret_cast<const uint2*>(brow1 + koff)) : make_uint2(0, 0);
+        sfa0[h] = slive0 ? (uint32_t)__ldg(srow0 + 2 * pp + h) : 127u;
+        sfa1[h] = slive1 ? (uint32_t)__ldg(srow1 + 2 * pp + h) : 127u;
+      }
+
+      dsk::mma_e4m3_e2m1(c0[0], a0[0].x, a1[0].x, a0[0].y, a1[0].y, wx0, wx1, sfa0[0], sb0);
+      dsk::mma_e4m3_e2m1(c0[0], a0[1].x, a1[1].x, a0[1].y, a1[1].y, wy0, wy1, sfa0[1], sb1);
+      dsk::mma_e4m3_e2m1(c0[1], a0[0].x, a1[0].x, a0[0].y, a1[0].y, wz0, wz1, sfa0[0], sb2);
+      dsk::mma_e4m3_e2m1(c0[1], a0[1].x, a1[1].x, a0[1].y, a1[1].y, ww0, ww1, sfa0[1], sb3);
+
+      dsk::mma_e4m3_e2m1(c1[0], b0[0].x, b1[0].x, b0[0].y, b1[0].y, wx0, wx1, sfa1[0], sb0);
+      dsk::mma_e4m3_e2m1(c1[0], b0[1].x, b1[1].x, b0[1].y, b1[1].y, wy0, wy1, sfa1[1], sb1);
+      dsk::mma_e4m3_e2m1(c1[1], b0[0].x, b1[0].x, b0[0].y, b1[0].y, wz0, wz1, sfa1[0], sb2);
+      dsk::mma_e4m3_e2m1(c1[1], b0[1].x, b1[1].x, b0[1].y, b1[1].y, ww0, ww1, sfa1[1], sb3);
+    }
+
+    if (st_idx + 2 < S_stages) {
+      __syncthreads();
+      issue_load(stg, st_idx + 2);
+    }
+  }
+
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int col = n_cta + wi_n * 16 + 8 * h + 2 * t;
+    if (live_a0) *reinterpret_cast<uint32_t*>(y + (size_t)r_a0 * N + col) = dsk::pack_bf16x2(c0[h][0], c0[h][1]);
+    if (live_a1) *reinterpret_cast<uint32_t*>(y + (size_t)r_a1 * N + col) = dsk::pack_bf16x2(c0[h][2], c0[h][3]);
+    if (live_b0) *reinterpret_cast<uint32_t*>(y + (size_t)r_b0 * N + col) = dsk::pack_bf16x2(c1[h][0], c1[h][1]);
+    if (live_b1) *reinterpret_cast<uint32_t*>(y + (size_t)r_b1 * N + col) = dsk::pack_bf16x2(c1[h][2], c1[h][3]);
+  }
+}
+
+void gemm_fp8x4_bf16_wide(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N,
+                          int K, __nv_bfloat16* y, cudaStream_t st) {
+  if (M < 1 || N % 32 != 0 || K % 64 != 0) die("gemm_fp8x4_bf16_wide: M=%d N=%d K=%d", M, N, K);
+  if (M <= 64) {
+    launch(k_gemm_fp8x4_bf16_wide<2, 2>, dim3(N / 32, 1), dim3(128), 0, st, true, xq, xs, M, W4, S4, N, K, y);
+  } else {
+    launch(k_gemm_fp8x4_bf16_wide<4, 2>, dim3(N / 32, (M + 127) / 128), dim3(256), 0, st, true, xq, xs, M, W4, S4, N,
+           K, y);
+  }
+}
 }  // namespace
 
 void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot,
@@ -2400,6 +2694,9 @@ void Draft::accept_batch(const uint16_t* mh, const int* src_rows, const int* pos
   if (w_.main_proj_fp4 && max_rows <= 16) {
     dsk::gemv_fp8x4_bf16(b.ahq, b.ahs, max_rows, w_.main_proj_fp4, w_.main_proj_fp4_s, kDim / kRanks, kMainK,
                          bf(b.amp_r), dsk::GemvCfg{1, 1, 16}, s);
+  } else if (w_.main_proj_fp4 && wide_draft_fp4_on()) {
+    gemm_fp8x4_bf16_wide(b.ahq, b.ahs, max_rows, w_.main_proj_fp4, w_.main_proj_fp4_s, kDim / kRanks, kMainK,
+                         bf(b.amp_r), s);
   } else if (max_rows <= 16) {
     dsk::gemv_fp8(b.ahq, b.ahs, max_rows, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.amp_r), c8, s);
   } else {
@@ -2412,13 +2709,21 @@ void Draft::accept_batch(const uint16_t* mh, const int* src_rows, const int* pos
   GatherSeg gk[kBlocks];
   attn::KvSets sets;
   sets.n = kBlocks;
+  bool all_wkv4 = true;
   for (int i = 0; i < kBlocks; ++i) {
     uint16_t *part = b.amkv_r + (size_t)i * max_rows * 128, *full = b.amkv + (size_t)i * max_rows * 512;
     seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), 128};
     gk[i] = {part, 128 * 2, full, 512 * 2, 128 * 2, max_rows};
     sets.s[i] = {full, w_.b[i].kv_norm, win(i, slot)};
+    all_wkv4 = all_wkv4 && (w_.b[i].wkv_fp4 != nullptr);
   }
-  if (max_rows <= 8) {
+  if (all_wkv4 && max_rows > 16 && wide_draft_fp4_on()) {
+    dsk::rmsnorm(bf(b.amp), bf(w_.main_norm), max_rows, kDim, kEps, bf(b.amx), b.amx_q, b.amx_s, s);
+    for (int i = 0; i < kBlocks; ++i) {
+      uint16_t* part = b.amkv_r + (size_t)i * max_rows * 128;
+      gemm_fp8x4_bf16_wide(b.amx_q, b.amx_s, max_rows, w_.b[i].wkv_fp4, w_.b[i].wkv_fp4_s, 128, kDim, bf(part), s);
+    }
+  } else if (max_rows <= 8) {
     dsk::gemv_fp8_norm(bf(b.amp), bf(w_.main_norm), kEps, max_rows, seg, kBlocks, kDim, c8k, s, bf(b.amx));
   } else if (max_rows <= 16) {
     dsk::rmsnorm(bf(b.amp), bf(w_.main_norm), max_rows, kDim, kEps, bf(b.amx), b.amx_q, b.amx_s, s);
@@ -3157,13 +3462,18 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s, int j0, 
   } else {
     attn::hc_pre(b.bxa, b.bpre, R, w_.norm, b.bhxn, b.bhx, s, true);
   }
-  // Batched HEAD4 (k_gemv_fp4w supports R <= 32 in 1 call: R<=8, R<=16, R<=32) controlled by DSGB10_HEAD4_MAX_R.
+  // Batched HEAD4: R <= 32 runs 1 call of gemv_fp4w_f32; R > 32 runs single-pass Tensor Core gemm_fp4w_f32_wide
+  // (reading the 87.9 MB head4 tensor ONCE across all R <= 128 rows instead of 2..4x gemv_fp4w_f32 passes).
   const bool use4 = w_.head4 && (R <= head4_max_r() || p.n == 1 || !w_.head8);
   if (use4) {
-    for (int r0 = 0; r0 < R; r0 += 32) {
-      const int m = std::min(32, R - r0);
-      dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)r0 * kDim, m, w_.head4, w_.head4_s, vrows_, kDim,
-                         b.blogits + (size_t)r0 * kVocabRank, ch8, s);
+    if (R > 32 && head4_wide_gemm_on() && vrows_ % 64 == 0) {
+      gemm_fp4w_f32_wide(bf(b.bhxn), R, w_.head4, w_.head4_s, vrows_, kDim, b.blogits, s);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += 32) {
+        const int m = std::min(32, R - r0);
+        dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)r0 * kDim, m, w_.head4, w_.head4_s, vrows_, kDim,
+                           b.blogits + (size_t)r0 * kVocabRank, ch8, s);
+      }
     }
   } else if (w_.head8 && R > brows && vrows_ == kVocabRank) {
     // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
@@ -3268,7 +3578,7 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   c8k.tiled = cqb.tiled = cob.tiled = true;
   // DSGB10_DRAFT1_GEMM=0: wq_b, wo_a and wo_b as the narrow pass's GEMV calls too (only the MoE and head wide)
   static const bool gemm = !getenv("DSGB10_DRAFT1_GEMM") || atoi(getenv("DSGB10_DRAFT1_GEMM")) != 0;
-  static const bool use_rg = (!getenv("DSGB10_DRAFT1_RG") || atoi(getenv("DSGB10_DRAFT1_RG")) != 0);
+  static const bool use_rg = getenv("DSGB10_DRAFT1_RG") && atoi(getenv("DSGB10_DRAFT1_RG")) != 0;
   const int bstep = bchain_step_cfg();
   const int bcmode = bchain_mode_cfg();
   const bool use_bchain = bstep >= kDraftModel && ndb > bstep;
@@ -3277,10 +3587,14 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   auto run_blocks = [&](int cur_nd, const int* slot_tab, int save_mh_mode = 0) {
     const int R = cur_nd * p.n;
     const bool rg = use_rg && R > dsk::kMaxRows && R <= 64;
+    const bool wfp4 = wide_draft_fp4_on() && R > dsk::kMaxRows && (gemm || rg);
     for (int i = 0; i < kBlocks; ++i) {
       const BlockW& w = w_.b[i];
       bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-      if (rg) {
+      if (wfp4 && w.wq_a_fp4 && w.wkv_fp4) {
+        gemm_fp8x4_bf16_wide(b.bxq, b.bxs, R, w.wq_a_fp4, w.wq_a_fp4_s, 320, kDim, bf(b.bqa_r), s);
+        gemm_fp8x4_bf16_wide(b.bxq, b.bxs, R, w.wkv_fp4, w.wkv_fp4_s, 128, kDim, bf(b.bkvp_r), s);
+      } else if (rg) {
         const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
         dsk::gemv_fp8_rows(b.bxq, b.bxs, R, seg, 2, kDim, c8k, s);
       } else if (gemm) {
@@ -3298,15 +3612,22 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                               {b.bkvp_r, 128 * 2, b.bkvp, 512 * 2, 128 * 2, R}};
       comm_->all_gather(g, 2, s);
       const int dp_step = cur_nd > 8 ? 8 : std::min(brows, 16);
-      for (int r0 = 0; r0 < R; r0 += dp_step) {
-        const int m = std::min(dp_step, R - r0);
-        attn::DecodePrep a;
-        a.pos = b.bpos + r0, a.table = table_, a.qa = b.bqa + (size_t)r0 * kQLora, a.q_norm = w.q_norm;
-        a.qq = b.bqq + (size_t)r0 * kQLora, a.qs = b.bqs + (size_t)r0 * (kQLora / 32);
-        a.kv_pre = b.bkvp + (size_t)r0 * 512, a.kv_norm = w.kv_norm, a.win = win(i, slot_tab + r0);
-        attn::decode_prep(a, m, true, s);
+      if (wide_draft_prep_on() && R > dsk::kMaxRows && (gemm || rg)) {
+        attn::q_norm_act_quant(b.bqa, w.q_norm, b.bqq, b.bqs, R, s);
+        attn::kv_write(b.bkvp, w.kv_norm, b.bpos, table_, win(i, slot_tab), nullptr, R, s);
+      } else {
+        for (int r0 = 0; r0 < R; r0 += dp_step) {
+          const int m = std::min(dp_step, R - r0);
+          attn::DecodePrep a;
+          a.pos = b.bpos + r0, a.table = table_, a.qa = b.bqa + (size_t)r0 * kQLora, a.q_norm = w.q_norm;
+          a.qq = b.bqq + (size_t)r0 * kQLora, a.qs = b.bqs + (size_t)r0 * (kQLora / 32);
+          a.kv_pre = b.bkvp + (size_t)r0 * 512, a.kv_norm = w.kv_norm, a.win = win(i, slot_tab + r0);
+          attn::decode_prep(a, m, true, s);
+        }
       }
-      if (rg) {
+      if (wfp4 && w.wq_b_fp4) {
+        gemm_fp8x4_bf16_wide(b.bqq, b.bqs, R, w.wq_b_fp4, w.wq_b_fp4_s, 8192, kQLora, bf(b.bqb), s);
+      } else if (rg) {
         const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
         dsk::gemv_fp8_rows(b.bqq, b.bqs, R, &qb, 1, kQLora, cqb, s);
       } else if (gemm) {
@@ -3322,12 +3643,20 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                         w.sink, b.bo, dsp_sp, {b.bso, b.bsml, kSplits}, s, true);
       if (rg) {
         dsk::gemv_woa_rows(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, s, b.boq, b.bos);
-        const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
-        dsk::gemv_fp8_rows(b.boq, b.bos, R, &ob, 1, 2048, cob, s);
+        if (wfp4 && w.wo_b_fp4) {
+          gemm_fp8x4_bf16_wide(b.boq, b.bos, R, w.wo_b_fp4, w.wo_b_fp4_s, kDim, 2048, bf(b.bpart), s);
+        } else {
+          const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+          dsk::gemv_fp8_rows(b.boq, b.bos, R, &ob, 1, 2048, cob, s);
+        }
       } else if (gemm) {
         dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
-        const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
-        dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+        if (wfp4 && w.wo_b_fp4) {
+          gemm_fp8x4_bf16_wide(b.boq, b.bos, R, w.wo_b_fp4, w.wo_b_fp4_s, kDim, 2048, bf(b.bpart), s);
+        } else {
+          const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+          dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+        }
       } else {
         for (int r0 = 0; r0 < R; r0 += dp_step) {
           const int m = std::min(dp_step, R - r0);
@@ -3337,11 +3666,15 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
                         bf(b.bpart) + (size_t)r0 * kDim, cob, s);
         }
       }
-      comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);
-      attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+      if (!comm_->all_reduce_hc(b.bpart, false, R, b.bxa, b.bpost, b.bcomb, b.bxb, s)) {
+        comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);
+        attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
+      }
       bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
       if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-      if (rg) {
+      if (wfp4 && gemm && w.gate_fp8) {
+        dsk::gemm_fp8w_f32_p(bf(b.by), R, w.gate_fp8, w.gate_fp8_s, kExperts, kDim, b.blg, s);
+      } else if (rg) {
         dsk::gemv_bf16_rows(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, cg, s);
       } else if (gemm) {
         dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);
@@ -3358,8 +3691,10 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
         launch(router3_kernel<true>, dim3(p.n), dim3(32 * cur_nd), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
                b.bwts, true);
       dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
-      comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);
-      attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+      if (!comm_->all_reduce_hc(b.bymoe, true, R, b.bxb, b.bpost, b.bcomb, b.bxa, s)) {
+        comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);
+        attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
+      }
       if (save_mh_mode == 1) main_hidden(b.bxa, R, i, b.bchain_mh, true, s);
       else if (save_mh_mode == 3 && i >= 1) main_hidden(b.bxa, R, i - 1, b.bchain_mh, true, s);
     }
@@ -3385,7 +3720,13 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
           launch(bchain_copy_hx_slot_kernel, dim3(1, R_blk), dim3(kDim / 8), 0, s, true, hx_src, 4, b.bchain_mh);
         launch(bchain_quant_mh_kernel, dim3(kMainK / 256, R_blk), dim3(256), 0, s, true,
                (const uint16_t*)b.bchain_mh, b.ahq, b.ahs);
-        if (R_blk <= dsk::kMaxRows) {
+        if (w_.main_proj_fp4 && R_blk <= dsk::kMaxRows) {
+          dsk::gemv_fp8x4_bf16(b.ahq, b.ahs, R_blk, w_.main_proj_fp4, w_.main_proj_fp4_s, kDim / kRanks, kMainK,
+                               bf(b.amp_r), dsk::GemvCfg{1, 1, 16}, s);
+        } else if (w_.main_proj_fp4 && wide_draft_fp4_on()) {
+          gemm_fp8x4_bf16_wide(b.ahq, b.ahs, R_blk, w_.main_proj_fp4, w_.main_proj_fp4_s, kDim / kRanks, kMainK,
+                               bf(b.amp_r), s);
+        } else if (R_blk <= dsk::kMaxRows) {
           dsk::gemv_fp8(b.ahq, b.ahs, R_blk, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.amp_r), c8_mp,
                         s);
         } else {

@@ -9739,7 +9739,11 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
         const char* e = std::getenv("DSGB10_WIDE_OPT");
         return (e && *e) ? std::atoi(e) : 3;
       }();
-      if (M <= 64 && fused && cfg.decode_wide && (wopt & 1)) {
+      static const int wup_max = []() {
+        const char* e = std::getenv("DSGB10_WIDE_UP_MAX");
+        return (e && *e) ? std::atoi(e) : 128;
+      }();
+      if (M <= wup_max && fused && cfg.decode_wide && (wopt & 1)) {
         launch_pdl(cs13 ? (h ? k_moe_up_wide16_512<true, true> : k_moe_up_wide16_512<false, true>)
                         : (h ? k_moe_up_wide16_512<true, false> : k_moe_up_wide16_512<false, false>),
                    dim3(48), dim3(512), 0, st, true, a);
@@ -9773,7 +9777,14 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
         const char* e = std::getenv("DSGB10_WIDE_OPT");
         return (e && *e) ? std::atoi(e) : 3;
       }();
-      if (M >= 22 && M <= 30 && cfg.decode_wide && (wopt & 2)) {
+      static const std::pair<int, int> wdn_range = []() {
+        int lo = 17, hi = 128;
+        if (const char* r = std::getenv("DSGB10_WIDE_DOWN_RANGE"); r && *r) std::sscanf(r, "%d,%d", &lo, &hi);
+        if (const char* e = std::getenv("DSGB10_WIDE_DOWN_MIN"); e && *e) lo = std::atoi(e);
+        if (const char* e = std::getenv("DSGB10_WIDE_DOWN_MAX"); e && *e) hi = std::atoi(e);
+        return std::make_pair(lo, hi);
+      }();
+      if (M >= wdn_range.first && M <= wdn_range.second && cfg.decode_wide && (wopt & 2)) {
         launch_pdl(cs2 ? (h ? k_moe_down_wide16_sA<true, true, true> : k_moe_down_wide16_sA<true, false, true>)
                        : (h ? k_moe_down_wide16_sA<true, true, false> : k_moe_down_wide16_sA<true, false, false>),
                    dim3(maxt, ncb), dim3(128), 0, st, true, a);

@@ -47,6 +47,13 @@ bool engram_pf_enabled() {
   }();
   return on;
 }
+bool sched_pd_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("DSGB10_SCHED_PD");
+    return !v || !*v || std::atoi(v) != 0;
+  }();
+  return on;
+}
 }  // namespace
 
 void set_prediction(int slot, const int32_t* t, int n) {
@@ -151,8 +158,34 @@ uint64_t run_rows(model::Model& m, const Cmd& c) {
   uint64_t n;
   if (m.spec()) {  // the rows go into the draft module's windows too
     model::SpecCfg sc;
-    sc.max_drafts = 0;
-    sc.pos_end = c.pos0 + c.rows + 1;
+    if (c.spec && c.spec_drafts > 0 && sched_pd_enabled()) {
+      // Prime sp.ss[0] during the final kCmdRows step so a solo decode_one can start immediately with launch_verify.
+      SpecRate rate{c.spec_tok, c.spec_ms};
+      static const int solo_net = std::getenv("DSGB10_SOLO_NET") ? std::atoi(std::getenv("DSGB10_SOLO_NET")) : 0;
+      static const float solo_lam_scale =
+          std::getenv("DSGB10_SOLO_LAMBDA_SCALE") ? (float)std::atof(std::getenv("DSGB10_SOLO_LAMBDA_SCALE")) : 0.95f;
+      static const float relax_thresh = [] {
+        const char* v = std::getenv("DSGB10_RELAX_THRESH");
+        return v ? (float)std::atof(v) : -1.f;
+      }();
+      static const float cf_alpha = std::getenv("DSGB10_CF_ALPHA") ? (float)std::atof(std::getenv("DSGB10_CF_ALPHA")) : 1.f;
+      const bool rgate = relax_thresh >= 0.f && !(c.sp.temperature > 0.f);
+      Cmd c_eff = c;
+      if (!rgate && solo_net > 0 && c_eff.spec_gate == model::ops::kGateThresh && c_eff.spec_thresh < 0) {
+        c_eff.spec_gate = solo_net == 1 ? model::ops::kGateNet
+                          : solo_net == 2 ? model::ops::kGateRatio
+                                          : model::ops::kGateMarginal;
+      }
+      sc.max_drafts = c_eff.spec_drafts;
+      sc.pos_end = c_eff.limit > c.pos0 + c.rows ? c_eff.limit : c.pos0 + c.rows + 1;
+      sc.gate = c_eff.spec_gate;
+      std::copy(c_eff.spec_row_ms, c_eff.spec_row_ms + model::ops::kDrafts + 1, sc.step_ms);
+      if (rgate) sc.thresh = relax_thresh;
+      else sc.thresh = rate.thresh(c_eff) * (c_eff.spec_gate == model::ops::kGateNet ? solo_lam_scale : cf_alpha);
+    } else {
+      sc.max_drafts = 0;
+      sc.pos_end = c.pos0 + c.rows + 1;
+    }
     sc.force = c.spec_force;
     std::copy(c.spec_probe, c.spec_probe + model::ops::kDrafts, sc.probe);
     n = m.launch_spec(c.rows, c.pos0, c.tokens, c.sp, sc);
@@ -262,10 +295,20 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int32_t hd[4] = {-1, c.pos0, c.max_new, 0};
     std::fwrite(hd, 4, 4, mhf);
   }
+  const bool verify_first =
+      sched_pd_enabled() && (c.flags & kDecVerifyFirst) != 0 && c.rows >= 1 && c.rows <= model::kDecodeRows;
   std::vector<int32_t> slog_in{c.tokens[0]};
+  if (verify_first) slog_in.assign(c.tokens, c.tokens + c.rows);
   if (slog) std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.3f,\"n_top\":%d}\n", c.pos0, c.max_new, c.sp.temperature, c.sp.n_top);
-  const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+  uint64_t first = 0;
   int launched = 1, prev_rows = 1;
+  if (verify_first) {
+    prev_rows = c.rows;
+    first = verify(c.pos0 + c.rows - 1);
+    m.engram_late(c.pos0, c.rows, c.tokens);
+  } else {
+    first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+  }
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
   // Note on early verified publish: solo S=1 (spec_loop) executes spec_graph (model/spec.cu), which publishes
@@ -286,7 +329,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     if (pn > 0) m.engram_prefetch_tokens(m.slot(), o.next_pos0 + o.next_rows, pf_tok, pn);
   };
-  if (c.ahead && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + (model::kDecodeRows - 1)), ++launched;
+  const int step0_rows = verify_first ? c.rows : 1;
+  if (c.ahead && c.pos0 + step0_rows <= feed) verify(c.pos0 + step0_rows + (model::kDecodeRows - 1)), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
@@ -341,7 +385,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     g_t_late.push_back(now_s());
     e.written = std::max(e.written, o.pos0 + std::max(o.step_rows, o.rows + dspark::draft_rows()));  // blk7: the block's rows
-    if (i > 0) {
+    if (i > 0 || verify_first) {
       ++e.vsteps, e.verified += o.step_rows - 1, e.accepted += o.rows - 1;
       ++e.rows_hist[std::clamp(o.step_rows - 1, 0, model::kDecodeRows - 1)];
     }
@@ -351,6 +395,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     rate.add(c_eff, o.rows, o.step_rows);
     e.spec_tok = rate.tok, e.spec_ms = rate.ms;
     // the tokens it emits, until a stop
+    const uint32_t cancel_mask = sched_pd_enabled() ? ~kCtlPause : ~0u;
     bool stop = false;
     int u = 0;
     for (int j = 0; j < o.rows && !stop; ++j) {
@@ -359,11 +404,12 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       ++e.sampled, ++u;
       toks.push_back(t);
       if (cs) cs->feed(t);
-      if (o.ctl) stop = true, e.why = kEndCancel;
+      if (o.ctl & cancel_mask) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
+    if (!stop && sched_pd_enabled() && (o.ctl & kCtlPause)) stop = true, e.why = kEndPause;
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
     if (!stop && cs && e.sampled >= enter_after && cs->ready(enter)) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
@@ -378,7 +424,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
     // (copy drafts: not at a change of step kind: the other loop's first row is that token)
-    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
+    if (stop && i + 1 == launched && H > F && H <= feed && e.why != kEndPause && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
       verify(H), ++launched;
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
@@ -386,8 +432,37 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       wd.started = now_s();
       const model::SampleOut& q = m.wait(first + i + 1);
       wd.started = 0;
-      e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kD));
+      e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + dspark::draft_rows()));
       next_ran = true;
+      if (sched_pd_enabled() && e.why == kEndPause && q.pos0 == H && e.sampled < c.max_new) {
+        ++e.vsteps, e.verified += q.step_rows - 1, e.accepted += q.rows - 1;
+        ++e.rows_hist[std::clamp(q.step_rows - 1, 0, model::kDecodeRows - 1)];
+        rate.add(c_eff, q.rows, q.step_rows);
+        e.spec_tok = rate.tok, e.spec_ms = rate.ms;
+        bool qstop = false;
+        int qu = 0;
+        for (int j = 0; j < q.rows && !qstop; ++j) {
+          const int32_t qt = q.row[j].token;
+          if (on) on(e.sampled, q, j);
+          ++e.sampled, ++qu;
+          toks.push_back(qt);
+          if (cs) cs->feed(qt);
+          if (q.ctl & cancel_mask) qstop = true, e.why = kEndCancel;
+          for (int k = 0; !qstop && k < c.n_stop; ++k)
+            if (qt == c.stop[k]) qstop = true, e.why = kEndStop;
+          if (!qstop && e.sampled >= c.max_new) qstop = true, e.why = kEndLength;
+        }
+        if (!qstop && q.next_pos0 >= pos_end) e.why = kEndContext;
+        const int qF = q.pos0 + q.rows - 1, qH = q.pos0 + qu;
+        const int q_kv_end = qH <= qF ? qH + 1 : qF + 1;
+        for (; next_snap <= q_kv_end; next_snap += c.snap_every)
+          if (c.handle >= 0 && next_snap > c.pos0 && next_snap >= 128) m.state_snap(c.handle, next_snap);
+        if (slog) std::fflush(slog);
+        if (mhf) std::fflush(mhf);
+        e.fed = q_kv_end - c.pos0;
+        e.last = toks[e.fed - 1];
+        return e;
+      }
     }
     const int kv_end = H <= F || next_ran ? H + 1 : F + 1;  // positions [pos0, kv_end) hold the history's KV
     for (; next_snap <= kv_end; next_snap += c.snap_every)  // window snapshots (the ring holds s - 128 .. s - 1)
@@ -487,6 +562,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       break;
     }
     // the other kind of step, from the last token sampled (it goes in again when a step fed it already)
+    cc.flags &= ~kDecVerifyFirst;
     cc.pos0 = c.pos0 + tot.sampled, cc.tokens[0] = last, cc.max_new = c.max_new - tot.sampled;
     cc.spec_tok = e.spec_tok, cc.spec_ms = e.spec_ms;
     copy = !copy, ++switches;
@@ -894,9 +970,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         if (!ending[k]) ++act_live;
       }
     }
-    // BATCH_ALLOC_V7 (DSGB10_BATCH_ALLOC=7, default 0 / legacy for A/B): unified nonlinear S=2..16 & Wide64 allocator.
+    // BATCH_ALLOC_V7/V8 (DSGB10_BATCH_ALLOC=7|8, default 0 / legacy for A/B): unified nonlinear S=2..16 & Wide128 allocator.
     static const bool alloc_v7 = [] {
-      if (const char* v = getenv("DSGB10_BATCH_ALLOC"); v && *v) return atoi(v) == 7;
+      if (const char* v = getenv("DSGB10_BATCH_ALLOC"); v && *v) return atoi(v) >= 7;
       if (const char* v = getenv("DSGB10_BATCH_ALLOC_V7"); v && *v) return atoi(v) != 0;
       return false;
     }();
@@ -906,27 +982,30 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (const char* v = getenv("DSGB10_BUDGET"); v && *v) return atoi(v) > 0;
       return alloc_v7;
     }();
-    // wide64: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
+    // wide64/128: with DSGB10_WIDE (the model's spec_batch_rows() > 16), steps of at least DSGB10_WIDE_S entries (6) may
     // reach those rows; fewer entries keep the 16-row steps
     static const int wide_s = getenv("DSGB10_WIDE_S") ? atoi(getenv("DSGB10_WIDE_S")) : 6;
     static const bool pld_batch_env = getenv("DSGB10_PLD_BATCH") && atoi(getenv("DSGB10_PLD_BATCH")) > 0;
+    const int S_idx = std::clamp(S, 1, (int)model::ops::kMaxSess);
     const int rows_cap = S >= wide_s ? m.spec_batch_rows() : model::kDecodeRows;
+    const uint32_t max_us = alloc_v7 ? model::batch_runtime_max_step_us(S_idx) : 0u;
+    const int eff_rows_cap = (alloc_v7 && S > 0) ? model::batch_runtime_resume_row_cap(S_idx, rows_cap, max_us) : rows_cap;
     const int kDb = dspark::draft_rows_batch();  // blk7: the batch passes' rows
     const int max_sess_d = model::ops::kSessTok - 1;
     const int base_bcap = std::min(max_sess_d, std::max(kDb, c.spec_drafts));
-    const int pld_bcap = (pld_batch_env && S >= wide_s && rows_cap > model::kDecodeRows)
+    const int pld_bcap = (pld_batch_env && S >= wide_s && eff_rows_cap > model::kDecodeRows)
                              ? max_sess_d
                              : base_bcap;
-    const int cap = !S ? 0 : budget ? std::min(pld_bcap, rows_cap - S)
-                                    : std::min({base_bcap, (rows_cap - S) / S});
-    b.budget = budget ? rows_cap : 0;
+    const int cap = !S ? 0 : budget ? std::min(pld_bcap, std::max(0, eff_rows_cap - S))
+                                    : std::min({base_bcap, std::max(0, (eff_rows_cap - S) / S)});
+    b.budget = budget ? eff_rows_cap : 0;
     b.n = n;
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
     static const int batch_global = [] {
       if (const char* v = getenv("DSGB10_BATCH_GLOBAL"); v && *v) return atoi(v);
-      return alloc_v7 ? 2 : 0;  // gmode=2 (net etok - lambda*us) when V7 active, 0 (legacy) otherwise
+      return alloc_v7 ? 2 : 0;  // gmode=2 (net etok - lambda*us) when V7/V8 active, 0 (legacy) otherwise
     }();
     static const double batch_lam_scale = getenv("DSGB10_BATCH_LAM_SCALE") ? atof(getenv("DSGB10_BATCH_LAM_SCALE")) : 1.0;
     static const bool batch_gate = [] {
@@ -934,12 +1013,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       return alloc_v7;
     }();
     static const double batch_dc = getenv("DSGB10_BATCH_DC") ? atof(getenv("DSGB10_BATCH_DC")) : 2.5;
-    const int S_idx = std::clamp(S, 1, (int)model::ops::kMaxSess);
     const double btok_s = g_btok[S_idx];
     const double bms_s = g_bms[S_idx];
-    const int r_seed = std::min(rows_cap, std::max(S_idx, (int)(S_idx * 2)));
+    const int r_seed = std::min(eff_rows_cap, std::max(S_idx, (int)(S_idx * 2)));
     const int b_seed = model::ops::spec_body(r_seed) + 1;
-    const double init_ms = (double)model::kBatchCostUsV7[S_idx][b_seed] / 1000.0;
+    const double init_ms = (double)model::batch_runtime_cost_us(S_idx, b_seed) / 1000.0;
     const double cur_lam = bms_s > 0.0 ? (btok_s / bms_s) : ((S_idx * 1.6) / std::max(1.0, init_ms));
     const float agg_thresh =
         (batch_gate && S >= 2) ? std::clamp((float)(cur_lam * batch_dc), 0.18f, 0.72f) : 0.f;
@@ -948,11 +1026,11 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         (alloc_v7 || (S <= 5 && rows_cap <= model::kDecodeRows));
     if (use_global) {
       b.global_r16 = batch_global;
-      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, 0.60);
+      const double hi_lam = (S <= 2) ? 0.35 : 1.50;
+      const double lam_eff = std::clamp(cur_lam * batch_lam_scale, 0.02, hi_lam);
       b.lambda_q = (uint32_t)(lam_eff * 1000000.0 + 0.5);
-      const uint32_t max_us = alloc_v7 ? model::batch_max_step_us(S_idx) : 0u;
-      b.allowed_mask = model::batch_allowed_mask(S_idx, rows_cap, max_us);
-      std::memcpy(b.cost_us, model::kBatchCostUsV7[S_idx], sizeof(b.cost_us));
+      b.allowed_mask = model::batch_runtime_allowed_mask(S_idx, rows_cap, max_us);
+      model::batch_fill_runtime_cost_us(S_idx, b.cost_us);
     }
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
@@ -1073,7 +1151,8 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     int live_s = 0;
     for (int k = 0; k < n; ++k)
       if (s.on[k] && !ending[k]) ++live_s;
-    const double eff_target_s = vpub_target_s_env >= 0.0 ? vpub_target_s_env : (live_s >= 13 ? 0.097 : 0.0);
+    const double eff_target_s =
+        vpub_target_s_env >= 0.0 ? vpub_target_s_env : (sched_pd_enabled() ? 0.0 : (live_s >= 13 ? 0.097 : 0.0));
     const bool do_early_stream = vpub_mode == 2 && on_early && !solo && !s.copy &&
                                  live_s >= vpub_min_s && (eff_target_s <= 0.0 || vpub_prev_s > 0.0);
     const bool do_early_pf = vp_pf_on && !solo && !s.copy && live_s > 0;
@@ -1104,7 +1183,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         }
         if (vp_saw_ver && vo && !vp_did_early && (eff_target_s <= 0.0 || now_s() >= deadline)) {
           vp_did_early = true;
-          if ((vo->ctl & kCtlPause) == 0) {
+          if (sched_pd_enabled() || (vo->ctl & kCtlPause) == 0) {
             bool any_sent = false;
             for (int k = 0; k < n; ++k) {
               if (!s.on[k] || ending[k] || e[k].sp.n_top != 0) continue;
@@ -1159,7 +1238,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       if (act_s == s.launch_S && o.step_rows >= 1 && o.step_rows <= model::kMaxRows) {
         const int S_idx = std::clamp(act_s, 1, (int)model::ops::kMaxSess);
         const int b_idx = model::ops::spec_body(o.step_rows) + 1;
-        const double est_ms = (double)model::kBatchCostUsV7[S_idx][b_idx] / 1000.0;
+        const double est_ms = (double)model::batch_runtime_cost_us(S_idx, b_idx) / 1000.0;
         double& btok_s = g_btok[S_idx];
         double& bms_s = g_bms[S_idx];
         if (bms_s == 0.0) {
@@ -1182,7 +1261,45 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         die("spec batch: entry %d: %d rows on the device, %d laid out here (%d from a copy window)", k, sr, s.rows[k],
             s.ncopy[k]);
       d.written = std::max(d.written, p0 + std::max(sr, er + dspark::draft_rows_batch()));  // blk7
-      if (ending[k]) {  // its rows behind its end: their KV counts, their tokens do not
+      if (ending[k]) {
+        // On a pause (kCtlPause / kBatchSolo), the queued-ahead verify step already ran on all 4 ranks and verified
+        // er tokens starting at p0 == H[k]: harvest and stream them instead of discarding a full wide verify step.
+        if (sched_pd_enabled() && d.why == kEndPause && p0 == H[k] && d.sampled < e[k].max_new) {
+          if (i > 0) {
+            ++d.vsteps, d.verified += sr - 1, d.accepted += er - 1;
+            ++d.rows_hist[std::clamp(sr - 1, 0, model::kDecodeRows - 1)];
+          }
+          if (s.ncopy[k] > 0) {
+            src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
+            ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
+          } else {
+            rate[k].add(c, er, sr);
+            if (src[k]) ++src[k]->idle;
+          }
+          d.spec_tok = rate[k].tok, d.spec_ms = rate[k].ms;
+          const uint32_t solo_cancel_mask = ~kCtlPause;
+          bool qstop = false;
+          int qu = 0;
+          for (int j = 0; j < er && !qstop; ++j) {
+            const int r = r0 + j;
+            const int32_t t = o.row[r].token;
+            if (on) on(k, o, r);
+            ++d.sampled, ++qu, ++stats.emitted;
+            toks[k].push_back(t);
+            if (src[k]) src[k]->feed(t);
+            if (solo ? (o.ctl & solo_cancel_mask) != 0 : (o.ctl & (1u << e[k].slot)) != 0) qstop = true, d.why = kEndCancel;
+            for (int q2 = 0; !qstop && q2 < e[k].n_stop; ++q2)
+              if (t == e[k].stop[q2]) qstop = true, d.why = kEndStop;
+            if (!qstop && d.sampled >= e[k].max_new) qstop = true, d.why = kEndLength;
+          }
+          if (!qstop && nx[k].pos0 >= pos_end[k]) d.why = kEndContext;
+          const int F2 = p0 + er - 1, H2 = p0 + qu;
+          const int kv_end = H2 <= F2 ? H2 + 1 : F2 + 1;
+          snaps(k, kv_end);
+          finish(k, kv_end);
+          continue;
+        }
+        // Other ends (stop / length / cancel / context / switch): its rows behind its end commit KV only.
         snaps(k, H[k] + 1);
         finish(k, H[k] + 1);
         continue;
@@ -1200,6 +1317,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       }
       d.spec_tok = rate[k].tok, d.spec_ms = rate[k].ms;
       // the tokens it emits, until a stop
+      const uint32_t solo_cancel_mask = sched_pd_enabled() ? ~kCtlPause : ~0u;
       bool stop = false;
       int u = 0;
       for (int j = 0; j < er && !stop; ++j) {
@@ -1209,7 +1327,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
         if (src[k]) src[k]->feed(t);
-        if (solo ? o.ctl != 0 : (o.ctl & (1u << e[k].slot)) != 0) stop = true, d.why = kEndCancel;
+        if (solo ? (o.ctl & solo_cancel_mask) != 0 : (o.ctl & (1u << e[k].slot)) != 0) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
@@ -1289,26 +1407,40 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
 
 void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPrefillEntry>& e, Watchdog& wd,
                        const OnBatch& on_first) {
-  const int n = (int)e.size();
+  const int n = (int)e.size(), slot0 = m.slot();
   if (n < 1 || n > model::ops::kMaxSess) die("batch prefill: %d entries", n);
+  static const int wave_rows_cap = [] {
+    const char* v = std::getenv("DSGB10_BATCH_PREFILL_ROWS");
+    return (v && *v) ? std::clamp(std::atoi(v), (int)model::kDecodeRows, (int)model::kMaxRows) : 128;
+  }();
+  std::vector<int> pin;
+  for (const int32_t h : c.live)
+    if (h > 0) pin.push_back(h);
   std::vector<std::vector<int32_t>> prompts(n);
-  int slots[model::ops::kMaxSess];
+  int cold_slots[model::ops::kMaxSess];
+  int n_cold = 0;
   int pos[model::ops::kMaxSess] = {};
   for (int k = 0; k < n; ++k) {
-    slots[k] = e[k].slot;
+    if (e[k].handle >= 0) pin.push_back(e[k].handle);
+    const int p0 = std::max(0, (int)e[k].pos0);
+    pos[k] = p0;
+    if (p0 == 0) cold_slots[n_cold++] = e[k].slot;
     const std::vector<int32_t>& h = m.history(e[k].slot);
-    if ((int)h.size() < e[k].n || e[k].n < 1)
-      die("batch prefill: entry %d (slot %d) history %zu < rows %d", k, e[k].slot, h.size(), e[k].n);
-    prompts[k].assign(h.begin(), h.begin() + e[k].n);
+    if ((int)h.size() < e[k].n || e[k].n <= p0)
+      die("batch prefill: entry %d (slot %d) history %zu < range [%d, %d)", k, e[k].slot, h.size(), p0, e[k].n);
+    prompts[k].assign(h.begin() + p0, h.begin() + e[k].n);
   }
-  m.prefill_batch_init(slots, n);
+  m.state_pin(pin);
+  if (n_cold > 0) m.prefill_batch_init(cold_slots, n_cold);
   for (;;) {
     int act = 0;
     for (int k = 0; k < n; ++k)
       if (pos[k] < e[k].n) ++act;
     if (act == 0) break;
-    // attn kv_write + compressor_emit carry ring has 16 slots (pos & 15): up to 16 rows/session/wave is 100% race-free.
-    const int per = std::clamp(model::kMaxRows / act, 1, 16);
+    // attn kv_write + compressor_emit carry ring has 16 slots (pos & 15): up to 16 rows/session/wave is 100% race-free,
+    // and wave_rows_cap (default 128) keeps R inside the 255 GB/s wide16 MoE & 128-row accept_batch fast path.
+    const int row_lim = sched_pd_enabled() ? wave_rows_cap : model::kMaxRows;
+    const int per = std::clamp(row_lim / act, 1, 16);
     model::Batch b{};
     b.prefill_wave = true;
     int R = 0, si = 0;
@@ -1318,10 +1450,11 @@ void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPre
     for (int k = 0; k < n; ++k) {
       if (pos[k] >= e[k].n) continue;
       const int take = std::min(per, e[k].n - pos[k]);
+      const int base0 = pos[k] - std::max(0, (int)e[k].pos0);
       entry_of_sess[si] = k;
       b.sp[si] = e[k].sp;
       for (int j = 0; j < take; ++j) {
-        b.tokens[R] = prompts[k][pos[k] + j];
+        b.tokens[R] = prompts[k][base0 + j];
         b.pos[R] = pos[k] + j;
         b.slot[R] = e[k].slot;
         b.sess[R] = si;
@@ -1343,11 +1476,18 @@ void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPre
       const int se = e[k].snap_every > 0 ? e[k].snap_every : c.snap_every;
       if (se > 0 && e[k].handle > 0) {
         for (int sn = (p0 / se + 1) * se; sn <= p1; sn += se) {
-          if (sn >= 128) m.state_snap(e[k].handle, sn);
+          if (sn >= 128) {
+            m.use_slot(e[k].slot);
+            m.state_snap(e[k].handle, sn);
+          }
         }
       }
       pos[k] = p1;
       if (last_row[k] >= 0) {
+        if (e[k].pe_snap > 0 && e[k].handle > 0) {
+          m.use_slot(e[k].slot);
+          m.state_snap(e[k].handle, e[k].pe_snap);
+        }
         if (on_first) on_first(k, o, last_row[k]);
         if (engram_pf_enabled()) {
           const int next_p = e[k].n;
@@ -1358,6 +1498,7 @@ void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPre
       }
     }
   }
+  m.use_slot(slot0);
   wd.started = now_s();
   m.drain();
   wd.started = 0;

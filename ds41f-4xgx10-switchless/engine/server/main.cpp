@@ -579,16 +579,88 @@ void mem_report(int rank, const char* when) {
               when, dfree / 1073741824.0, mem_available() / 1073741824.0, resident() / 1073741824.0);
 }
 
+bool no_affinity_requested() {
+  const char* e = std::getenv("DSGB10_NO_AFFINITY");
+  return e && *e && std::strcmp(e, "0") != 0;
+}
+
+int env_cpu(const char* name, int def) {
+  if (no_affinity_requested()) return -1;
+  const char* e = std::getenv(name);
+  if (!e || !*e) return def;
+  const int c = std::atoi(e);
+  return (c >= 0 && c < CPU_SETSIZE) ? c : -1;
+}
+
+// NVIDIA GB10 Grace-Blackwell 20-core heterogeneous ARMv9.2 CPU layout:
+//   CPUs 0-4, 10-14  (10x Cortex-A725 @ 2.81 GHz): OS, mlx5/nvme/NIC IRQs, frontend socket Io (core 12)
+//   CPUs 5-8, 16-18  ( 7x Cortex-X925 @ 3.90 GHz): default process worker pool (CUDA driver threads, SpillFile, Watchdog)
+//   CPU  9           ( 1x Cortex-X925 @ 3.90 GHz): isolated Engram io_uring worker (DSGB10_ENGRAM_CPU)
+//   CPU  15          ( 1x Cortex-X925 @ 3.90 GHz): isolated main CUDA launch & dispatch thread (DSGB10_MAIN_CPU)
+//   CPU  19          ( 1x Cortex-X925 @ 3.90 GHz): isolated RDMA Ring proxy thread (DSGB10_PROXY_CPU)
+bool init_gb10_worker_affinity() {
+#ifdef __linux__
+  if (no_affinity_requested()) return false;
+  if (sysconf(_SC_NPROCESSORS_ONLN) < 20) return false;
+  cpu_set_t orig, worker;
+  CPU_ZERO(&orig);
+  if (sched_getaffinity(0, sizeof(orig), &orig) != 0) return false;
+  CPU_ZERO(&worker);
+  constexpr int kX925Workers[] = {5, 6, 7, 8, 16, 17, 18};
+  int count = 0;
+  for (int c : kX925Workers) {
+    if (c < CPU_SETSIZE && CPU_ISSET(c, &orig)) {
+      CPU_SET(c, &worker);
+      ++count;
+    }
+  }
+  return count > 0 && sched_setaffinity(0, sizeof(worker), &worker) == 0;
+#else
+  return false;
+#endif
+}
+
+bool nvme_apst_disabled() {
+  std::error_code ec;
+  if (!std::filesystem::is_directory("/sys/class/nvme", ec)) return false;
+  int seen = 0;
+  for (const auto& ent : std::filesystem::directory_iterator("/sys/class/nvme", ec)) {
+    const std::filesystem::path p = ent.path() / "power" / "pm_qos_latency_tolerance_us";
+    FILE* fp = std::fopen(p.c_str(), "r");
+    if (!fp) continue;
+    char buf[64] = {};
+    const bool got = std::fgets(buf, sizeof(buf), fp) != nullptr;
+    std::fclose(fp);
+    if (!got) return false;
+    ++seen;
+    char* end = nullptr;
+    const long val = std::strtol(buf, &end, 10);
+    const bool is_zero = (end != buf && val == 0) || std::strncmp(buf, "off", 3) == 0;
+    if (!is_zero) return false;
+  }
+  return seen > 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
+  // Pin default process mask to Cortex-X925 worker pool (5-8,16-18) BEFORE cudaSetDevice or any thread creation
+  // so CUDA driver internal threads, weight loaders, SpillFile::writer, and Watchdog never wander onto 2.81 GHz
+  // A725 cores or preempt isolated X925 cores (9, 15, 19).
+  const bool x925_pool = init_gb10_worker_affinity();
+  const int proxy_cpu = env_cpu("DSGB10_PROXY_CPU", 19);
+  const int engram_cpu = env_cpu("DSGB10_ENGRAM_CPU", 9);
+  const int main_cpu = env_cpu("DSGB10_MAIN_CPU", 15);
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
   if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
   std::printf("\n");
+  if (a.rank == 0 && x925_pool)
+    std::printf("cpu topology: X925 worker pool 5-8,16-18; isolated main=%d proxy=%d engram=%d io=12\n",
+                main_cpu, proxy_cpu, engram_cpu);
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
@@ -612,12 +684,13 @@ int main(int argc, char** argv) {
   comm::Options ro;
   ro.fleet = a.fleet;
   ro.rank = a.rank;
+  ro.proxy_cpu = proxy_cpu;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
-    r2.port = ro.port + 1, r2.proxy_cpu = 6;
+    r2.port = ro.port + 1, r2.proxy_cpu = no_affinity_requested() ? -1 : 6;
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
@@ -666,10 +739,17 @@ int main(int argc, char** argv) {
     sc.rank = a.rank;
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
-    sc.cpu = 9;
+    sc.cpu = engram_cpu;
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
     sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
+    if (const char* eka = std::getenv("DSGB10_ENGRAM_KEEPALIVE_MS"); eka && *eka) {
+      sc.keepalive_ms = std::max(0, std::atoi(eka));
+    } else if (nvme_apst_disabled()) {
+      // NVMe locked in PS0 (pm_qos_latency_tolerance_us=0): 0 us wakeup without 5 ms dummy reads,
+      // allowing Samsung PM9E1 background Intelligent TurboWrite SLC->TLC cache flushing while idle.
+      sc.keepalive_ms = 0;
+    }
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
   }
@@ -789,10 +869,10 @@ int main(int argc, char** argv) {
     }
   }
   ring.barrier();
-  pin_self(15);
+  Watchdog wd(a.step_timeout_s, ring);
+  if (main_cpu >= 0) pin_self(main_cpu);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
-  Watchdog wd(a.step_timeout_s, ring);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");

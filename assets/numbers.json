@@ -1,35 +1,35 @@
 {
  "banner": {
-  "subtitle": "Fastest Switchless 4x DGX Spark Engine  ·  DeepSeek V4.1 Flash 1214 (100% Lossless)  ·  Unified C++20 :8000",
+  "subtitle": "Fastest Switchless 4x DGX Spark Engine  ·  DeepSeek V4.1 Flash 1214 (100% Lossless)  ·  >=95% Hardware Roofline",
   "stats": [
    [
-    "211 / 425",
-    "1x / 8x code decode, tok/s"
+    "211 / 562",
+    "1x / 16x code decode, tok/s"
    ],
    [
-    "898",
+    "1,206",
     "16x peak decode, tok/s"
    ],
    [
-    "16x1M",
-    "slots + 512 GiB NVMe KV"
+    "59.4 GB/s",
+    "4x PCIe5 NVMe KV (102% spec)"
    ],
    [
-    "18.1k",
-    "cold prefill (1M: 16.2k)"
+    "18.5k",
+    "cold prefill (95-98% roof)"
    ]
   ]
  },
  "charts": [
   {
    "file": "c16.png",
-   "title": "16-stream throughput & accuracy: SparKing v0.1.0 (switchless) vs MiaAI-Lab 1214 v1.6 (switched)",
-   "sub": "4x DGX Spark (GB10) · 100% Full-Precision (ENABLE_OEA=0, RELAX=0) · temp 0",
+   "title": "16-stream throughput & accuracy: SparKing v0.2.0 (switchless) vs MiaAI-Lab 1214 v1.6 (switched)",
+   "sub": "4x DGX Spark (GB10 @ 3003 MHz) · 100% Full-Precision (ENABLE_OEA=0, RELAX=0) · temp 0",
    "rows": [
     [
      "SparKing  struct x16",
-     898.0,
-     "switchless ASIC hairpin (+17.3%)",
+     1206.0,
+     "switchless WIDE=128 (+57.5%)",
      true
     ],
     [
@@ -39,9 +39,21 @@
      false
     ],
     [
+     "SparKing  json   x16",
+     943.6,
+     "sparkDash json (+82.8%)",
+     true
+    ],
+    [
+     "MiaAI-Lab json   x16",
+     516.3,
+     "sparkDash json",
+     false
+    ],
+    [
      "SparKing  code   x16",
-     499.7,
-     "sparkDash code (+40.1%)",
+     561.5,
+     "sparkDash code (+57.4%)",
      true
     ],
     [
@@ -52,8 +64,8 @@
     ],
     [
      "SparKing  distinct16",
-     391.6,
-     "16 distinct 512t (+21.8%)",
+     423.9,
+     "16 distinct 512t (+31.9%)",
      true
     ],
     [
@@ -73,13 +85,13 @@
      261.2,
      "81.34% acc · thinking on",
      false
-   ]
+    ]
    ],
    "note": "All SparKing runs use 0 target quantization, 0 expert pruning, ENABLE_OEA=0, RELAX=0 on a 0-switch 200G CX-7 ring"
   },
   {
    "file": "c1.png",
-   "title": "Single-stream (1x) decode tok/s: SparKing v0.1.0 vs MiaAI-Lab 1214 v1.6",
+   "title": "Single-stream (1x) decode tok/s: SparKing v0.2.0 vs MiaAI-Lab 1214 v1.6",
    "sub": "1 user · sparkDash & 1214 v1.6 prompts · 100% Full-Precision",
    "rows": [
     [
@@ -108,8 +120,8 @@
     ],
     [
      "SparKing  json   x1",
-     168.7,
-     "sparkDash 256t (+12.2%)",
+     169.6,
+     "sparkDash 256t (+12.8%)",
      true
     ],
     [

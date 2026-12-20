@@ -1,24 +1,18 @@
 // The session store's disk tier (state.cu): one file per rank, preallocated, that evicted sessions'
-// blocks are written to and read back from. Writes leave the model's stream through pinned staging: the
-// copy to staging is queued on the stream (after whatever wrote the block before), and a writer thread
-// writes it out once that copy is done, so a block can be handed out again at once. Reads run on the
-// caller's thread, each into one of two pinned buffers and from there to the device on the stream.
-// Offsets and sizes are multiples of 64 KiB (the store's grain), so the file is opened O_DIRECT and
-// the page cache stays out of it. Each block's checksum, taken on the device before it goes out and
-// after it comes back (state.cu), lives in pinned memory by its offset. The writer thread logs each
-// flush's time on the stream (checksums, copies to staging) and in the file. A planned stop keeps the
-// file for the next start (state.cu, "kept sessions"): its sessions' blocks stay where they are, and the
-// next run opens it as it is.
+// blocks are written to and read back from. Writes leave the model's stream through pinned staging: each
+// copy to staging is queued on the stream with a lightweight event and handed at once to persistent
+// io_uring worker lanes, overlapping NVMe DMA writes with the remaining GPU D2H copies. Batch reads sort
+// requests by LBA offset and stream fixed-buffer io_uring reads across multiple NVMe hardware queues
+// while overlapping H2D copies on the caller's stream. Offsets and sizes are multiples of 64 KiB (the
+// store's grain), so the file is opened O_DIRECT and the page cache stays out of it. Each block's
+// checksum, taken on the device before it goes out and after it comes back (state.cu), lives in pinned
+// memory by its offset. A planned stop keeps the file for the next start (state.cu, "kept sessions"):
+// its sessions' blocks stay where they are, and the next run opens it as it is.
 #pragma once
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include <cuda_runtime.h>
 
@@ -29,7 +23,7 @@ namespace model::detail {
 
 class SpillFile {
  public:
-  static constexpr int kReadBufs = 4;
+  static constexpr int kReadBufs = 24;
   struct ReadReq {
     void* dst;
     size_t bytes;
@@ -50,7 +44,7 @@ class SpillFile {
   uint64_t write(const void* src, size_t bytes, size_t off, cudaStream_t st);
   // Marks st before the work that precedes the next writes (their checksums), to time it apart.
   void begin(cudaStream_t st);
-  // Hands the writes since the last flush to the writer (they wait for one event recorded on st now).
+  // Finalizes the batch of writes queued since the last flush for timing/wait accounting.
   void flush(cudaStream_t st);
   // Until write `seq` is in the file.
   void wait(uint64_t seq);
@@ -61,8 +55,8 @@ class SpillFile {
   // `bytes` of the file at `off` to device memory at dst, queued on st (the read itself is done when
   // this returns; its buffer is read again only after the copy).
   void read(void* dst, size_t bytes, size_t off, cudaStream_t st);
-  // Pipelined batch read (io_uring high-QD when available, overlapping NVMe reads with H2D copies and
-  // optional per-block on_copied callbacks on st; graceful fallback to read() otherwise).
+  // Pipelined batch read (multi-queue io_uring READ_FIXED when available, overlapping NVMe reads with
+  // H2D copies and optional per-block on_copied callbacks on st; graceful fallback to pread otherwise).
   void read_batch(const ReadReq* reqs, size_t n, cudaStream_t st,
                   void (*on_copied)(void* ctx, size_t idx) = nullptr, void* ctx = nullptr);
 
@@ -75,42 +69,15 @@ class SpillFile {
   bool using_uring() const { return uring_on_; }
 
  private:
-  struct Job {
-    uint64_t seq;
-    size_t at, off, n;  // staging offset, file offset, bytes
-    cudaEvent_t ev;
-    bool last;  // the last job waiting for ev (it destroys it, and logs the flush)
-    cudaEvent_t pre = nullptr, start = nullptr;  // the last job's: begin() and the first copy
-    size_t batch = 0;                            // the last job's: the flush's bytes
-  };
-  void writer();
-
+  struct Impl;
   std::string path_;
-  int fd_ = -1;
   size_t size_ = 0;
   bool direct_ = true;
   bool keep_ = false;
   bool uring_on_ = false;
-  int write_qd_ = 32;
-  int read_qd_ = 16;
-  size_t chunk_bytes_ = 1u << 20;
-  std::unique_ptr<engram::Uring> ruring_;  // caller-thread io_uring for read_batch
-  uint8_t* stage_ = nullptr;               // pinned
-  Pool stage_pool_;                        // offsets into stage_ (base null)
-  uint8_t* rbuf_[kReadBufs] = {};          // pinned read buffers of kReadBuf
-  cudaEvent_t rev_[kReadBufs] = {};        // their last copies
-  int rnext_ = 0;
   uint64_t* sums_ = nullptr;  // pinned: 2 x slots_, out then back
   size_t slots_ = 0;
-  cudaEvent_t pre_ = nullptr, start_ = nullptr;  // the pending flush's (the caller's thread only)
-  size_t batch_ = 0;
-  std::vector<Job> pending_;  // written to staging, not yet flushed (the caller's thread only)
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<Job> q_;  // flushed, not yet written
-  uint64_t seq_ = 0, done_ = 0;
-  bool stop_ = false;
-  std::thread th_;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace model::detail

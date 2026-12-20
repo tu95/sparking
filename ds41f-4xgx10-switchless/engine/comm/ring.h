@@ -64,11 +64,13 @@ struct Options {
   size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
-  // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
-  // main thread); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
-  int proxy_cpu = 5;
+  // Pin the proxy thread to an isolated Cortex-X925 big core (19 by default on GB10, overridable via
+  // DSGB10_PROXY_CPU; 9: Engram worker, 15: main thread, 5-8,16-18: X925 worker pool). Inside the
+  // proxy thread startup, best-effort nice -20 and SCHED_FIFO (priority 50) are requested. -1: no pin.
+  int proxy_cpu = 19;
   // After this long without traffic the proxy polls every idle_poll_us instead of spinning, so an
-  // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0: always spin.
+  // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0 (or
+  // DSGB10_PROXY_SPIN=1 / DSGB10_PROXY_BACKOFF_MS=0): pure user-space spin (`yield`) with zero wakeup jitter.
   int idle_backoff_ms = 1000;
   int idle_poll_us = 50;
   bool verbose = false;

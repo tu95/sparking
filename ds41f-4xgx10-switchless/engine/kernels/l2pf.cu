@@ -18,8 +18,26 @@ namespace dsk {
 namespace {
 
 constexpr uint32_t kChunk = 8192;
-constexpr int kRanges = 16;
-constexpr float kGbps = 200;  // the pace (micro/l2_retention's lat test: no fill cost at ~175 in small bursts)
+constexpr int kRanges = 24;
+constexpr float kGbps = 225;  // GB10 LPDDR5X optimal background prefetch pace (~95% of 236.8 GB/s without RDMA contention)
+constexpr unsigned kAllTargetsPlan = (1u << kL2pfTargets) - 1u;
+
+__host__ __device__ __forceinline__ int default_upto(int window) {
+  // Keep prefetched working set strictly within GB10's 24 MiB L2 cache per window:
+  // W1: wqa(2.19MiB)+wqb(10.01..15.01MiB) <= 17.20MiB; W2: wqb+woa(8.01MiB) <= 18.02..23.02MiB;
+  // W3: woa+wob(10.01MiB) = 18.02MiB; W4: gate(3.75MiB)+sh13(5.63MiB)+sh2(2.82MiB) = 12.20MiB.
+  return window == 1 ? kL2pfWqb : window == 2 ? kL2pfWoa : window == 3 ? kL2pfWob : kL2pfSh2;
+}
+
+__host__ __device__ __forceinline__ float default_window_us(int cls, int window, int r, bool idx) {
+  if (window == 1) return cls == 0 ? 55.f : cls == 1 ? 55.f + 4.0f * (r - 1) : cls == 2 ? 95.f : 45.f + 0.9f * (r - 1);
+  if (window == 2) return cls == 0 ? 45.f : cls == 1 ? 45.f + 1.5f * (r - 1) : cls == 2 ? 50.f : 20.f + 0.4f * (r - 1);
+  if (window == 3) {
+    if (idx) return cls == 0 ? 36.f : cls == 1 ? 38.f : cls == 2 ? 40.f : 55.f;
+    return cls == 0 ? 16.f : cls == 1 ? 16.f + 1.2f * (r - 1) : cls == 2 ? 20.f : 30.f;
+  }
+  return cls == 0 ? 45.f : cls == 1 ? 45.f + 1.5f * (r - 1) : cls == 2 ? 60.f : 35.f + 0.75f * (r - 1);
+}
 
 struct Queue {  // a layer's planned weights in the order the step reads them
   const uint8_t* p[kRanges];
@@ -147,10 +165,9 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
   if (lane == 0) {
     const int cls = R == 1 ? 0 : R <= 8 ? 1 : R <= 16 ? 2 : 3;
     const bool cu = tune->custom[cls] != 0;
-    const unsigned plan = cu ? tune->plan[cls]
-                             : (R == 1 ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
+    const unsigned plan = cu ? tune->plan[cls] : kAllTargetsPlan;
     const int from = window == 1 ? kL2pfWqa : window == 2 ? kL2pfWqb : window == 3 ? kL2pfWoa : kL2pfGate;
-    const int upto = cu ? (int)tune->upto[cls][window - 1] : kL2pfTargets - 1;
+    const int upto = cu ? (int)tune->upto[cls][window - 1] : default_upto(window);
     const int pfrom = cu ? (int)tune->pfrom[cls][window - 1] : 0;
     const bool skip_idx = skip_ix && (*skip_ix != 0);
     uint32_t c = 0, first = 0, lim = 0, pfirst = 0;
@@ -171,10 +188,10 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
       us = window == 3 && idx && tune->w3i[cls] >= 0 ? tune->w3i[cls]
                                                      : tune->a[cls][window - 1] + tune->b[cls][window - 1] * (r - 1);
     } else {
-      const int r = min(R, 8);
-      us = window == 1 ? 18 + 5.1f * (r - 1) : window == 2 ? 18 : window == 3 ? (idx ? 30 : 11) : 14 + 1.2f * (r - 1);
+      const int r = min(R, cls == 3 ? 64 : 8);
+      us = default_window_us(cls, window, r, idx != 0);
     }
-    const float gbps = cu && tune->gbps > 0 ? tune->gbps : kGbps;
+    const float gbps = tune->gbps > 0 ? tune->gbps : kGbps;
     const uint32_t ns_chunk = (uint32_t)(kChunk / gbps + 0.5f);
     s_par[0] = first, s_par[1] = (uint32_t)(us * 1000 / ns_chunk), s_par[2] = ns_chunk;
     s_par[3] = state->layer == layer ? state->chunk : 0;
@@ -217,10 +234,11 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
     if (due > done) done = due;
     else __nanosleep(64);
   }
-  // the post phase (pN > 0, a window with a collective). The budget may have run out before the
-  // collective arrived: wait for it (at most 80 us from the start), so that the phase is timed from the arrival.
+  // the post phase (pN > 0, a window with a collective). Run only when the immediate post-collective target
+  // (up to max(pfirst, first + pbudget)) is already resident in L2 so st computes out of L2 with DRAM idle.
   const uint32_t pbudget = s_post[1];
-  if (pbudget) {
+  const uint32_t min_lead = max(s_post[0], first + min(pbudget, total > first ? total - first : 0u));
+  if (pbudget && done >= min_lead && done < total) {
     while (!stopped) {
       int quit = 0;
       if (lane == 0) {
@@ -299,13 +317,22 @@ uint32_t g_tune_epoch = 0;
 Tune parse_tune(const std::string& text) {
   Tune t{};
   static const char* kNames[kL2pfTargets] = {"wqa", "wqb", "woa", "wob", "gate", "sh13", "sh2"};
+  t.gbps = kGbps;
   for (int c = 0; c < kClasses; ++c) {
-    t.rcap[c] = 8, t.w3i[c] = 30;
-    for (int w = 0; w < 4; ++w) t.upto[c][w] = kL2pfTargets - 1;
-    t.pfrom[c][0] = kL2pfWqb, t.pfrom[c][1] = kL2pfWoa, t.pfrom[c][2] = kL2pfWoa, t.pfrom[c][3] = kL2pfSh13;
+    t.rcap[c] = c == 3 ? 64 : 8;
+    t.w3i[c] = c == 0 ? 36.f : c == 1 ? 38.f : c == 2 ? 40.f : 55.f;
+    for (int w = 0; w < 4; ++w) t.upto[c][w] = (uint32_t)default_upto(w + 1);
+    t.pfrom[c][0] = kL2pfWqb, t.pfrom[c][1] = kL2pfWqb, t.pfrom[c][2] = kL2pfWoa, t.pfrom[c][3] = kL2pfSh13;
     t.prow[c] = 1u << 20;
-    t.a[c][0] = 18, t.b[c][0] = 5.1f, t.a[c][1] = 18, t.a[c][2] = 11, t.a[c][3] = 14, t.b[c][3] = 1.2f;
-    t.plan[c] = (c == 0 ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
+    t.a[c][0] = default_window_us(c, 1, 1, false);
+    t.b[c][0] = c == 1 ? 4.0f : c == 3 ? 0.9f : 0.f;
+    t.a[c][1] = default_window_us(c, 2, 1, false);
+    t.b[c][1] = c == 1 ? 1.5f : c == 3 ? 0.4f : 0.f;
+    t.a[c][2] = default_window_us(c, 3, 1, false);
+    t.b[c][2] = c == 1 ? 1.2f : 0.f;
+    t.a[c][3] = default_window_us(c, 4, 1, false);
+    t.b[c][3] = c == 1 ? 1.5f : c == 3 ? 0.75f : 0.f;
+    t.plan[c] = kAllTargetsPlan;
   }
   size_t i = 0;
   while (i < text.size()) {
@@ -516,13 +543,14 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
     CUDA_CHECK(cudaGetLastError());
     return;
   }
-  // the plan: wo_a, wo_b and the router gate; at one row wq_b too, whose persistent kernel gains from L2 (the
-  // classic one, from two rows, does not)
-  const unsigned plan = (R == 1 ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
+  // Stock / unnamed-class fallback: all 7 dense+shared targets with 24 MiB L2 per-window caps at 225 GB/s.
+  const int cls = R == 1 ? 0 : R <= 8 ? 1 : R <= 16 ? 2 : 3;
+  const unsigned plan = kAllTargetsPlan;
   static const int kFrom[5] = {0, kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfGate};  // a window's first target not read
+  const int upto = default_upto(window);
   Queue q{};
   uint32_t c = 0, first = 0;
-  for (int i = 0; i < kL2pfTargets; ++i) {
+  for (int i = 0; i <= upto; ++i) {
     if (!(plan >> i & 1)) continue;
     for (int j = 0; j < 4; ++j) {
       const size_t n = t[i].n[j] & ~(size_t)15;
@@ -537,15 +565,11 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
     if (i < kFrom[window]) first = c;
   }
   if (first >= c) return;
-  // the budget: the window's time at the pace. The collectives' at about their 75th percentile on rank 0 of the
-  // engine's 1k decode (a stop ends them earlier); the attention's at about its 5th (nothing does).
-  const int r = std::min(R, 8);
+  const int r = std::min(R, cls == 3 ? 64 : 8);
   const bool idx = t[kL2pfWqb].n[2] > 0;
-  const float us = window == 1   ? 18 + 5.1f * (r - 1)
-                   : window == 2 ? 18
-                   : window == 3 ? (idx ? 30 : 11)
-                                 : 14 + 1.2f * (r - 1);
-  const uint32_t ns_chunk = (uint32_t)(kChunk / kGbps + 0.5f), budget = (uint32_t)(us * 1000 / ns_chunk);
+  const float us = default_window_us(cls, window, r, idx);
+  const float gbps = (g_tune_d && g_tune_h.gbps > 0) ? g_tune_h.gbps : kGbps;
+  const uint32_t ns_chunk = (uint32_t)(kChunk / gbps + 0.5f), budget = (uint32_t)(us * 1000 / ns_chunk);
   k_l2pf<<<1, 32, 0, s>>>(q, layer, first, budget, ns_chunk, arrived, finished, state, n_colls, skip_ix);
   CUDA_CHECK(cudaGetLastError());
 }

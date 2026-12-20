@@ -40,6 +40,10 @@
 #                             device memory, the most recently used first, up to this many GiB written at
 #                             the stop (0: nothing is kept). The engine runs with --disk-tag service, so
 #                             that its files are the service's alone
+#   DSGB10_LOCK_CLOCKS (1), DSGB10_GPU_CLOCK (3003)
+#                             lock GB10 GPU SM clocks (nvidia-smi -pm 1; -lgc) across all 4 ranks at start
+#   DSGB10_TUNE_IRQS (1), DSGB10_IRQ_CPUS (0-4,10-14)
+#                             pin mlx5, nvme and NIC IRQs onto Cortex-A725 cores on 20-core GB10 nodes
 # The boxes, from the environment of every command: FLEET, the fleet file (default fleet/homelab.conf;
 # ringlock.sh): the workers (RANK<r>_SSH), the service's directory (SERVICE_DIR), each rank's files; it is
 # installed beside the frozen engine as bin/fleet.conf on every box, where the engine reads it.
@@ -93,6 +97,9 @@ settings() {
   MIN_AVAIL_GIB=${MIN_AVAIL_GIB:-100}
   YIELD_IDLE_S=${DSGB10_YIELD_IDLE_S:-600} HOLD_S=${DSGB10_HOLD_S:-600}
   KEEP_GIB=${DSGB10_KEEP_GIB:-4}
+  LOCK_CLOCKS=${DSGB10_LOCK_CLOCKS:-1} GPU_CLOCK=${DSGB10_GPU_CLOCK:-3003}
+  TUNE_IRQS=${DSGB10_TUNE_IRQS:-1} IRQ_CPUS=${DSGB10_IRQ_CPUS:-0-4,10-14}
+  DROP_CACHES=${DSGB10_DROP_CACHES:-1} CLEAR_SWAP=${DSGB10_CLEAR_SWAP:-1} FSTRIM=${DSGB10_FSTRIM:-1}
 }
 
 # the front-end's addresses, one per line; its URLs; every address's /health code; all of them 200
@@ -125,6 +132,9 @@ check() {
   fi
   [[ $YIELD_IDLE_S =~ ^[0-9]+$ && $HOLD_S =~ ^[0-9]+$ ]] || die "DSGB10_YIELD_IDLE_S and DSGB10_HOLD_S are seconds"
   [[ $KEEP_GIB =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "DSGB10_KEEP_GIB '$KEEP_GIB' is not GiB"
+  [[ $LOCK_CLOCKS =~ ^[01]$ && $TUNE_IRQS =~ ^[01]$ ]] || die "DSGB10_LOCK_CLOCKS and DSGB10_TUNE_IRQS are 0 or 1"
+  [[ $GPU_CLOCK =~ ^[0-9]+$ ]] || die "DSGB10_GPU_CLOCK '$GPU_CLOCK' is not MHz"
+  [[ $IRQ_CPUS =~ ^[0-9,-]+$ ]] || die "DSGB10_IRQ_CPUS '$IRQ_CPUS' is not a CPU list"
   if [ "$MOCK" = 1 ]; then  # a test instance must share nothing with the service
     [ "$H" != "$(fleet_local "$FLEET_SERVICE_DIR")" ] || die "a mock instance needs its own DSGB10_HOME"
     [ "$LOCK" != "$FLEET_LOCK" ] || die "a mock instance needs its own RING_LOCK"
@@ -200,6 +210,62 @@ freeze_boxes() {  # the frozen engine and fleet file on every worker, once, befo
 
 avail_gib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo; }
 
+# Idempotent GB10 node tuning: 3003 MHz GPU clock lock, mlx5/nvme/NIC IRQ pinning to Cortex-A725 cores
+# (0-4,10-14), RT throttler off for SCHED_FIFO spin proxy, and cold-start NVMe fstrim / cache drop / swap flush.
+tune_gb10_node() {  # lock_clocks gpu_clock tune_irqs irq_cpus cold_mem drop_caches clear_swap fstrim_on
+  local lc=${1:-1} gc=${2:-3003} ti=${3:-1} ic=${4:-0-4,10-14} cm=${5:-0} dc=${6:-1} cs=${7:-1} ft=${8:-1} sw_ok
+  if [ "$lc" = 1 ]; then
+    sudo -n nvidia-smi -pm 1 > /dev/null 2>&1 || true
+    sudo -n nvidia-smi -lgc "${gc},${gc}" > /dev/null 2>&1 || true
+    sudo -n sh -c 'for f in /sys/class/nvme/nvme*/power/pm_qos_latency_tolerance_us; do [ -f "$f" ] && printf "0\n" > "$f" 2>/dev/null || true; done' > /dev/null 2>&1 || true
+  fi
+  if [ "$ti" = 1 ] && [ "$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 0)" -ge 20 ]; then
+    sudo -n sysctl -qw kernel.sched_rt_runtime_us=-1 > /dev/null 2>&1 || true
+    sudo -n sh -s -- "$ic" > /dev/null 2>&1 << 'IRQEOF' || true
+cpus=$1
+for irq in $(awk '/(mlx5|nvme|eth[0-9]|en[Pp0-9o]|roce)/ { sub(/:/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts); do
+  [ -f "/proc/irq/$irq/smp_affinity_list" ] && printf '%s\n' "$cpus" > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+done
+IRQEOF
+  fi
+  if [ "$cm" = 1 ]; then
+    if [ "$ft" = 1 ]; then
+      sudo -n fstrim -a > /dev/null 2>&1 || sudo -n fstrim / > /dev/null 2>&1 || true
+    fi
+    if [ "$dc" = 1 ]; then
+      sync || true
+      echo 1 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null 2>&1 || true
+    fi
+    if [ "$cs" = 1 ]; then
+      sw_ok=$(awk '
+        /^SwapTotal:/ { st=$2 }
+        /^SwapFree:/ { sf=$2 }
+        /^MemAvailable:/ { ma=$2 }
+        END { u = (st > sf ? st - sf : 0); print (u > 0 && ma > u + 16777216) ? 1 : 0 }
+      ' /proc/meminfo 2> /dev/null || echo 0)
+      if [ "${sw_ok:-0}" = 1 ]; then
+        sudo -n swapoff -a > /dev/null 2>&1 && sudo -n swapon -a > /dev/null 2>&1 || true
+      fi
+    fi
+  fi
+}
+
+tune_all_nodes() {  # cold_mem (1 on start_engine after reap_all)
+  local cm=${1:-0} ps=() w
+  [ "$MOCK" = 1 ] && return 0
+  tune_gb10_node "${LOCK_CLOCKS:-1}" "${GPU_CLOCK:-3003}" "${TUNE_IRQS:-1}" "${IRQ_CPUS:-0-4,10-14}" "$cm" "${DROP_CACHES:-1}" "${CLEAR_SWAP:-1}" "${FSTRIM:-1}" &
+  ps+=($!)
+  for w in "${WS[@]}"; do
+    {
+      declare -f tune_gb10_node
+      printf 'tune_gb10_node %q %q %q %q %q %q %q %q\n' \
+        "${LOCK_CLOCKS:-1}" "${GPU_CLOCK:-3003}" "${TUNE_IRQS:-1}" "${IRQ_CPUS:-0-4,10-14}" "$cm" "${DROP_CACHES:-1}" "${CLEAR_SWAP:-1}" "${FSTRIM:-1}"
+    } | "${SSH[@]}" "$w" "bash -s" &
+    ps+=($!)
+  done
+  wait "${ps[@]}"
+}
+
 start_engine() {  # strays out, the model files' page cache dropped, memory checked; ranks 1-3, then rank 0
   local ps=() w r a low= old
   if [ "$MOCK" = 1 ]; then  # dsfront's mock engine in place of the four ranks
@@ -221,6 +287,8 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     r=$((r + 1))
   done
   wait "${ps[@]}"
+  tune_all_nodes 1
+  log "nodes tuned: lock_clocks=${LOCK_CLOCKS:-1} (${GPU_CLOCK:-3003} MHz), tune_irqs=${TUNE_IRQS:-1} (CPUs ${IRQ_CPUS:-0-4,10-14})"
   a=$(avail_gib)
   [ "${a:-0}" -ge "$MIN_AVAIL_GIB" ] || low="${FLEET_RANK0_NAME:-rank 0} $a GiB"
   for w in "${WS[@]}"; do
@@ -518,7 +586,7 @@ cmd_start() {
     return
   fi
   mkdir -p "$RUN" "$LOGS" && chmod 700 "$RUN" || die "cannot make $RUN"
-  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB MOCK > "$RUN/settings"
+  declare -p ADDR PORT KEY EARGS FARGS NOTE BIN FBIN MIN_AVAIL_GIB YIELD_IDLE_S HOLD_S KEEP_GIB MOCK LOCK_CLOCKS GPU_CLOCK TUNE_IRQS IRQ_CPUS DROP_CACHES CLEAR_SWAP FSTRIM > "$RUN/settings"
   rm -f "$RUN/state"
   setsid nohup bash "$SELF" _supervise > /dev/null 2>&1 < /dev/null &
   p=$!

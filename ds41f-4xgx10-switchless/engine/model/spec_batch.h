@@ -12,9 +12,10 @@ namespace model::ops {
 constexpr int kNumWideBuckets = 15;
 __host__ __device__ inline int wide_bucket_rows(int i) {
   const int b[kNumWideBuckets] = {20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 208, 256};
-  return b[i];
+  return i <= 0 ? b[0] : (i >= kNumWideBuckets ? b[kNumWideBuckets - 1] : b[i]);
 }
 __host__ __device__ inline int spec_body(int R) {  // the switch body of a step of R rows
+  if (R <= 1) return 0;
   if (R <= kDecodeRows) return R - 1;
   int i = 0;
   while (i < kNumWideBuckets - 1 && wide_bucket_rows(i) < R) ++i;

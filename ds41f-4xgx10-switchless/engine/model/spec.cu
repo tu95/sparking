@@ -17,6 +17,7 @@
 #include <ctime>
 
 #include "comm/ring_dev.cuh"
+#include "model/batch_cost.h"
 #include "model/ddtree.cuh"
 #include "model/nvtx.h"
 #include "model/prefill.h"
@@ -1503,8 +1504,9 @@ __global__ void k_ver_pub(const ops::StepIn* in, uint32_t* ver_seq) {
   st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
 }
 
-// Batched accept prep for spec_batch_graph (!copyt): updates bstart[k] for all active entries, compacts all
-// accepted rows into ab_src/pos/slot, populates the first chunk (8 or 16 rows), and drives h_acc_sw / h_acc_wh.
+// Batched accept prep for spec_batch_graph: updates bstart[k] for all active entries, compacts all
+// accepted rows into ab_src/pos/slot (<= kMaxRows), populates the first chunk (8, 16, 64, or 128 rows),
+// and drives h_acc_sw / h_acc_wh.
 __global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* bstart,
                                     int* ab_src, int* ab_pos, int* ab_slot, int* ab_csrc, int* ab_cpos, int* ab_cslot,
                                     int* ab_meta, cudaGraphConditionalHandle h_acc_sw,
@@ -1522,14 +1524,14 @@ __global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState*
     bstart[k] = p0 + cnt - 1;
     const int r0 = row0[k];
     const int sl = in->sess_slot[k];
-    for (int j = 0; j < cnt; ++j) {
+    for (int j = 0; j < cnt && N < kMaxRows; ++j) {
       ab_src[N] = r0 + j;
       ab_pos[N] = p0 + j;
       ab_slot[N] = sl;
       ++N;
     }
   }
-  const int cap0 = N <= 8 ? 8 : (N <= 16 ? 16 : 64);
+  const int cap0 = N <= 8 ? 8 : (N <= 16 ? 16 : (N <= 64 ? 64 : 128));
   const int c0 = min(N, cap0);
   for (int i = 0; i < cap0; ++i) {
     ab_csrc[i] = i < c0 ? ab_src[i] : 0;
@@ -1539,7 +1541,7 @@ __global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState*
   ab_meta[0] = N;
   ab_meta[1] = c0;
   ab_meta[2] = c0;
-  cudaGraphSetConditional(h_acc_sw, N <= 8 ? 0u : (N <= 16 ? 1u : 2u));
+  cudaGraphSetConditional(h_acc_sw, N <= 8 ? 0u : (N <= 16 ? 1u : (N <= 64 ? 2u : 3u)));
   cudaGraphSetConditional(h_acc_wh, c0 < N ? 1u : 0u);
 }
 
@@ -1547,8 +1549,8 @@ __global__ void k_accept_batch_next(const int* ab_src, const int* ab_pos, const 
                                     int* ab_cpos, int* ab_cslot, int* ab_meta, cudaGraphConditionalHandle h_acc_wh) {
   if (threadIdx.x != 0) return;
   const int N = ab_meta[0], off = ab_meta[1];
-  const int c = min(64, N - off);
-  for (int i = 0; i < 64; ++i) {
+  const int c = min(128, max(0, N - off));
+  for (int i = 0; i < 128; ++i) {
     ab_csrc[i] = i < c ? ab_src[off + i] : 0;
     ab_cpos[i] = i < c ? ab_pos[off + i] : -1;
     ab_cslot[i] = i < c ? ab_slot[off + i] : 0;
@@ -2053,7 +2055,15 @@ class RingComm final : public dspark::Comm {
   bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post, const float* comb,
                      uint16_t* dst, cudaStream_t s) override {
     static const bool fuse_hc = !std::getenv("DSGB10_SPEC_FUSE_HC") || std::atoi(std::getenv("DSGB10_SPEC_FUSE_HC")) != 0;
-    if (!fuse_hc || R < 1 || R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch_.cap) return false;
+    if (!fuse_hc || R < 1) return false;
+    static const bool wide_bulk =
+        !std::getenv("DSGB10_SPEC_WIDE_BULK_HC") || std::atoi(std::getenv("DSGB10_SPEC_WIDE_BULK_HC")) != 0;
+    if (R > kDecodeRows && wide_bulk) {
+      ops::allreduce_bulk_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
+                             reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s, 40);
+      return true;
+    }
+    if (R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch_.cap) return false;
     ops::allreduce_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
                       reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s);
     return true;
@@ -2268,35 +2278,65 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     }
     const int dfp4 = spec_draft_fp4();
     if (dfp4 > 0) {
-      if (dfp4 == 1 || dfp4 == 3) {
+      const bool use_wqa = (dfp4 >= 8) && ((dfp4 & 8) != 0);
+      const bool use_wkv = (dfp4 >= 8) && ((dfp4 & 16) != 0);
+      const bool use_wqb = (dfp4 == 1 || dfp4 == 3 || ((dfp4 >= 8) && ((dfp4 & 1) != 0)));
+      const bool use_wob = (dfp4 < 8) || ((dfp4 & 3) != 0);
+      const bool use_gate8 = (dfp4 < 8) || ((dfp4 & 7) != 0);
+      if (use_wqa) {
+        uint8_t* wqa4 = dalloc<uint8_t>((size_t)320 * kDim / 2);
+        uint8_t* sqa4 = dalloc<uint8_t>((size_t)320 * kDim / 32);
+        dsk::quant_fp8_l1_to_mxfp4_l3(b.wq_a, b.wq_a_s, 320, kDim, wqa4, sqa4, st);
+        b.wq_a_fp4 = wqa4, b.wq_a_fp4_s = sqa4;
+        sp.whole.push_back(wqa4), sp.whole.push_back(sqa4);
+      }
+      if (use_wkv) {
+        uint8_t* wkv4 = dalloc<uint8_t>((size_t)128 * kDim / 2);
+        uint8_t* skv4 = dalloc<uint8_t>((size_t)128 * kDim / 32);
+        dsk::quant_fp8_l1_to_mxfp4_l3(b.wkv, b.wkv_s, 128, kDim, wkv4, skv4, st);
+        b.wkv_fp4 = wkv4, b.wkv_fp4_s = skv4;
+        sp.whole.push_back(wkv4), sp.whole.push_back(skv4);
+      }
+      if (use_wqb) {
         uint8_t* wqb4 = dalloc<uint8_t>((size_t)8192 * dspark::kQLora / 2);
         uint8_t* sqb4 = dalloc<uint8_t>((size_t)8192 * dspark::kQLora / 32);
         dsk::quant_fp8_l1_to_mxfp4_l3(b.wq_b, b.wq_b_s, 8192, dspark::kQLora, wqb4, sqb4, st);
         b.wq_b_fp4 = wqb4, b.wq_b_fp4_s = sqb4;
         sp.whole.push_back(wqb4), sp.whole.push_back(sqb4);
       }
-      uint8_t* wob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 2);
-      uint8_t* sob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 32);
-      dsk::quant_fp8_l1_to_mxfp4_l3(b.wo_b, b.wo_b_s, kDim, 2048, wob4, sob4, st);
-      b.wo_b_fp4 = wob4, b.wo_b_fp4_s = sob4;
-      sp.whole.push_back(wob4), sp.whole.push_back(sob4);
-      uint8_t* gq = dalloc<uint8_t>((size_t)dspark::kExperts * kDim);
-      uint8_t* gs = dalloc<uint8_t>((size_t)(dspark::kExperts / 32) * (kDim / 32));
-      dsk::quant_bf16_l2_to_fp8_l1(b.gate_all, dspark::kExperts, kDim, gq, gs, st);
-      b.gate_fp8 = gq, b.gate_fp8_s = gs;
-      sp.whole.push_back(gq), sp.whole.push_back(gs);
+      if (use_wob) {
+        uint8_t* wob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 2);
+        uint8_t* sob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 32);
+        dsk::quant_fp8_l1_to_mxfp4_l3(b.wo_b, b.wo_b_s, kDim, 2048, wob4, sob4, st);
+        b.wo_b_fp4 = wob4, b.wo_b_fp4_s = sob4;
+        sp.whole.push_back(wob4), sp.whole.push_back(sob4);
+      }
+      if (use_gate8) {
+        uint8_t* gq = dalloc<uint8_t>((size_t)dspark::kExperts * kDim);
+        uint8_t* gs = dalloc<uint8_t>((size_t)(dspark::kExperts / 32) * (kDim / 32));
+        dsk::quant_bf16_l2_to_fp8_l1(b.gate_all, dspark::kExperts, kDim, gq, gs, st);
+        b.gate_fp8 = gq, b.gate_fp8_s = gs;
+        sp.whole.push_back(gq), sp.whole.push_back(gs);
+      }
     }
   }
-  if (spec_draft_fp4() >= 3) {
-    uint8_t* mp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 2);
-    uint8_t* smp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 32);
-    dsk::quant_fp8_l1_to_mxfp4_l3(dw.main_proj, dw.main_proj_s, kDim / kRanks, dspark::kMainK, mp4, smp4, st);
-    dw.main_proj_fp4 = mp4, dw.main_proj_fp4_s = smp4;
-    sp.whole.push_back(mp4), sp.whole.push_back(smp4);
+  {
+    const int dfp4 = spec_draft_fp4();
+    const bool use_mp = (dfp4 == 3 || dfp4 == 4 || ((dfp4 >= 8) && ((dfp4 & 4) != 0 || (dfp4 & 3) == 3)));
+    if (use_mp) {
+      uint8_t* mp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 2);
+      uint8_t* smp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 32);
+      dsk::quant_fp8_l1_to_mxfp4_l3(dw.main_proj, dw.main_proj_s, kDim / kRanks, dspark::kMainK, mp4, smp4, st);
+      dw.main_proj_fp4 = mp4, dw.main_proj_fp4_s = smp4;
+      sp.whole.push_back(mp4), sp.whole.push_back(smp4);
+    }
+    if (dfp4 > 0 && rank == 0)
+      std::fprintf(stderr,
+                   "spec: drafter MXFP4/FP8 enabled (DSGB10_DRAFT_FP4=%d: wq_a=%d, wkv=%d, wq_b=%d, wo_b=%d, "
+                   "gate_fp8=%d, main_proj=%d)\n",
+                   dfp4, dw.b[0].wq_a_fp4 ? 1 : 0, dw.b[0].wkv_fp4 ? 1 : 0, dw.b[0].wq_b_fp4 ? 1 : 0,
+                   dw.b[0].wo_b_fp4 ? 1 : 0, dw.b[0].gate_fp8 ? 1 : 0, dw.main_proj_fp4 ? 1 : 0);
   }
-  if (spec_draft_fp4() > 0 && rank == 0)
-    std::fprintf(stderr, "spec: drafter MXFP4/FP8 enabled (DSGB10_DRAFT_FP4=%d: wq_b=%d, wo_b=1, gate_fp8=1, main_proj=%d)\n",
-                 spec_draft_fp4(), (spec_draft_fp4() == 1 || spec_draft_fp4() == 3) ? 1 : 0, spec_draft_fp4() >= 3 ? 1 : 0);
   if (opt.draft_fp8 || opt.draft_head4) {
     uint8_t* q = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim);
     uint8_t* s = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim / 1024);
@@ -2489,9 +2529,9 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     sp.ab_src = dalloc<int>(kMaxRows);
     sp.ab_pos = dalloc<int>(kMaxRows);
     sp.ab_slot = dalloc<int>(kMaxRows);
-    sp.ab_csrc = dalloc<int>(64);
-    sp.ab_cpos = dalloc<int>(64);
-    sp.ab_cslot = dalloc<int>(64);
+    sp.ab_csrc = dalloc<int>(kMaxRows);
+    sp.ab_cpos = dalloc<int>(kMaxRows);
+    sp.ab_cslot = dalloc<int>(kMaxRows);
     sp.ab_meta = dalloc<int>(4);
     sp.ver_seq_h = halloc<Spec::VerSeq>(ops::kOutSlots);
     std::memset(sp.ver_seq_h, 0, sizeof(Spec::VerSeq) * ops::kOutSlots);
@@ -3137,16 +3177,16 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
     tail.assign(deps, deps + nd);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    // First chunk: Switch(0: 8 rows when N<=8, 1: 16 rows when N<=16, 2: 64 rows when N>16)
+    // First chunk: Switch(0: 8 rows when N<=8, 1: 16 rows when N<=16, 2: 64 rows when N<=64, 3: 128 rows when N>64)
     cudaGraphNodeParams ap{};
     ap.type = cudaGraphNodeTypeConditional;
     ap.conditional.handle = h_acc_sw;
     ap.conditional.type = cudaGraphCondTypeSwitch;
-    ap.conditional.size = 3;
+    ap.conditional.size = 4;
     cudaGraphNode_t asw;
     CUDA_CHECK(cudaGraphAddNode(&asw, g, tail.data(), nullptr, tail.size(), &ap));
-    for (int m = 0; m < 3; ++m) {
-      const int mr = (m == 0) ? 8 : (m == 1 ? 16 : 64);
+    for (int m = 0; m < 4; ++m) {
+      const int mr = (m == 0) ? 8 : (m == 1 ? 16 : (m == 2 ? 64 : 128));
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ap.conditional.phGraph_out[m], nullptr, nullptr, 0, mode));
       sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, mr, st);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -3155,7 +3195,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       nodes += kn;
     }
     tail.assign(1, asw);
-    // Remaining chunks (only when N > 64)
+    // Remaining 128-row chunks (only when N > 128, e.g. WIDE=160..256)
     cudaGraphNodeParams awp{};
     awp.type = cudaGraphNodeTypeConditional;
     awp.conditional.handle = h_acc_wh;
@@ -3167,7 +3207,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     k_accept_batch_next<<<1, 32, 0, st>>>(sp.ab_src, sp.ab_pos, sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot,
                                           sp.ab_meta, h_acc_wh);
     CUDA_CHECK(cudaGetLastError());
-    sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, 64, st);
+    sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, 128, st);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     size_t kn = 0;
     CUDA_CHECK(cudaGraphGetNodes(awp.conditional.phGraph_out[0], nullptr, &kn));
@@ -3543,7 +3583,7 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
   in.wsmin = wsmin;
   static const std::array<float, 4> wc = [] {
-    std::array<float, 4> c{26.f, 2.1f, 56.f, 1.6f};
+    std::array<float, 4> c{18.f, 1.35f, 44.f, 0.52f};
     if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
     return c;
   }();
@@ -3566,8 +3606,15 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   }
   in.batch_global_r16 = b.global_r16;
   in.batch_lambda_q = b.lambda_q;
-  in.batch_allowed_mask = b.allowed_mask;
-  std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
+  if (b.global_r16 > 0 && active_s >= 2 && model::batch_runtime_env_active()) {
+    const uint32_t max_us = (b.global_r16 >= 2) ? model::batch_runtime_max_step_us(active_s) : 0u;
+    const int eff_cap = budget_cap > 0 ? budget_cap : spec_row_cap();
+    in.batch_allowed_mask = model::batch_runtime_allowed_mask(active_s, eff_cap, max_us);
+    model::batch_fill_runtime_cost_us(active_s, in.batch_cost_us);
+  } else {
+    in.batch_allowed_mask = b.allowed_mask;
+    std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
+  }
 }
 
 // The checks a batch spec step needs (every rank passes the same): the entries on, each in a slot of its
@@ -3805,22 +3852,31 @@ const SampleOut& Model::prefill_batch_step(const Batch& b) {
   if (d_->spec && d_->spec->draft && b.R > 0) {
     detail::Spec& sp = *d_->spec;
     int h_src[kMaxRows], h_pos[kMaxRows], h_slot[kMaxRows];
-    for (int r = 0; r < b.R; ++r) {
-      h_src[r] = r;
-      h_pos[r] = b.pos[r];
-      h_slot[r] = d_->unit_of[b.slot[r]];
+    for (int r = 0; r < kMaxRows; ++r) {
+      if (r < b.R) {
+        h_src[r] = r;
+        h_pos[r] = b.pos[r];
+        h_slot[r] = d_->unit_of[b.slot[r]];
+      } else {
+        h_src[r] = 0;
+        h_pos[r] = -1;
+        h_slot[r] = 0;
+      }
     }
     if (sp.ab_src && sp.ab_pos && sp.ab_slot && sp.ab_csrc) {
-      int h_cnt[16] = {};
+      const int chunk_mr = b.R <= 8 ? 8 : (b.R <= 16 ? 16 : (b.R <= 64 ? 64 : 128));
+      int h_cnt[8] = {};
       int nch = 0;
-      for (int off = 0; off < b.R && nch < 16; off += 64, ++nch) h_cnt[nch] = std::min(64, b.R - off);
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_src, h_src, (size_t)b.R * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_pos, h_pos, (size_t)b.R * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_slot, h_slot, (size_t)b.R * sizeof(int), cudaMemcpyHostToDevice, d_->st));
+      for (int off = 0; off < b.R && nch < 8; off += chunk_mr, ++nch) h_cnt[nch] = std::min(chunk_mr, b.R - off);
+      const int copy_r = std::min(kMaxRows, nch * chunk_mr);
+      CUDA_CHECK(cudaMemcpyAsync(sp.ab_src, h_src, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
+      CUDA_CHECK(cudaMemcpyAsync(sp.ab_pos, h_pos, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
+      CUDA_CHECK(cudaMemcpyAsync(sp.ab_slot, h_slot, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
       CUDA_CHECK(cudaMemcpyAsync(sp.ab_csrc, h_cnt, (size_t)nch * sizeof(int), cudaMemcpyHostToDevice, d_->st));
       for (int ci = 0; ci < nch; ++ci) {
-        const int off = ci * 64;
-        sp.draft->accept_batch(sp.mh, sp.ab_src + off, sp.ab_pos + off, sp.ab_slot + off, sp.ab_csrc + ci, 64, d_->st);
+        const int off = ci * chunk_mr;
+        sp.draft->accept_batch(sp.mh, sp.ab_src + off, sp.ab_pos + off, sp.ab_slot + off, sp.ab_csrc + ci, chunk_mr,
+                               d_->st);
       }
     } else if (sp.acc1_cnt && sp.acc1_pos) {
       for (int r0 = 0, r1; r0 < b.R; r0 = r1) {

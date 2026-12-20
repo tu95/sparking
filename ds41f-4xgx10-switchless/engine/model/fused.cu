@@ -461,55 +461,76 @@ __global__ void __launch_bounds__(kWideThreads)
   comm::finish_grid(ch, s);
 }
 
-// Single-chunk FP32 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (no mixes, R=1..28).
-// Grid = kArGrid (40), 1024 threads, 1 item (4 cols = 16 B FP32 / 8 B BF16) per worker thread (warp 0 polls).
-// Prefetches res into L2 during the reduce-scatter wait and uses hc_post_pre_u2<false> in the epilogue (STACK:0).
-template <int kThreads, bool kEarlyRes = false>
+// Single-chunk FP32 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (no mixes, R=1..kMaxRows).
+// Grid = kArGrid (40), 1024 threads, 32 items/row/block across 992 worker threads (warp 0 polls).
+// Prefetches res (capped at 64 rows = 2.5 MiB) into L2 + optionally discards dead part/ymoe lines during RS wait.
+template <int kThreads, bool kDiscard = false>
 __global__ void __launch_bounds__(kThreads)
     k_allreduce_hc_rs(comm::DevChannel ch, const uint8_t* part, int R, const uint16_t* res, const float* pre,
                       const float* post, const float* comb, uint16_t* stream, uint16_t* yraw, uint16_t* sub) {
-  static_assert(!kEarlyRes, "k_allreduce_hc_rs only instantiates zero-spill kEarlyRes=false");
-  constexpr int N = 4, kItems = kArCols / N;  // 32 items/row/block
+  constexpr int N = 4, kItems = kArCols / N;  // 32 items/row/block (512 B/row/block, 128 B-aligned)
+  constexpr int kWorkers = kThreads - 32;
   static_assert(kDim % (kArGrid * N) == 0 && kDim % 16 == 0, "allreduce_hc_rs geometry");
-  const int t = threadIdx.x, i = t - 32;
-  const bool item = i >= 0 && i < R * kItems;
-  const int r = item ? i / kItems : 0, d0 = blockIdx.x * kArCols + (item ? i % kItems : 0) * N;
-  const size_t off = ((size_t)r * kDim + d0) * 4;
+  const int t = threadIdx.x;
+  const int nitems = R * kItems;
   const uint32_t B = (uint32_t)R * kDim * 4;
   const uint32_t J = (uint32_t)R * (kDim / 16);  // float4 items per rank
   wait_prev();
   const uint64_t s = comm::next_seq(ch);
-  if (item) *reinterpret_cast<uint4*>(comm::send_buf(ch, s) + off) = *reinterpret_cast<const uint4*>(part + off);
+  uint8_t* const sbuf = comm::send_buf(ch, s);
+  if (t >= 32) {
+    for (int idx = t - 32; idx < nitems; idx += kWorkers) {
+      const int r = idx / kItems, d0 = blockIdx.x * kArCols + (idx % kItems) * N;
+      const size_t off = ((size_t)r * kDim + d0) * 4;
+      *reinterpret_cast<uint4*>(sbuf + off) = *reinterpret_cast<const uint4*>(part + off);
+    }
+  }
   comm::post_grid(ch, s, B, comm::kOpReduceScatter);
   launch_dependents();
-  if (item && (t & 15) == 0) {
+  if constexpr (kDiscard) {
+    if (t >= 32 && (((uintptr_t)part & 127u) == 0u)) {
+      for (int idx = t - 32; idx < nitems; idx += kWorkers) {
+        if ((idx & 7) == 0) {
+          const int r = idx / kItems, d0 = blockIdx.x * kArCols + (idx % kItems) * N;
+          asm volatile("discard.global.L2 [%0], 128;" ::"l"(part + ((size_t)r * kDim + d0) * 4) : "memory");
+        }
+      }
+    }
+  }
+  if (t >= 32 && (t & 15) == 0) {
+    const int pf_items = nitems < 64 * kItems ? nitems : 64 * kItems;  // <= 2.5 MiB L2 residency cap
+    for (int idx = t - 32; idx < pf_items; idx += kWorkers) {
+      const int r = idx / kItems, d0 = blockIdx.x * kArCols + (idx % kItems) * N;
 #pragma unroll
-    for (int c = 0; c < kHc; ++c)
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(res + (size_t)r * kHcDim + (size_t)c * kDim + d0));
+      for (int c = 0; c < kHc; ++c)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(res + (size_t)r * kHcDim + (size_t)c * kDim + d0));
+    }
   }
   comm::wait_all(ch, s);
   const uint32_t warp = (uint32_t)t >> 5, lane = (uint32_t)t & 31u;
-  const uint32_t j = 32u * ((uint32_t)blockIdx.x + (uint32_t)kArGrid * warp) + lane;
+  const uint32_t j0 = 32u * ((uint32_t)blockIdx.x + (uint32_t)kArGrid * warp) + lane;
+  constexpr uint32_t j_stride = (uint32_t)kArGrid * (uint32_t)kThreads;
   uint2* red = reinterpret_cast<uint2*>(comm::send_buf(ch, s + 1));
   const size_t qoff = (size_t)ch.rank * (size_t)J * 16;
-  if (j < J) {
+  for (uint32_t j = j0; j < J; j += j_stride) {
     const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
     const float f[4] = {a.x, a.y, a.z, a.w};
     red[j] = pack_bf16<4>(f);
   }
   comm::post_grid(ch, s + 1, B / 8);
   comm::wait_all(ch, s + 1);
-  uint2 raw{};
-  if (item) {
-    const size_t g = ((size_t)r * kDim + d0) / 4;
-    const int owner = (int)(g / J);
-    const size_t local = g - (size_t)owner * J;
-    raw = __ldcv(reinterpret_cast<const uint2*>(comm::src(ch, s + 1, owner)) + local);
+  if (t >= 32) {
+    for (int idx = t - 32; idx < nitems; idx += kWorkers) {
+      const int r = idx / kItems, d0 = blockIdx.x * kArCols + (idx % kItems) * N;
+      const uint32_t g = (uint32_t)r * (kDim / 4) + (uint32_t)(d0 >> 2);
+      const int owner = (g >= 2u * J) ? ((g >= 3u * J) ? 3 : 2) : ((g >= J) ? 1 : 0);
+      const uint32_t local = g - (uint32_t)owner * J;
+      const uint2 raw = __ldcv(reinterpret_cast<const uint2*>(comm::src(ch, s + 1, owner)) + local);
+      if (sub) *reinterpret_cast<uint2*>(sub + (size_t)r * kDim + d0) = raw;
+      hc_post_pre_u2<false>(raw, r, d0, res, post, comb, pre, stream, yraw);
+    }
   }
   comm::finish_grid(ch, s + 1);
-  if (!item) return;
-  if (sub) *reinterpret_cast<uint2*>(sub + (size_t)r * kDim + d0) = raw;
-  hc_post_pre_u2<false>(raw, r, d0, res, post, comb, pre, stream, yraw);
 }
 
 template <bool kF32, bool kMixes>
@@ -747,12 +768,22 @@ void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R,
 
 void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, int R, const bf16* res, const float* post,
                      const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s) {
+  static const bool env_disc = [] {
+    const char* e = std::getenv("DSGB10_AR_BULK_DISCARD");
+    return e && std::atoi(e) != 0;
+  }();
   const size_t bytes = (size_t)R * kDim * 4;
-  if (R < 1 || R > 28 || bytes > (size_t)(ch.cap & ~127u))
+  if (R < 1 || R > kMaxRows || bytes > (size_t)(ch.cap & ~127u))
     die("allreduce_hc_rs: %d rows, %zu bytes (cap %u)", R, bytes, ch.cap);
-  attn::launch(k_allreduce_hc_rs<1024, false>, dim3(kArGrid), dim3(1024), 0, s, true, ch,
-               static_cast<const uint8_t*>(part), R, reinterpret_cast<const uint16_t*>(res), pre, post, comb,
-               reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  const bool disc = env_disc && part != sub && part != stream && part != yraw && part != res;
+  if (disc)
+    attn::launch(k_allreduce_hc_rs<1024, true>, dim3(kArGrid), dim3(1024), 0, s, true, ch,
+                 static_cast<const uint8_t*>(part), R, reinterpret_cast<const uint16_t*>(res), pre, post, comb,
+                 reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
+  else
+    attn::launch(k_allreduce_hc_rs<1024, false>, dim3(kArGrid), dim3(1024), 0, s, true, ch,
+                 static_cast<const uint8_t*>(part), R, reinterpret_cast<const uint16_t*>(res), pre, post, comb,
+                 reinterpret_cast<uint16_t*>(stream), reinterpret_cast<uint16_t*>(yraw), reinterpret_cast<uint16_t*>(sub));
 }
 
 void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,

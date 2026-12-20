@@ -160,8 +160,8 @@ int ar_bulk_min(int attn) {
 // the kernels of before.
 int wide_exact(int R = 0) {
   static const int v = getenv("DSGB10_WIDE_EXACT") ? atoi(getenv("DSGB10_WIDE_EXACT")) : 0;
-  static const int wd_lo = getenv("DSGB10_WIDE_DENSE_RG") ? atoi(getenv("DSGB10_WIDE_DENSE_RG")) : 87;
-  static const int wd_hi = getenv("DSGB10_WIDE_DENSE_RG_HI") ? atoi(getenv("DSGB10_WIDE_DENSE_RG_HI")) : 117; // 1|4|16|32|64 (32=skip wqb)
+  static const int wd_lo = getenv("DSGB10_WIDE_DENSE_RG") ? atoi(getenv("DSGB10_WIDE_DENSE_RG")) : 0;
+  static const int wd_hi = getenv("DSGB10_WIDE_DENSE_RG_HI") ? atoi(getenv("DSGB10_WIDE_DENSE_RG_HI")) : 0;
   if (R > 64) return 0;  // wide128: R=65..128 always runs Tensor Core gemm_fp8_p / moe_prefill
   if (exact_solo() && !g_xbody) return (R > 32) ? wd_hi : wd_lo;
   return v;
@@ -211,7 +211,7 @@ bool cert_reuse_hfin() {
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
   if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
-  return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
+  return on && (R <= kDecodeRows || wide_exact(R)) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
 // groups (the weights are read once per group): 1 wq_a + wkv and wq_b, 2 wo_a + wo_b, 4 the router gate, 8 the MoE,
@@ -635,6 +635,12 @@ size_t Model::Impl::code_head(int* raw_tiles) {
   if (!bound || head_coded) die("model: code_head before bind, or twice");
   if (!graphs.empty()) die("model: code_head after a step was captured");
   sync();
+  if (!cert.on && getenv("DSGB10_CERT") && atoi(getenv("DSGB10_CERT")) != 0) {
+    uint8_t* q = dalloc<uint8_t>((size_t)kVocabPart * kDim);
+    uint8_t* s = dalloc<uint8_t>((size_t)kVocabPart * kDim / 1024);
+    dspark::head_fp8(head, q, s, st);
+    cert_setup(head, q, s);
+  }
   size_t bytes = 0;
   int raw = 0;
   uint8_t* x = dsk::bf16x_encode(head, kVocabPart, kDim, &bytes, &raw, st);
@@ -1053,7 +1059,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const LayerW& w = lw[L];
   float* next_pm = pm[(L + 1) & 1];
   static const bool fuse_mix_ar = getenv("DSGB10_FUSE_MIX_AR") && atoi(getenv("DSGB10_FUSE_MIX_AR")) != 0;
-  const bool use_fuse_rs = (ar_fuse_rs() & 2) != 0 && wide_ar2() && R > kDecodeRows && R <= 28 &&
+  const bool use_fuse_rs = (ar_fuse_rs() & 2) != 0 && wide_ar2() && R > kDecodeRows && R <= kMaxRows &&
                            (size_t)R * kDim * 4 <= (size_t)(ch.cap & ~127u);
   const bool use_bulk_ar = wide_ar() && R >= ar_bulk_min(0);
   const bool use_fuse_mix =
@@ -1150,7 +1156,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
-      mc.decode_wide = (R <= 64);
+      mc.decode_wide = (R <= kMaxRows);
       mc.phases = 1 | 4;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
@@ -1158,7 +1164,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     } else {
       dsk::MoePCfg mc;
-      mc.decode_wide = (R <= 64);
+      mc.decode_wide = (R <= kMaxRows);
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     }
   } else {
@@ -2925,8 +2931,15 @@ void Model::Impl::forward_head(int R, bool use_cert, uint32_t flags, Sink* sink,
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
+  const bool lead = rank == 0 && sink;
+  const bool dumps = (flags & kFlagDump) && lead;
+  const bool use_cert = cert_cap || (R <= kCertRows && cert.on && head_coded && !dumps &&
+                                     !(flags & kFlagLogits) && !detail::g_xbody);
+  const float saved_delta = cert.delta_scale;
+  if (!cert_cap) cert.delta_scale = 0.f;  // Mode 0/1 self-certified; top_p<1 auto-runs all CTAs without needing h_fb
   forward_body(R, ctx, flags, sink, pos0);
-  forward_head(R, cert_cap, flags, sink, pos0);
+  forward_head(R, use_cert, flags, sink, pos0);
+  cert.delta_scale = saved_delta;
 }
 
 // ---- Model ----------------------------------------------------------------------------------------

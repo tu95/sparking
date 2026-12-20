@@ -210,6 +210,7 @@ struct BatchEntry {
 };
 constexpr uint32_t kCtlPause = 1u << 31;
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
+constexpr uint32_t kDecVerifyFirst = 1u << 8;  // kCmdDecode: sp.ss[0] already primed by preceding kCmdRows
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
@@ -270,8 +271,10 @@ extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
 struct BatchPrefillEntry {
   int32_t slot = 0;
   int32_t handle = -1;
-  int32_t n = 0;
+  int32_t pos0 = 0;     // 0: cold prompt; > 0: warm exact continuation from restart point q
+  int32_t n = 0;        // prompt end position (rows prefilled: n - pos0)
   int32_t snap_every = 0;
+  int32_t pe_snap = 0;  // > 0: take prompt-end window snapshot at pe_snap once final row runs
   model::Sampling sp{};
 };
 void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPrefillEntry>& e, Watchdog& wd,

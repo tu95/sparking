@@ -53,7 +53,7 @@ struct Spec {
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
   int* pstab = nullptr;  // device [kMaxSess][ops::kDrafts]: the passes' slot tables, by the entries on
   unsigned* mism = nullptr;  // device: --bgraph-check's count of words a pass's drafts differ from draft()'s
-  // Batched accept (DSGB10_BATCH_ACC): compacted accepted rows + 8/16-row chunk buffers
+  // Batched accept (DSGB10_BATCH_ACC): compacted accepted rows + 8/16/64/128-row chunk buffers [kMaxRows]
   int *ab_src = nullptr, *ab_pos = nullptr, *ab_slot = nullptr;
   int *ab_csrc = nullptr, *ab_cpos = nullptr, *ab_cslot = nullptr, *ab_meta = nullptr;
   // Early verified token publication (DSGB10_VERIFIED_PUBLISH): pinned [kOutSlots], stride 64B (16 u32s)

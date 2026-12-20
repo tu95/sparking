@@ -48,6 +48,12 @@ class Uring {
     if (syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, iov, n) < 0)
       die("io_uring register buffers: %s", strerror(errno));
   }
+  bool try_register_files(const int* fds, unsigned n) {
+    return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_FILES, fds, n) == 0;
+  }
+  bool try_register_buffers(const iovec* iov, unsigned n) {
+    return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, iov, n) == 0;
+  }
   // Upstream PR #37: restrict io-wq worker CPUs (IORING_REGISTER_IOWQ_AFF, Linux 5.14+). Returns -errno.
   int iowq_affinity(const cpu_set_t& set) {
     return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_IOWQ_AFF, &set, sizeof(set)) < 0 ? -errno : 0;
@@ -66,11 +72,13 @@ class Uring {
     std::memset(s, 0, sizeof(*s));
     return s;
   }
-  // A fixed-buffer, fixed-file read.
+  unsigned sq_queued() const { return local_tail_ - published_; }
+
+  // A fixed-buffer read (defaults to IOSQE_FIXED_FILE for registered file_index).
   void prep_read_fixed(io_uring_sqe* s, int file_index, void* buf, unsigned len, uint64_t off, unsigned buf_index,
-                       uint64_t user_data) {
+                       uint64_t user_data, uint8_t sqe_flags = IOSQE_FIXED_FILE) {
     s->opcode = IORING_OP_READ_FIXED;
-    s->flags = IOSQE_FIXED_FILE;
+    s->flags = sqe_flags;
     s->fd = file_index;
     s->addr = reinterpret_cast<uint64_t>(buf);
     s->len = len;
@@ -78,16 +86,32 @@ class Uring {
     s->buf_index = uint16_t(buf_index);
     s->user_data = user_data;
   }
-  void prep_read(io_uring_sqe* s, int fd, void* buf, unsigned len, uint64_t off, uint64_t user_data) {
+  // A fixed-buffer write (defaults to IOSQE_FIXED_FILE for registered file_index).
+  void prep_write_fixed(io_uring_sqe* s, int file_index, const void* buf, unsigned len, uint64_t off,
+                        unsigned buf_index, uint64_t user_data, uint8_t sqe_flags = IOSQE_FIXED_FILE) {
+    s->opcode = IORING_OP_WRITE_FIXED;
+    s->flags = sqe_flags;
+    s->fd = file_index;
+    s->addr = reinterpret_cast<uint64_t>(buf);
+    s->len = len;
+    s->off = off;
+    s->buf_index = uint16_t(buf_index);
+    s->user_data = user_data;
+  }
+  void prep_read(io_uring_sqe* s, int fd, void* buf, unsigned len, uint64_t off, uint64_t user_data,
+                 uint8_t sqe_flags = 0) {
     s->opcode = IORING_OP_READ;
+    s->flags = sqe_flags;
     s->fd = fd;
     s->addr = reinterpret_cast<uint64_t>(buf);
     s->len = len;
     s->off = off;
     s->user_data = user_data;
   }
-  void prep_write(io_uring_sqe* s, int fd, const void* buf, unsigned len, uint64_t off, uint64_t user_data) {
+  void prep_write(io_uring_sqe* s, int fd, const void* buf, unsigned len, uint64_t off, uint64_t user_data,
+                  uint8_t sqe_flags = 0) {
     s->opcode = IORING_OP_WRITE;
+    s->flags = sqe_flags;
     s->fd = fd;
     s->addr = reinterpret_cast<uint64_t>(buf);
     s->len = len;
@@ -98,7 +122,7 @@ class Uring {
   // Publishes the queued SQEs and enters the kernel to submit them, optionally waiting for
   // `wait_nr` completions. Returns the number submitted.
   int submit(unsigned wait_nr = 0) {
-    const unsigned n = local_tail_ - published_;
+    unsigned n = local_tail_ - published_;
     if (n) {
       __atomic_store_n(sq_tail_, local_tail_, __ATOMIC_RELEASE);
       published_ = local_tail_;
@@ -107,7 +131,10 @@ class Uring {
     for (;;) {
       const long r = syscall(__NR_io_uring_enter, fd_, n, wait_nr, wait_nr ? IORING_ENTER_GETEVENTS : 0, nullptr, 0);
       if (r >= 0) return int(r);
-      if (errno == EINTR) continue;
+      if (errno == EINTR) {
+        n = published_ - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+        continue;
+      }
       if (errno == EAGAIN || errno == EBUSY) return 0;  // completions pending; the caller reaps and retries
       die("io_uring_enter: %s", strerror(errno));
     }
