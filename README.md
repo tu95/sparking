@@ -2,96 +2,65 @@
 
 <img src="assets/banner.png" alt="sparking · DeepSeek V4.1 Flash on four DGX Spark nodes" width="100%">
 
-# sparking
+# sparking · Switchless inference on 4× DGX Spark
 
-Run **DeepSeek V4.1 Flash 1214** on four DGX Spark nodes linked in a switchless 200G ring.
+**DeepSeek V4.1 Flash 1214** runs on a direct 200G ring with no network switch.
 
-- Native FP8, MXFP4 and BF16 weights. No extra quantization or expert pruning.
-- 16 slots of up to 1M tokens each, with 512 GiB of NVMe KV cache.
-- One port for Claude Code, Codex CLI, OpenAI clients and the benchmark console.
+- **ConnectX-7 Hairpin** forwards two-hop traffic on the NIC, freeing the relay CPU.
+- **DSpark** drafts several tokens for the target model to verify in one pass.
+- **Mixed batching** fits short inputs into ongoing decode steps to reduce pauses.
+
+Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruning.
 
 [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [Benchmark data](assets/benchmarks.json)
 
 ## 1. Decode throughput
 
-On **20 Dec 2026**, the v0.2.1 console measured **461.5 tok/s** across 16 Python streams. Counting is a separate, highly repetitive task.
+<img src="assets/chart-decode-scaling.png" alt="Aggregate tok/s at 1, 2, 4, 8 and 16 streams for code, JSON, structured output, prose and reasoning" width="100%">
 
-<img src="assets/chart-decode-peak.png" alt="Throughput and average active streams for five workloads" width="100%">
+### Test settings
 
-<img src="assets/chart-decode-scaling.png" alt="Aggregate decode rate from 1 to 16 streams" width="100%">
+- In **API & Key**, select **Normal Max-Speed**. In **Decode Sweep**, choose **Empty** and disable **Flush cache before wave**.
+- Use 256 tokens per stream, temperature 0 and thinking off. For reasoning, use Prose with 400 tokens, temperature 1 and high thinking effort.
+- Test each level separately. Take the first complete run with no external traffic flagged. Decode excludes each stream’s first token.
 
-<details>
-<summary>Show 25 measurements and test settings</summary>
+### Per-stream throughput (tok/s)
 
-Choose **Normal Max-Speed** under **API & Key**. In **Decode Sweep**, set start context to **Empty** and uncheck **Flush cache before wave**. Test one level at a time.
+| Workload | 1× | 2× | 4× | 8× | 16× |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Code | 200.6 | 123.4 | 85.6 | 58.0 | 32.5 |
+| JSON | 167.2 | 111.8 | 99.0 | 75.9 | 58.3 |
+| Structured | 206.2 | 160.5 | 134.4 | 111.3 | 80.6 |
+| Prose | 103.4 | 75.5 | 59.7 | 40.1 | 31.2 |
+| Reasoning | 90.4 | 62.6 | 42.9 | 30.4 | 17.6 |
 
-- Code, Structured (counting), JSON and Prose use 256 tokens, temperature 0 and thinking off.
-- Reasoning uses Prose with 400 tokens, temperature 1 and thinking high.
+### Mean time to first token (ms)
 
-Each row shows the first complete run with no external traffic flagged. The rates exclude the first token per stream. TTFT is the mean time to first token.
+| Workload | 1× | 2× | 4× | 8× | 16× |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Code | 139.6 | 201.8 | 428.4 | 584.6 | 782.7 |
+| JSON | 151.7 | 224.3 | 424.1 | 507.8 | 655.6 |
+| Structured | 125.7 | 174.5 | 280.1 | 346.9 | 444.8 |
+| Prose | 140.2 | 205.3 | 320.9 | 400.8 | 519.3 |
+| Reasoning | 121.9 | 179.1 | 286.6 | 515.9 | 950.5 |
 
-**Python**
+### Average active streams
 
-| Streams | Total tok/s | Per stream | Avg. active | TTFT (ms) |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 | 200.6 | 200.6 | 1.0 | 139.6 |
-| 2 | 229.2 | 123.4 | 1.9 | 201.8 |
-| 4 | 324.9 | 85.6 | 3.8 | 428.4 |
-| 8 | 437.2 | 58.0 | 7.5 | 584.6 |
-| 16 | 461.5 | 32.5 | 14.2 | 782.7 |
+| Workload | 1× | 2× | 4× | 8× | 16× |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Code | 1.0 | 1.9 | 3.8 | 7.5 | 14.2 |
+| JSON | 1.0 | 1.9 | 3.9 | 7.7 | 15.5 |
+| Structured | 1.0 | 1.9 | 4.0 | 7.9 | 15.7 |
+| Prose | 1.0 | 1.9 | 3.9 | 7.7 | 15.1 |
+| Reasoning | 1.0 | 1.9 | 3.9 | 7.5 | 14.6 |
 
-**Counting**
-
-| Streams | Total tok/s | Per stream | Avg. active | TTFT (ms) |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 | 206.2 | 206.2 | 1.0 | 125.7 |
-| 2 | 307.7 | 160.5 | 1.9 | 174.5 |
-| 4 | 532.8 | 134.4 | 4.0 | 280.1 |
-| 8 | 882.6 | 111.3 | 7.9 | 346.9 |
-| 16 | 1,263.8 | 80.6 | 15.7 | 444.8 |
-
-**JSON**
-
-| Streams | Total tok/s | Per stream | Avg. active | TTFT (ms) |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 | 167.2 | 167.2 | 1.0 | 151.7 |
-| 2 | 212.9 | 111.8 | 1.9 | 224.3 |
-| 4 | 384.5 | 99.0 | 3.9 | 424.1 |
-| 8 | 583.9 | 75.9 | 7.7 | 507.8 |
-| 16 | 901.6 | 58.3 | 15.5 | 655.6 |
-
-**Prose**
-
-| Streams | Total tok/s | Per stream | Avg. active | TTFT (ms) |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 | 103.4 | 103.4 | 1.0 | 140.2 |
-| 2 | 146.4 | 75.5 | 1.9 | 205.3 |
-| 4 | 231.6 | 59.7 | 3.9 | 320.9 |
-| 8 | 309.5 | 40.1 | 7.7 | 400.8 |
-| 16 | 472.6 | 31.2 | 15.1 | 519.3 |
-
-**Reasoning**
-
-| Streams | Total tok/s | Per stream | Avg. active | TTFT (ms) |
-| :--- | ---: | ---: | ---: | ---: |
-| 1 | 90.4 | 90.4 | 1.0 | 121.9 |
-| 2 | 121.1 | 62.6 | 1.9 | 179.1 |
-| 4 | 166.9 | 42.9 | 3.9 | 286.6 |
-| 8 | 226.9 | 30.4 | 7.5 | 515.9 |
-| 16 | 255.5 | 17.6 | 14.6 | 950.5 |
-
-The v0.2.0 peaks of 597.0 tok/s for Python and 1,304.2 tok/s for counting are [historical results](CHANGES.md).
-
-</details>
+Streams can start and finish at different times. This reduces average concurrency. See [the measurements](assets/benchmarks.json) and [historical peaks](CHANGES.md).
 
 ## 2. Cold prefill
 
 The archived v0.2.1 run processed **983,059 tokens in 60.70 s** at the 960K preset.
 
 <img src="assets/chart-prefill-1m.png" alt="Cold prefill rate and TTFT at nine prompt sizes" width="100%">
-
-<details>
-<summary>Show prompt counts, TTFT and rates</summary>
 
 | Preset | Input tokens | TTFT (s) | tok/s |
 | :--- | ---: | ---: | ---: |
@@ -107,16 +76,11 @@ The archived v0.2.1 run processed **983,059 tokens in 60.70 s** at the 960K pres
 
 Each point starts with an empty cache. Throughput uses unrounded TTFT. Run this test on an idle cluster because it clears the shared cache.
 
-</details>
-
 ## 3. Multi-turn agents
 
-The v0.2.1 archive covers four simulated turns per agent. With 16 agents on `/v1/messages`, output reached **261.8 tok/s** and median follow-up TTFT was **675 ms**.
+In the v0.2.1 simulation, 16 agents generated **261.8 tok/s** with a median follow-up TTFT of **675 ms** on `/v1/messages`.
 
 <img src="assets/chart-claude-pd.png" alt="First and follow-up turn latency, plus output throughput" width="100%">
-
-<details>
-<summary>Show both APIs and scheduling policies</summary>
 
 Messages uses `/v1/messages`. Chat uses `/v1/chat/completions`. We divide generated tokens by elapsed time across four turns, including simulated tool waits. Follow-up TTFT covers turns 2–4.
 
@@ -132,18 +96,15 @@ Messages uses `/v1/messages`. Chat uses `/v1/chat/completions`. We divide genera
 
 The two 16-agent Chat runs generated different totals (10,192 and 9,387 tokens). Compare latency and throughput separately.
 
-</details>
-
 ## 4. Get started
 
-1. [Configure the four hosts](DEPLOY_AGENT.md). Reserve 128 GiB per host for the KV cache.
+1. [Configure 16 × 1M slots](DEPLOY_AGENT.md) and reserve 128 GiB per node for the 512 GiB KV cache.
 2. Open `http://<rank0-ip>:8000/` for monitoring and benchmarks.
 3. [Connect your client](docs/GUIDE.md#4-coding-agent--sdk-integration-guide) using the model ID from `/v1/models`.
 
 Use `/v1/messages` for Claude Code, `/v1/responses` for Codex CLI and `/v1/chat/completions` for Chat clients.
 
-<details>
-<summary>Copy a deployment prompt for your agent</summary>
+### Deployment prompt
 
 ```text
 Follow https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
@@ -153,16 +114,11 @@ Configure 16 × 1M slots and a 128 GiB NVMe cache per node.
 Test the API and report health and endpoints. Keep keys private.
 ```
 
-</details>
-
 ## 5. Hardware and verification
 
 The 200G ring carried **196.0 Gb/s**. Per-node DRAM tests reached **255–270 GB/s** (93.9–99.4% of 271.5 GB/s).
 
 [Reproduce the tests](docs/GUIDE.md#benchmark-records) · [Chart data](assets/numbers.json) · [Release notes](CHANGES.md)
-
-<details>
-<summary>Quality checks and other benchmarks</summary>
 
 | Test | Result |
 | :--- | ---: |
@@ -176,14 +132,9 @@ The 200G ring carried **196.0 Gb/s**. Per-node DRAM tests reached **255–270 GB
 
 These are archived checks. The console measures throughput and latency. Accuracy requires separate grading.
 
-</details>
-
 ## 6. License & Acknowledgements
 
 [MIT](LICENSE) · [Third-party notices](NOTICE) · Thanks to everyone whose work made sparking possible.
-
-<details>
-<summary>Projects, authors and research</summary>
 
 - **Engine** · [dsgx10 (Andy Shu)](https://github.com/blaesus/dsgx10) · [pico-dgx-ds4 (Patrick Moorhead)](https://github.com/Picom-code/pico-dgx-ds4)
 - **Networking & verification** · [Bonelli Systems](https://github.com/bonellisystems/DeepSeek-V4.1-1214-Flash-Pico-4x-DGX-Spark) · christopherowen/ring4
@@ -193,5 +144,3 @@ These are archived checks. The console measures throughput and latency. Accuracy
 - **Server** · [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · Tokio · Axum · Serde
 - **Workloads** · [MiaAI-Lab / sparkDash](https://github.com/MiaAI-Lab) · [badlogic/pi-mono](https://github.com/badlogic/pi-mono)
 - **Research** · DFlash · DSpark · DDTree · Sarathi-Serve (Agrawal et al., OSDI 2024)
-
-</details>

@@ -12,15 +12,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 FONT = "/System/Library/Fonts/Menlo.ttc"
 ZH = False
-WORKLOAD_ZH = {
-    "Structured": "结构化输出",
-    "JSON Stream": "JSON 数据流",
-    "Code (Python)": "代码生成（Python）",
-    "Code": "代码生成",
-    "Prose": "散文生成",
-    "Thinking (T=1)": "推理模式（T=1）",
-    "Thinking": "推理模式",
-}
 S = 2   # Output Retina scale (1840px wide for 920px logical width)
 SS = 4  # Supersampling scale for anti-aliased vector curves
 LW = 920
@@ -170,53 +161,61 @@ def render_decode_peak(cfg, out):
 
 
 def render_decode_scaling(cfg, out):
+    """One row per workload. Keep every value aligned to its concurrency column."""
     k = SS
-    concs = cfg["concurrencies"]
-    series = sorted(cfg["series"], key=lambda s: s["vals"][-1], reverse=True)
-    height = max(500, 184 + 46 * len(series))
-    im, d = panel(height, tr("Decode throughput by concurrency", "不同并发路数的解码吞吐量"),
-                  tr(cfg.get("sub", "Aggregate tok/s  ·  Speedup from 1 to 16 streams"),
-                     cfg.get("sub_zh", "总吞吐量（tok/s）  ·  倍数为 16 路与单路的速度比")))
-    px0, py0, px1, py1 = 88 * k, 118 * k, 654 * k, (height - 78) * k
-    ymax, step = axis_limit([v for s in series for v in s["vals"]])
-    xs = [px0 + (px1 - px0) * i / (len(concs) - 1) for i in range(len(concs))]
+    levels = cfg["concurrencies"]
+    series = cfg["series"]
+    left, right = 30, LW - 30
+    first, top, head_h, row_h = 228, 87, 46, 60
+    col = (right - first) / len(levels)
+    end = top + head_h + row_h * len(series)
+    height = end + 58
+    im = Image.new("RGB", (LW * k, height * k), BG)
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((10*k, 10*k, (LW-10)*k, (height-10)*k),
+                        radius=14*k, fill=CARD_BG, outline=FRAME, width=k)
 
-    def y_of(val):
-        return py1 - (py1 - py0) * (val / ymax)
+    def label(x, y, text, size, color, bold=False, align="left"):
+        face = fm(size, bold, k, text)
+        x0, y0, x1, y1 = d.textbbox((0, 0), text, font=face)
+        dx = {"left": x0, "center": (x0+x1)/2, "right": x1}[align]
+        d.text((x*k-dx, y*k-(y0+y1)/2), text, font=face, fill=color)
 
-    for i in range(round(ymax / step) + 1):
-        yy = y_of(i * step)
-        d.line([px0, yy, px1, yy], fill=GRID if i else FRAME, width=k)
-        rtext(d, px0 - 12 * k, yy - 8 * k, f"{i * step:,.0f}", fm(12, False, k), GRAY)
+    def band(x0, y0, x1, y1, fill):
+        d.rectangle((x0*k, y0*k, x1*k, y1*k), fill=fill)
 
-    for x, c in zip(xs, concs):
-        d.line([x, py0, x, py1], fill=GRID, width=k)
-        center(d, py1 + 12 * k, f"{c}x", fm(13.5, True, k), WHITE, x * 2)
-    axis = tr("Requested streams", "设定并发路数")
-    center(d, py1 + 40 * k, axis, fm(12, False, k, axis), GRAY, px0 + px1)
+    draw_bolt(d, 48*k, 48*k, 30*k)
+    label(72, 48, tr("Decode throughput", "并发解码速度"), 24, WHITE, True)
+    label(right-10, 48, tr("Aggregate tok/s", "总吞吐量  ·  tok/s"), 16, GOLD, True, "right")
+    band(left, top, right, top+head_h, (29, 33, 42))
+    label(left+18, top+head_h/2, tr("Workload", "测试场景"), 15, LIGHT, True)
+    for j, c in enumerate(levels):
+        x = first + (j+1)*col - 20
+        if j == len(levels)-1:
+            band(first+j*col, top, right, top+head_h, (61, 43, 19))
+        header = tr(f"{c} stream" if c == 1 else f"{c} streams", f"{c} 路")
+        label(x, top+head_h/2, header, 14.5, GOLD if j == len(levels)-1 else LIGHT, True, "right")
 
-    # Sort by measured throughput, reserve space for the remaining labels and
-    # clamp the last entry to the plot. This also handles tied endpoints.
-    prev = py0 - 46 * k
-    for i, s in enumerate(series):
-        col = tuple(s["color"])
-        pts = [(x, y_of(v)) for x, v in zip(xs, s["vals"], strict=True)]
-        d.line(pts, fill=col, width=4 * k, joint="curve")
-        for x, y in pts:
-            r = 5 * k
-            d.ellipse([x - r, y - r, x + r, y + r], fill=col, outline=BG, width=k)
-        bottom = py1 - (len(series) - i - 1) * 46 * k
-        yy = min(bottom, max(prev + 46 * k, pts[-1][1]))
-        prev = yy
-        v0, v1 = s["vals"][0], s["vals"][-1]
-        name = tr(s["name"], s.get("name_zh", WORKLOAD_ZH.get(s["name"], s["name"])))
-        label = name + (f"  {v1 / v0:.2f}x" if v0 else "")
-        values = f"{concs[0]}x {v0:,.1f}  →  {concs[-1]}x {v1:,.1f}"
-        d.line([px1 + 7 * k, pts[-1][1], px1 + 27 * k, yy], fill=col, width=2 * k)
-        left = px1 + 34 * k
-        d.text((left, yy - 17 * k), label, font=fit(label, 200 * k, 13.5, True), fill=col)
-        d.text((left, yy + k), values, font=fit(values, 200 * k, 12), fill=LIGHT)
-    im.resize((W, height * S), Image.Resampling.LANCZOS).save(out)
+    for i, row in enumerate(series):
+        y = top + head_h + i*row_h
+        mid = y + row_h/2
+        band(left, y, right, y+row_h, (19, 22, 29) if i%2 else (15, 17, 23))
+        band(right-col, y, right, y+row_h, (40, 32, 23) if i%2 else (34, 27, 20))
+        band(left, y+row_h-0.6, right, y+row_h, (39, 42, 51))
+        color = tuple(row["color"])
+        d.rounded_rectangle(((left+13)*k, (mid-15)*k, (left+17)*k, (mid+15)*k),
+                            radius=2*k, fill=color)
+        label(left+30, mid-9, tr(row["name"], row["name_zh"]), 17, WHITE, True)
+        label(left+30, mid+12, tr(row["task"], row["task_zh"]), 12, GRAY)
+        for j, (_, rate) in enumerate(zip(levels, row["vals"], strict=True)):
+            last = j == len(levels)-1
+            label(first+(j+1)*col-20, mid, f"{rate:,.1f}", 20,
+                  (255, 189, 83) if last else WHITE, last, "right")
+
+    label(left+10, end+22, tr("256 tokens per stream  ·  400 for reasoning",
+                            "每路生成 256 个 token，思考模式为 400 个"), 12, GRAY)
+    label(right-10, end+22, cfg["version"] + "  ·  " + cfg["date"], 12, GRAY, False, "right")
+    im.resize((W, height*S), Image.Resampling.LANCZOS).save(out)
 
 
 def render_prefill_1m(cfg, out):

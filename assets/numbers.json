@@ -68,40 +68,10 @@
     ],
     "series": [
       {
-        "name": "Counting",
-        "name_zh": "连续计数",
-        "color": [
-          245,
-          158,
-          11
-        ],
-        "vals": [
-          206.2,
-          307.7,
-          532.8,
-          882.6,
-          1263.8
-        ]
-      },
-      {
-        "name": "JSON",
-        "name_zh": "JSON 生成",
-        "color": [
-          56,
-          189,
-          248
-        ],
-        "vals": [
-          167.2,
-          212.9,
-          384.5,
-          583.9,
-          901.6
-        ]
-      },
-      {
-        "name": "Python",
-        "name_zh": "Python 代码",
+        "name": "Code",
+        "name_zh": "代码",
+        "task": "Python functions",
+        "task_zh": "Python 函数",
         "color": [
           34,
           197,
@@ -116,8 +86,46 @@
         ]
       },
       {
+        "name": "JSON",
+        "name_zh": "JSON",
+        "task": "GPU metrics",
+        "task_zh": "GPU 指标数组",
+        "color": [
+          56,
+          189,
+          248
+        ],
+        "vals": [
+          167.2,
+          212.9,
+          384.5,
+          583.9,
+          901.6
+        ]
+      },
+      {
+        "name": "Structured",
+        "name_zh": "结构化输出",
+        "task": "Count 1–200",
+        "task_zh": "连续计数 1–200",
+        "color": [
+          245,
+          158,
+          11
+        ],
+        "vals": [
+          206.2,
+          307.7,
+          532.8,
+          882.6,
+          1263.8
+        ]
+      },
+      {
         "name": "Prose",
         "name_zh": "散文",
+        "task": "Hash maps",
+        "task_zh": "哈希表讲解",
         "color": [
           192,
           132,
@@ -134,6 +142,8 @@
       {
         "name": "Reasoning",
         "name_zh": "思考模式",
+        "task": "Prose · High",
+        "task_zh": "散文 · 高强度思考",
         "color": [
           251,
           113,
@@ -147,7 +157,9 @@
           255.5
         ]
       }
-    ]
+    ],
+    "version": "v0.2.1",
+    "date": "2026-12-20"
   },
   "prefill_1m": {
     "labels": [
