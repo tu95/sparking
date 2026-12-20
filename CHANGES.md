@@ -6,6 +6,10 @@ Pure C++20 / CUDA 13.5 (`sm_121a`) native inference engine, Rust HTTP/SSE tokeni
 
 ---
 
+## Unreleased
+
+- The console and monitor follow browser language preferences until you select a language. Both pages remember that choice.
+
 ## v0.2.1 (2026-12-20) — Claude Code & Multi-Agent Dynamic Mixed `P+D` Saturation · Honest `:8000` Benchmark Statistics · Zero-Penalty Hot Draft Continuation (`given_verify_mask`) · `[0..16K]` Permanent Subagent Prefix Snapshots · 1-Pass `wide16_512` `ced_replay` (`72 ms`) · Zero-Restart Live-Tunable P/D Policy
 
 Full-precision non-PD-disaggregated Claude Code (`/v1/messages`) & multi-turn agent scheduling/kernel saturation release on the switchless 4× NVIDIA DGX Spark (`GB10`, `sm_121a`) cluster, preserving **100% full-precision target execution (`ENABLE_OEA=0`, `RELAX=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`, `DSGB10_PF_IDX_PRUNE=0`, 0 target quantization, 0 expert pruning)**.

@@ -6,10 +6,9 @@
    app/monitor scripts, so BTI18N is ready when they start. This file
    selects the locale and builds BTI18N from its dictionary.
 
-   The locale is the one stored in localStorage under sparking-lang,
-   defaulting to English ('en') until explicitly changed by the user.
-   The <select id="lang"> in the page header stores the choice and
-   reloads the page.
+   Only an explicit choice in <select id="lang"> is saved. Otherwise
+   follow the browser's preferred languages on every load, falling back
+   to English when no dictionary matches.
 
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
@@ -22,9 +21,26 @@
 (function () {
   var locales = window.SPARKING_LOCALES || {};
   var tags = { en: 'en-US', zh: 'zh-CN', es: 'es-ES', ru: 'ru-RU' };
-  var stored = localStorage.getItem('sparking-lang');
   var hasOwn = Object.prototype.hasOwnProperty;
-  var lang = (stored && hasOwn.call(locales, stored)) ? stored : (hasOwn.call(locales, 'en') ? 'en' : 'zh');
+
+  function preferredLanguage() {
+    try {
+      var stored = localStorage.getItem('sparking-lang');
+      if (stored && hasOwn.call(locales, stored)) return stored;
+    } catch (_) { /* Storage can be blocked by browser privacy settings. */ }
+
+    var preferred = Array.from(navigator.languages || []);
+    preferred.push(navigator.language);
+    for (var tag of preferred) {
+      if (typeof tag !== 'string') continue;
+      // The bundled dictionaries use base language codes (e.g. zh-Hant-TW → zh).
+      var code = tag.toLowerCase().split(/[-_]/, 1)[0];
+      if (hasOwn.call(locales, code)) return code;
+    }
+    return hasOwn.call(locales, 'en') ? 'en' : Object.keys(locales)[0] || 'en';
+  }
+
+  var lang = preferredLanguage();
   var dict = locales[lang];
 
   window.BTI18N = {
@@ -64,13 +80,24 @@
     if (select) {
       select.value = lang;
       select.addEventListener('change', function () {
-        localStorage.setItem('sparking-lang', select.value);
+        try {
+          localStorage.setItem('sparking-lang', select.value);
+        } catch (_) {
+          select.value = lang;
+          return;
+        }
         location.reload();
       });
     }
   }
 
   document.documentElement.lang = lang;
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applyStatic);
-  else applyStatic();
+  if (document.readyState === 'loading') {
+    // Translate the parsed markup before deferred scripts run or English labels flash.
+    if (lang !== 'en') document.documentElement.style.visibility = 'hidden';
+    document.addEventListener('readystatechange', function () {
+      try { applyStatic(); }
+      finally { if (lang !== 'en') document.documentElement.style.visibility = ''; }
+    }, { once: true });
+  } else applyStatic();
 })();

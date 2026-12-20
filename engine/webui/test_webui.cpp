@@ -494,7 +494,7 @@ void test_embedded_gateway_csrf_and_key_rotation() {
     httplib::Client cli("127.0.0.1", port);
     cli.set_read_timeout(10, 0);
 
-    // 1. Embedded static assets work with zero external web/ directory (English default + lowercase sparking + zero external repo leaks)
+    // 1. Embedded static assets work with zero external web/ directory (English fallback + lowercase sparking + zero external repo leaks)
     auto has_mixed_case_brand = [](const std::string& s) {
         const std::string needle = "sparking";
         for (size_t i = 0; i + needle.size() <= s.size(); ++i) {
@@ -517,7 +517,12 @@ void test_embedded_gateway_csrf_and_key_rotation() {
               r_home->body.find("<html lang=\"en\"") != std::string::npos &&
               !has_mixed_case_brand(r_home->body) &&
               r_home->body.find("about_sparking") != std::string::npos,
-          "GET / serves English-default lowercase sparking index.html without web_dir");
+          "GET / serves lowercase sparking with an English HTML fallback without web_dir");
+    auto r_i18n = cli.Get("/web/i18n.js");
+    CHECK(r_i18n && r_i18n->status == 200 &&
+              r_i18n->body.find("navigator.languages") != std::string::npos &&
+              r_i18n->body.find("sparking-lang") != std::string::npos,
+          "GET /web/i18n.js embeds browser language detection and saved preferences");
     auto r_svg = cli.Get("/web/mark.svg");
     CHECK(r_svg && r_svg->status == 200 && r_svg->body.find("<svg") != std::string::npos,
           "GET /web/mark.svg serves embedded lightning icon");

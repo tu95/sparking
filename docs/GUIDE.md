@@ -15,7 +15,7 @@ Clients & Coding Agents (Claude Code / Codex CLI / Cursor / OpenAI SDK / Browser
                                    ▼
  ┌─────────────────────────────────────────────────────────────────────────┐
  │ dsgb10_webui / sparking_webui (Pure C++20, ~14 MiB RAM, Embedded WebUI) │
- │  • English-default single-page console (4-node GPU temps/power/VRAM)    │
+ │  • Browser-localized console (4-node GPU temps/power/VRAM)              │
  │  • Honest server-side concurrent /api/bench & /api/monitor inspector    │
  │  • Zero-restart API key (/api/admin/api-key) & P/D policy hot-switch    │
  └─────────────────────────────────┬───────────────────────────────────────┘
@@ -97,7 +97,7 @@ done
 
 ## 3. Unified `:8000` Console, Honest Benchmark Runner & Live P/D Tuning
 
-Open `http://<rank0-ip>:8000/` in any browser. The interface defaults to **English** (with instant language switching to `中文 / Español / Русский` in the top-right header) and displays **`sparking`** across all views.
+Open `http://<rank0-ip>:8000/` in a browser. The console and monitor use the first supported language in your browser preferences (English, 简体中文, Español or Русский). If none matches, they use English. A language you select in the top right takes priority on future visits.
 
 ### 3.1 Real-Time Telemetry Views
 - **Requests & Slots**: Live active/idle state across all `16 × 1M` slots, prefix-cache hit ratios, speculative draft acceptance rates, and cumulative token/time totals (`Totals -> Average Decode` divides exact post-TTFT decoded tokens by active decode duration; 1-token prefill probes report `-` rather than synthetic decode rates).

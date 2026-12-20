@@ -109,7 +109,7 @@ def main():
     global MODEL
     print(f"=== Testing sparking Unified Single-Port (:8000) Console & Agent Gateway at {BASE} ===", flush=True)
 
-    # 1. Static Single-Page Pure C++20 sparking Web UI (English Default + Lowercase sparking + Zero External Leaks)
+    # 1. Static Single-Page Pure C++20 sparking Web UI (Browser Language + Lowercase sparking + Zero External Leaks)
     def t_web_static():
         import re
         def assert_no_mixed_brand(blob: bytes, where: str):
@@ -124,7 +124,7 @@ def main():
         assert "content-security-policy" in lh, f"missing CSP: {lh}"
         assert lh.get("x-frame-options", "").upper() in ("DENY", "SAMEORIGIN"), lh
         assert lh.get("x-content-type-options", "").lower() == "nosniff", lh
-        assert b'<html lang="en"' in raw_home, "default HTML lang must be English ('en')"
+        assert b'<html lang="en"' in raw_home, "HTML fallback language must be English ('en')"
         assert b"<title>sparking</title>" in raw_home, "HTML <title> must be lowercase 'sparking'"
         assert b'<span class="wordmark">sparking</span>' in raw_home, "wordmark must be lowercase 'sparking'"
         assert_no_mixed_brand(raw_home, "/")
@@ -145,11 +145,15 @@ def main():
             st, _, raw = http_req("GET", p, auth=False)
             assert st == 200, f"{p} -> HTTP {st}"
             assert needle in raw, f"{p} missing {needle!r}"
+            if p == "/web/i18n.js":
+                assert b"navigator.languages" in raw, "missing browser language detection"
+            if p == "/web/i18n.js":
+                assert b"navigator.languages" in raw, "Missing browser language detection"
             if not p.endswith(".woff2"):
                 assert_no_mixed_brand(raw, p)
-        return "lang=en + lowercase 'sparking' + CSP/XFO/nosniff + 0 external/mixed-case tokens"
+        return "browser language detection + English fallback + lowercase 'sparking' + CSP/XFO/nosniff + 0 external/mixed-case tokens"
 
-    check("1. sparking English-default lowercase Web UI & security headers", t_web_static)
+    check("1. sparking browser-localized lowercase Web UI & security headers", t_web_static)
 
     # 2. Pre-Release Security Probes (Path Traversal, CSRF, Cross-Origin, Admin Guard)
     def t_security_probes():
