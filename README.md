@@ -14,6 +14,18 @@ Native FP8, MXFP4 and BF16 weights. No extra target quantization or expert pruni
 
 [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [Benchmark data](assets/benchmarks.json)
 
+## Accuracy vs. the official DeepSeek API
+
+On 2026-12-21, we ran the same 694 prompts once each on sparking v0.2.1 (CED, wide batching and DSpark enabled) and the [official DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) (`deepseek-flash`). Both used temperature 0 with thinking disabled.
+
+| Test | sparking v0.2.1 | DeepSeek API |
+| :--- | ---: | ---: |
+| HumanEval | 157/164 (95.73%) | 156/164 (95.12%) |
+| MATH-500 | 476/500 (95.20%) | 478/500 (95.60%) |
+| Sentence retrieval at 32K and 128K | 30/30 | 30/30 |
+
+The same equivalence check added three correct math answers on each side. All 30 retrieved sentences matched verbatim. The retrieval test did not assess multi-step reasoning over long documents.
+
 ## 1. Decode throughput
 
 <img src="assets/chart-decode-scaling.png" alt="Aggregate tok/s at 1, 2, 4, 8 and 16 streams for code, JSON, structured output and prose" width="100%">

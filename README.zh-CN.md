@@ -14,6 +14,18 @@
 
 [部署步骤](DEPLOY_AGENT.md) · [使用指南](docs/GUIDE.md) · [下载 v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [测速数据](assets/benchmarks.json)
 
+## 与 DeepSeek 官方 API 的准确率对比
+
+2026 年 12 月 21 日，sparking v0.2.1 高速版（开启 CED、宽批解码和 DSpark）与 [DeepSeek 官方 API](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)（`deepseek-flash`）使用相同的 694 道题，每题各答一次。双方温度均为 0，关闭思考模式。
+
+| 测试 | sparking v0.2.1 高速版 | DeepSeek 官方 API |
+| :--- | ---: | ---: |
+| HumanEval | 157/164 (95.73%) | 156/164 (95.12%) |
+| MATH-500 | 476/500 (95.20%) | 478/500 (95.60%) |
+| 32K 和 128K 长文找句 | 30/30 | 30/30 |
+
+数学题按同一规则复核等价答案，双方各加 3 题。长文找句的 30 条输出逐字一致，这项测试未覆盖跨段推理。
+
 ## 1. 并发解码
 
 <img src="assets/zh/chart-decode-scaling.png" alt="代码、JSON、结构化输出和散文在 1、2、4、8、16 路并发下的总吞吐量" width="100%">
