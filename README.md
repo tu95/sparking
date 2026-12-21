@@ -1,5 +1,14 @@
 **English** · [简体中文](README.zh-CN.md)
 
+<a id="agent-deploy"></a>
+
+**Deploy with an agent** · Paste this into an agent with shell access to rank 0 and SSH access to the other three nodes.
+
+```bash
+# Deploy sparking v0.2.1 on all four nodes using the guide below. Verify the API and keep keys private.
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
+```
+
 <img src="assets/banner.png" alt="sparking · DeepSeek V4.1 Flash on four DGX Spark nodes" width="100%">
 
 # sparking · Switchless inference on 4× DGX Spark
@@ -113,15 +122,7 @@ The two 16-agent Chat runs generated different totals (10,192 and 9,387 tokens).
 
 Use `/v1/messages` for Claude Code, `/v1/responses` for Codex CLI and `/v1/chat/completions` for Chat clients.
 
-### Deployment prompt
-
-```text
-Follow https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
-to deploy sparking v0.2.1 on four DGX Spark nodes.
-Verify the release checksum and 200G ring before startup.
-Configure 16 × 1M slots and a 128 GiB NVMe cache per node.
-Test the API and report health and endpoints. Keep keys private.
-```
+[Agent deployment command](#agent-deploy) · [Full deployment guide](DEPLOY_AGENT.md)
 
 ## 5. Hardware and verification
 

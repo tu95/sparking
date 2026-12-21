@@ -1,5 +1,14 @@
 [English](README.md) · **简体中文**
 
+<a id="agent-deploy"></a>
+
+**交给 Agent 部署** · 把下面这段发给能在主节点（Rank 0）执行命令、能通过 SSH 连接其余三台机器的 Agent。
+
+```bash
+# 请执行下面的命令，按返回的指南在四台机器上部署 sparking v0.2.1，验证 API 并报告访问入口，不要输出密钥。
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
+```
+
 <img src="assets/zh/banner.png" alt="sparking · 四台 DGX Spark 运行 DeepSeek V4.1 Flash" width="100%">
 
 # sparking · 四台 DGX Spark，无需交换机
@@ -113,15 +122,7 @@ Messages 调用 `/v1/messages`，Chat 调用 `/v1/chat/completions`。生成速�
 
 Claude Code 使用 `/v1/messages`，Codex CLI 使用 `/v1/responses`，聊天客户端使用 `/v1/chat/completions`。
 
-### 给智能体的部署指令
-
-```text
-请按 https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
-在四台 DGX Spark 上部署 sparking v0.2.1。
-先核对发行包校验值和 200G 环网。
-配置 16 × 1M 槽位，每台预留 128 GiB NVMe 缓存。
-测试 API 并报告健康状态和访问入口，不要输出密钥。
-```
+[复制 Agent 部署命令](#agent-deploy) · [完整部署指南](DEPLOY_AGENT.md)
 
 ## 5. 硬件与验证
 
