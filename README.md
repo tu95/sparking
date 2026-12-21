@@ -6,7 +6,7 @@
 
 ```bash
 # Deploy sparking v0.2.1 on all four nodes using the guide below. Verify the API and keep keys private.
-curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c0f9343c445007932a35f9a8cb15ab/DEPLOY_AGENT.md
 ```
 
 <img src="assets/banner.png" alt="sparking · DeepSeek V4.1 Flash on four DGX Spark nodes" width="100%">

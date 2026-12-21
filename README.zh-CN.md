@@ -6,7 +6,7 @@
 
 ```bash
 # 请执行下面的命令，按返回的指南在四台机器上部署 sparking v0.2.1，验证 API 并报告访问入口，不要输出密钥。
-curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/main/DEPLOY_AGENT.md
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c0f9343c445007932a35f9a8cb15ab/DEPLOY_AGENT.md
 ```
 
 <img src="assets/zh/banner.png" alt="sparking · 四台 DGX Spark 运行 DeepSeek V4.1 Flash" width="100%">
