@@ -2677,7 +2677,7 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
 
 cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   Spec& sp = *spec;
-  const auto it = sp.graphs.find(ctx);
+  const auto it = sp.graphs.find(graph_key(ctx));
   if (it != sp.graphs.end()) return it->second;
   const clock_t t0 = clock();
   size_t free0 = 0, free1 = 0, total = 0;
@@ -2942,7 +2942,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaGraphDestroy(g));
   CUDA_CHECK(cudaGraphUpload(e, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
-  sp.graphs.emplace(ctx, e);
+  sp.graphs.emplace(graph_key(ctx), e);
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   if (rank == 0 && !sp.quiet)
     std::printf("spec: the step graph of context %d (%zu nodes in its bodies) in %.2f s (CPU), %.1f MiB of device "
@@ -2973,7 +2973,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const bool copyt = (sp.copy && (!two || cg || shared_copy)) || (!cg && multi_acc);  // this graph holds the copy tail
   const bool pld_batch = spec_pld_batch_on() && sp.pld_hist && sp.pld_btok && sp.pld_bsurv;
   auto& gmap = cg ? sp.cgraphs : sp.bgraphs;
-  const auto it = gmap.find(ctx);
+  const auto it = gmap.find(graph_key(ctx));
   if (it != gmap.end()) return it->second;
   if (sp.bents < 2) die("model: a batch spec step needs Options::slots > 1");
   const clock_t t0 = clock();
@@ -3400,7 +3400,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   CUDA_CHECK(cudaGraphDestroy(g));
   CUDA_CHECK(cudaGraphUpload(e, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
-  gmap.emplace(ctx, e);
+  gmap.emplace(graph_key(ctx), e);
   if (cg) sp.cnodes = nodes;
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   if (rank == 0 && !sp.quiet)
@@ -3726,6 +3726,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
+  select_glp(in, b.sp, b.n);
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = R;
   in.nsess = b.n;
@@ -3775,6 +3776,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
       break;
     }
   for (int r = 0; r < kMaxRows; ++r) in.tokens[r] = 0, in.pos[r] = 0, in.slot[r] = slot0, in.sess[r] = 0;  // the device's
+  select_glp(in, b.sp, b.n);
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = 1;  // the device's
   in.nsess = b.n;
@@ -3867,7 +3869,15 @@ unsigned Model::spec_batch_mismatches() const {
 }
 uint64_t Model::launch_spec_batch(const SpecBatch& b) { return d_->launch_spec_batch(b); }
 uint64_t Model::launch_verify_batch(const SpecBatch& b) { return d_->launch_verify_batch(b); }
-void Model::spec_graphs() { d_->spec_graphs(); }
+void Model::spec_graphs() {
+  d_->glp_active = false;
+  d_->spec_graphs();
+  if (d_->glp.loaded) {
+    d_->glp_active = true;
+    d_->spec_graphs();
+    d_->glp_active = false;
+  }
+}
 float Model::gpu_ms(uint64_t n) const {
   if (n >= d_->n_steps || n + ops::kOutSlots < d_->n_steps) die("model: gpu_ms of step %llu", (unsigned long long)n);
   const int slot = (int)(n % ops::kOutSlots);

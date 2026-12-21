@@ -455,6 +455,10 @@ void Model::Impl::boundary_p(int M, const bf16* sub, const bf16* res, const floa
   if (M <= 0) return;
   Prefill& p = *pf;
   const size_t ro = (size_t)row_off;
+  if (nh == 1 && sub && glp_active && glp.has_layer(nL)) {
+    if (sub != p.sub) die("unexpected projected prefill buffer");
+    glp_project_1copy(p.sub + ro * kDim, M, glp.dir(nL), glp.alpha, nullptr, st);
+  }
   dsk::HcBoundary b;
   b.sub = sub ? U(sub + ro * kDim) : nullptr;
   b.res = U(res + ro * kHcDim);
@@ -1231,7 +1235,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       };
       static const bool pf_graph = !std::getenv("DSGB10_PF_GRAPH") || std::atoi(std::getenv("DSGB10_PF_GRAPH")) != 0;
       const int gslot = (M == 1) ? 0 : (M == kReplay ? 1 : -1);
-      if (pf_graph && gslot >= 0 && img_span.empty()) {
+      if (!glp_active && pf_graph && gslot >= 0 && img_span.empty()) {
         if (p.wob_g[gslot][L]) {
           CUDA_CHECK(cudaGraphLaunch(p.wob_g[gslot][L], st));
           return;
@@ -1339,7 +1343,7 @@ void Model::Impl::ffn_p(int L, int M) {
   static const bool pf_graph = !std::getenv("DSGB10_PF_GRAPH") || std::atoi(std::getenv("DSGB10_PF_GRAPH")) != 0;
   const int gslot = (M == 1) ? 0 : (M == kReplay ? 1 : -1);
   bool do_capture = false;
-  if (pf_graph && gslot >= 0 && img_span.empty() && !p.yq_h0_inflight) {
+  if (!glp_active && pf_graph && gslot >= 0 && img_span.empty() && !p.yq_h0_inflight) {
     if (p.ffn_g[gslot][L]) {
       CUDA_CHECK(cudaGraphLaunch(p.ffn_g[gslot][L], st));
       return;
@@ -1847,8 +1851,14 @@ void Model::Impl::ffn_p(int L, int M) {
   // the boundary: x and the next layer's attention input, unless Engram changes x first; after the last
   // layer only the head's collapse
   const int nL = L + 1 < kLayers && !(engram_layer(L + 1) && store) ? L + 1 : -1;
-  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr, nL, 0, p.a_pre, p.a_post,
-             p.a_comb);
+  const bool fold = glp_active && glp.has_layer(L);
+  boundary_p(n, p.sub, p.mid, p.f_post, p.f_comb, p.pm, L + 1 < kLayers ? p.x : nullptr,
+             fold ? -1 : nL, 0, p.a_pre, p.a_post, p.a_comb);
+  if (fold) {
+    glp_project_4copy(p.x, nullptr, nullptr, n, glp.dir(L), glp.alpha, nullptr, st);
+    if (nL >= 0) boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, nL, 0,
+                            p.a_pre, p.a_post, p.a_comb);
+  }
 }
 
 // Wave 3A: Layer 39 (final layer) M=1 last-row fast path (0-bit exact!).
@@ -2287,7 +2297,9 @@ void Model::prefill_lookup(int a, int M) {
   d_->prefill_engram(a, M, 1 - p.e_last);
 }
 
-uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, int next_rows) {
+uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, int next_rows, bool projected) {
+  d_->glp_active = projected || (sp && (sp->flags & kSampGlp));
+  if (d_->glp_active && !d_->glp.loaded) die("unarmed GLP prefill");
   return d_->prefill(a, M, sp, handle, snaps, ced, next_rows);
 }
 

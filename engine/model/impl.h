@@ -2,6 +2,7 @@
 // launch and wait), prefill.cu (chunks of many rows), state.cu (sessions' saved state) and spec.cu
 // (DSpark: the draft module and the speculative steps).
 #pragma once
+#include "model/glp.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -122,6 +123,10 @@ extern bool g_ctail;  // copy drafts: a graph with the copy tail is being captur
 }  // namespace detail
 
 struct Model::Impl {
+  GlpState glp;
+  bool glp_active = false;
+  void select_glp(ops::StepIn& in, const Sampling* sp, int n);
+  int graph_key(int ctx) const { return glp_active ? -1 - ctx : ctx; }
   using bf16 = detail::bf16;
   int rank;
   Options opt;

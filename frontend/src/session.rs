@@ -302,12 +302,22 @@ impl SessionTable {
         if r.at != body.len() {
             return Err("a bad body".into());
         }
+        if next_id >= crate::protocol::GLP_SESSION || got.keys().any(|id| *id >= crate::protocol::GLP_SESSION - 1) {
+            return Err("non-base session id in saved base table".into());
+        }
         let k = got.len();
         self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m + 1));
         self.clock = self.clock.max(clock);
         self.sessions = got;
         let _ = self.evict(0);
         Ok(k)
+    }
+
+    // Never load the base table into this namespace. It lives only for this process.
+    pub(crate) fn projected() -> Self {
+        let mut table = Self::new(256, 16 << 20);
+        table.next_id |= crate::protocol::GLP_SESSION;
+        table
     }
 
     fn new_id(&mut self) -> u64 {

@@ -150,7 +150,8 @@ model::Ctl to_ctl(const Cmd& c) {
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
   const uint64_t n =
-      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0, c.next);
+      m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0, c.next,
+                (c.sp.flags & model::kSampGlp) != 0);
   return n;
 }
 
@@ -1709,6 +1710,8 @@ void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPre
                        const OnBatch& on_first) {
   const int n = (int)e.size(), slot0 = m.slot();
   if (n < 1 || n > model::ops::kMaxSess) die("batch prefill: %d entries", n);
+  for (int k = 1; k < n; ++k)
+    if ((e[k].sp.flags ^ e[0].sp.flags) & model::kSampGlp) die("mixed GLP batch prefill");
   static const int wave_rows_cap = [] {
     const char* v = std::getenv("DSGB10_BATCH_PREFILL_ROWS");
     return (v && *v) ? std::clamp(std::atoi(v), (int)model::kDecodeRows, (int)model::kMaxRows) : 128;

@@ -18,12 +18,14 @@
 namespace model {
 
 // How a step's rows are sampled (ops::StepIn); every rank must pass the same.
+constexpr uint32_t kSampGlp = 1u;
 struct Sampling {
   float temperature = 0.f;  // 0: greedy
   float top_p = 1.f;        // 1: off
   int32_t top_k = 0;        // 0: off
   int32_t n_top = 0;        // top logprobs per row, 0..ops::kTopLogprobs
   uint64_t seed = 0;
+  uint32_t flags = 0;
 };
 using ops::SampleOut;
 
@@ -245,6 +247,7 @@ class Model {
   void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);  // draft: mtp.* from it
   // the spec step's graph of every context bucket, captured now rather than at its first step (serve's
   // startup: ~0.2 GiB of device memory each)
+  bool load_glp(const std::string& path, std::string* err);
   void spec_graphs();
   bool spec() const;
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);
@@ -310,7 +313,7 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false, int next_rows = 0);
+                   bool ced = false, int next_rows = 0, bool projected = false);
   void prefill_batch_init(const int* slots, int n_slots);
   const SampleOut& prefill_batch_step(const Batch& b);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every

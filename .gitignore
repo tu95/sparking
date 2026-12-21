@@ -28,3 +28,6 @@ micro/bw
 micro/mma
 micro/rdma_lat
 micro/hostmem
+
+# Locally licensed projection files
+*.gguf

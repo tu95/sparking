@@ -177,7 +177,8 @@ struct Frame {
 
 class Io {
  public:
-  Io(const std::string& path, std::vector<char> hello) : path_(path), hello_(std::move(hello)) {
+  const bool glp_enabled;
+  Io(const std::string& path, std::vector<char> hello, bool enabled) : glp_enabled(enabled), path_(path), hello_(std::move(hello)) {
     lfd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -276,6 +277,10 @@ class Io {
       Request& r = e.rq;
       if (p.size() < sizeof r.h) return false;
       std::memcpy(&r.h, p.data(), sizeof r.h);
+      const bool tag = (r.h.flags & fe::kFlagGlp) != 0;
+      if ((tag && !glp_enabled) || tag != bool(r.h.session_id & fe::kGlpSession) ||
+          (r.h.base_session_id && ((r.h.base_session_id ^ r.h.session_id) & fe::kGlpSession)))
+        return false;
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
       if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
@@ -1414,6 +1419,7 @@ class Server {
       static const int force_ntop = getenv("DSGB10_FORCE_NTOP") ? atoi(getenv("DSGB10_FORCE_NTOP")) : 0;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
+    f.sp.flags = (h.flags & fe::kFlagGlp) ? model::kSampGlp : 0;
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
     flying_.insert(h.session_id);
     if (go(f, false)) {  // it decodes in the next run, first
@@ -1475,6 +1481,10 @@ class Server {
     for (size_t idx = 0; idx < ready_.size() && (int)cands.size() < max_take; ++idx) {
       const Request& rq = ready_[idx];
       const fe::SubmitHeader& h = rq.h;
+      if (std::any_of(rot_.begin(), rot_.end(), [&](const Flight& f) {
+            return ((f.rq.h.flags ^ h.flags) & fe::kFlagGlp) != 0;
+          })) continue;
+      if (!cands.empty() && ((ready_[cands.front().idx].h.flags ^ h.flags) & fe::kFlagGlp)) continue;
       const int n = (int)rq.prompt.size();
       if (n < 1 || n >= o_.max_ctx) continue;
       if (h.session_id == 0 || h.max_new_tokens < 1 || rq.stop.size() > (size_t)kMaxStop) continue;
@@ -1569,6 +1579,7 @@ class Server {
       f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
+      f.sp.flags = (h.flags & fe::kFlagGlp) ? model::kSampGlp : 0;
       f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
       f.q = q;
       f.pl = pl;
@@ -1709,6 +1720,7 @@ class Server {
     for (size_t idx = 0; idx < ready_.size() && (int)picked.size() < max_k; ++idx) {
       const Request& rq = ready_[idx];
       const fe::SubmitHeader& h = rq.h;
+      if (!picked.empty() && ((ready_[picked.front().idx].h.flags ^ h.flags) & fe::kFlagGlp)) continue;
       const int n = (int)rq.prompt.size();
       if (n < 1 || n >= o_.max_ctx) continue;
       if (h.session_id == 0 || h.max_new_tokens < 1 || rq.stop.size() > (size_t)kMaxStop) continue;
@@ -1795,6 +1807,7 @@ class Server {
       f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
+      f.sp.flags = (h.flags & fe::kFlagGlp) ? model::kSampGlp : 0;
       f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
       f.q = q;
       f.pl = pl;
@@ -3017,7 +3030,7 @@ int serve(model::Model& m, comm::Ring& ring, Watchdog& wd, const ServeOptions& o
   const size_t budget = cap > room ? cap - room : 0;
   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
   hi.name_len = (uint32_t)o.name.size();
-  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
+  Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take(), o.glp);
   std::printf("serve: listening on %s (context %d, session store %.2f GiB, kept between requests %.2f GiB)\n",
               o.socket.c_str(), o.max_ctx, m.state_capacity() / 1073741824.0, budget / 1073741824.0);
   end_early();        // its line in the start log

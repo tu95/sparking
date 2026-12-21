@@ -840,6 +840,9 @@ async fn anthropic_messages(State(app): State<Arc<App>>, headers: HeaderMap, bod
         Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("Invalid JSON: {e}")),
     };
     drop(body);
+    let app = match app.for_request(&raw) {
+        Ok(v) => v, Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e),
+    };
 
     let dtu_beta = find_beta_token_with_prefix(&headers, "dangerous-tool-use-");
     let has_safeguards = raw.get("safeguards").filter(|v| !v.is_null()).is_some();
@@ -1253,6 +1256,9 @@ async fn openai_responses(State(app): State<Arc<App>>, headers: HeaderMap, body:
         Err(e) => return bad_request(format!("Invalid JSON: {e}")),
     };
     drop(body);
+    let app = match app.for_request(&raw) {
+        Ok(v) => v, Err(e) => return bad_request(e),
+    };
 
     let req_model = raw
         .get("model")
@@ -2030,6 +2036,9 @@ async fn openai_completions(State(app): State<Arc<App>>, headers: HeaderMap, bod
         Err(e) => return bad_request(format!("Invalid JSON: {e}")),
     };
     drop(body);
+    let app = match app.for_request(&raw) {
+        Ok(v) => v, Err(e) => return bad_request(e),
+    };
     let c = match parse_raw_completion(&app, &raw) {
         Ok(c) => c,
         Err(e) => return bad_request(e),
@@ -2350,7 +2359,10 @@ async fn sglang_flush_cache(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let released = app.sessions.lock().unwrap().flush_idle();
+    let mut released = app.sessions.lock().unwrap().flush_idle();
+    if let Some(other) = app.projected.get() {
+        released.extend(other.sessions.lock().unwrap().flush_idle());
+    }
     let count = released.len();
     for s in released {
         app.engine.release(s);

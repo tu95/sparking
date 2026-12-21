@@ -11,6 +11,7 @@
 namespace srv {
 
 struct ServeOptions {
+  bool glp = false;
   std::string socket;              // the front-end's socket (mode 0600)
   int max_ctx = 65536;             // prompt + output positions per request
   int prefill_rows = 4096;         // rows per prefill chunk

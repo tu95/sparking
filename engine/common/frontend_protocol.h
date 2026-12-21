@@ -44,6 +44,7 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  kFlagGlp = 32,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -59,6 +60,7 @@ constexpr uint32_t kMaxImages = 100;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
 
+constexpr uint64_t kGlpSession = 1ull << 62;
 struct SubmitHeader {
   uint64_t req_id;           // unique per connection
   uint64_t session_id;       // state to continue or create; never 0

@@ -1013,6 +1013,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   }
   join(sa);
+  // Site A, as in the reference non-pipelined writer. Project rank partials before summation.
+  if (glp_active && glp.has_layer(L)) glp_project_1copy(part, R, glp.dir(L), glp.alpha, in_d, st);
   if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
     l2pf(4, L, R, bulk_n_colls(ch.cap, (size_t)R * kDim * 2, false));
     if (wide_ar3()) {
@@ -1240,6 +1242,19 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
 
 // ---- the step -----------------------------------------------------------------------------------
 
+bool Model::load_glp(const std::string& path, std::string* err) {
+  return d_->glp.load(path, kDim, kLayers, -1.f, err, true);
+}
+
+void Model::Impl::select_glp(ops::StepIn& in, const Sampling* sp, int n) {
+  static_assert(ops::kMaxSess <= 32);
+  in.glp_mask = 0;
+  for (int k = 0; k < n; ++k)
+    if (sp[k].flags & kSampGlp) in.glp_mask |= 1u << k;
+  glp_active = in.glp_mask != 0;
+  if (glp_active && !glp.loaded) die("GLP requested but not armed");
+}
+
 ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* tokens, const Sampling& sp) {
   if (R > kMaxSessRows)
     die("model: a step of %d rows of one session (at most %d: config.h kMaxSessRows; more rows need a batch of "
@@ -1252,6 +1267,7 @@ ops::StepIn& Model::Impl::next_in(uint64_t n, int R, int pos0, const int32_t* to
     in.slot[r] = cur_unit;
     in.sess[r] = 0;
   }
+  select_glp(in, &sp, 1);
   for (ops::StepSamp& s : in.samp) s = samp_of(sp);
   in.rows = R;
   in.nsess = 1;
@@ -1329,6 +1345,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
     in.tokens[r] = r < R ? b.tokens[r] : 0;
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
   }
+  select_glp(in, b.sp, b.nsess);
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
   in.rows = R;
   in.nsess = b.nsess;
@@ -1468,7 +1485,7 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
 }
 
 cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
-  const auto key = std::make_pair(R, ctx);
+  const auto key = std::make_pair(R, graph_key(ctx));
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
   cudaGraph_t g;
@@ -2881,6 +2898,11 @@ void Model::Impl::forward_body(int R, int ctx, uint32_t flags, Sink* sink, int p
     if (fresh) attn::hc_pre(U(x), pm[L & 1], R, nullptr, U(yraw), nullptr, st);
     attention(L, R, ctx, dumps, sub_in, sink, pos0);
     ffn(L, R, dumps, sink, pos0);
+    if (glp_active && glp.has_layer(L)) {
+      const bool engr = L + 1 < kLayers && engram_layer(L + 1) && store;
+      glp_project_4copy(x, engr ? nullptr : yraw, engr ? nullptr : pm[(L+1)&1], R,
+                        glp.dir(L), glp.alpha, in_d, st);
+    }
   }
   if (sc) join(sc);
 }

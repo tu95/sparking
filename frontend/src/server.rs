@@ -96,6 +96,7 @@ pub struct App {
     /// vision: the rows held by the image requests in flight (text requests never touch it)
     pub image_rows: Arc<crate::vision::RowsInFlight>,
     pub(crate) sessions: Mutex<SessionTable>,
+    pub(crate) projected: std::sync::OnceLock<Arc<App>>,
     pub(crate) think_end_id: Option<u32>,
     live_key: Mutex<(Option<String>, Option<SystemTime>, Instant)>,
     counter: AtomicU64,
@@ -138,6 +139,35 @@ pub fn read_api_key_file_safe(path: &std::path::Path) -> Result<String, String> 
 }
 
 impl App {
+    fn dual(&self) -> bool {
+        self.engine.info().is_some_and(|i| i.name.ends_with(crate::protocol::GLP_CAP))
+    }
+
+    // Select before planning a text, image or token-ID session. The request retains this
+    // Arc through its stream, including early errors, cancellation and Drop.
+    pub(crate) fn for_request(self: &Arc<Self>, raw: &Value) -> Result<Arc<Self>, String> {
+        let Some(name) = raw.get("model").filter(|v| !v.is_null()) else { return Ok(self.clone()) };
+        let name = name.as_str().ok_or("model must be a string")?;
+        if name != crate::protocol::GLP_MODEL {
+            if (self.dual() && !matches!(name, "" | "deepseek-v4.1-flash" | "deepseek-v4.1-flash-uncensored") && name != self.cfg.model_name)
+                || name.ends_with("-weightless") {
+                return Err("unknown model".into());
+            }
+            return Ok(self.clone());
+        }
+        if !self.dual() { return Err("weightless model is not loaded".into()); }
+        Ok(self.projected.get_or_init(|| {
+            let mut cfg = self.cfg.clone();
+            cfg.model_name = name.to_owned();
+            let mut app = Self::new(cfg, self.tok.clone(), self.engine.clone());
+            let inner = Arc::get_mut(&mut app).unwrap();
+            inner.sessions = Mutex::new(SessionTable::projected());
+            inner.gate = self.gate.clone();
+            inner.image_rows = self.image_rows.clone();
+            app
+        }).clone())
+    }
+
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
@@ -151,6 +181,7 @@ impl App {
             gate,
             image_rows,
             sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
+            projected: std::sync::OnceLock::new(),
             think_end_id,
             live_key,
             counter: AtomicU64::new(0),
@@ -563,7 +594,9 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let body = json!({"object": "list", "data": [make_model_json(&app, &app.cfg.model_name)]});
+    let mut data = vec![make_model_json(&app, &app.cfg.model_name)];
+    if app.dual() { data.push(make_model_json(&app, crate::protocol::GLP_MODEL)); }
+    let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -577,6 +610,7 @@ async fn model_by_id(
     }
     let id = id.trim_matches('/');
     let name = if id.is_empty() { app.cfg.model_name.as_str() } else { id };
+    if let Err(e) = app.for_request(&json!({"model": name})) { return bad_request(e); }
     let body = make_model_json(&app, name);
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -1400,6 +1434,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON: {e}")),
+    };
+    let app = match app.for_request(&req) {
+        Ok(v) => v, Err(e) => return bad_request(e),
     };
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.

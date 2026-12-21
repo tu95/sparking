@@ -1,5 +1,7 @@
 [English](README.md) · **简体中文**
 
+**GLP-40 源码版** · [申请文件和启动双模型](#glp40)。下方的一键部署命令仅安装原版。
+
 <a id="agent-deploy"></a>
 
 **交给 Agent 部署** · 把下面这段发给能在主节点（Rank 0）执行命令、能通过 SSH 连接其余三台机器的 Agent。
@@ -168,13 +170,13 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
 
 ## 使用 GLP-40 双模型
 
-[GLP 源码分支](https://github.com/tu95/sparking/tree/glp40) · [GGUF 读取器](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.h) · [CUDA 投影核](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.cu) · [启动脚本](https://github.com/tu95/sparking/blob/glp40/scripts/serve-glp40.sh)
+[GLP 源码分支](https://github.com/tu95/sparking/tree/glp40) · [GGUF 读取器](./engine/model/glp.h) · [CUDA 投影核](./engine/model/glp.cu) · [启动脚本](./scripts/serve-glp40.sh)
 
 请自行向[模型发布方](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40)申请访问权限。获批后下载 `glp.dsv41-flash-1214-GLP-40-L1-30.gguf`，按授权范围放在四台机器相同的绝对路径下。默认目录为 `$HOME/dsgb10/glp/`，可通过 `GLP_FILE` 指定完整路径。仓库不分发权重。
 
-此功能需要包含 GLP 的前端和引擎。顶部的 v0.2.1 部署命令只安装原版。
+此功能需要包含 GLP 的前端和引擎。顶部的 v0.2.1 部署命令只安装原版。[配置和校验步骤](./GLP-local.md)中说明了如何加载另行授权的 GGUF 文件。
 
-已经按[构建指南](https://github.com/tu95/sparking/blob/glp40/GLP-local.md)编译好 GLP 版并完成四机基础配置后，进入主节点的 `glp40` 分支根目录执行。下方 `start` 适用于已停机的集群。若原版正在运行，请在维护窗口改用 `restart`。
+已经按[构建指南](GLP-local.md)编译好 GLP 版并完成四机基础配置后，进入主节点的 `glp40` 分支根目录执行。下方 `start` 适用于已停机的集群。若原版正在运行，请在维护窗口改用 `restart`。
 
 ```bash
 ./scripts/serve-glp40.sh check

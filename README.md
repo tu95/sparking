@@ -1,5 +1,7 @@
 **English** · [简体中文](README.zh-CN.md)
 
+**GLP-40 source build** · [Request the file and start both models](#glp40). The deployment command below installs Base only.
+
 <a id="agent-deploy"></a>
 
 **Deploy with an agent** · Paste this into an agent with shell access to rank 0 and SSH access to the other three nodes.
@@ -166,13 +168,13 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
 
 ## Using the GLP-40 dual-model build
 
-[GLP source branch](https://github.com/tu95/sparking/tree/glp40) · [GGUF loader](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.h) · [CUDA kernels](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.cu) · [Launcher](https://github.com/tu95/sparking/blob/glp40/scripts/serve-glp40.sh)
+[GLP source branch](https://github.com/tu95/sparking/tree/glp40) · [GGUF loader](./engine/model/glp.h) · [CUDA kernels](./engine/model/glp.cu) · [Launcher](./scripts/serve-glp40.sh)
 
 Request access from the [model publisher](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40). Once approved, download `glp.dsv41-flash-1214-GLP-40-L1-30.gguf` and place it at the same absolute path on each authorized node. The default directory is `$HOME/dsgb10/glp/`. Set `GLP_FILE` to override the full path. The repository contains no GLP weights.
 
-This feature requires a GLP-enabled frontend and engine. The v0.2.1 command at the top installs the original release.
+This feature requires a GLP-enabled frontend and engine. The v0.2.1 command at the top installs the original release. See the [setup and verification notes](./GLP-local.md) for loading the separately authorized GGUF file.
 
-After [building the GLP branch](https://github.com/tu95/sparking/blob/glp40/GLP-local.md) and configuring the four nodes, run these commands from the `glp40` checkout on rank 0. Use `start` on a stopped cluster or `restart` during a maintenance window if Base is running.
+After [building the GLP branch](GLP-local.md) and configuring the four nodes, run these commands from the `glp40` checkout on rank 0. Use `start` on a stopped cluster or `restart` during a maintenance window if Base is running.
 
 ```bash
 ./scripts/serve-glp40.sh check

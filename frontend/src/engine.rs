@@ -67,6 +67,16 @@ impl EngineClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut c = self.inner.conn.lock().unwrap();
         let wtx = c.tx.clone().ok_or("engine not connected")?;
+        // Recheck the connected engine under the sender lock after tokenization.
+        if s.session_id & crate::protocol::GLP_SESSION != 0 {
+            if !self.inner.info.borrow().as_ref().is_some_and(|i| i.name.ends_with(crate::protocol::GLP_CAP)) {
+                return Err("projection not available on this engine".into());
+            }
+            s.flags |= crate::protocol::FLAG_GLP;
+        }
+        if s.base_session_id != 0 && (s.base_session_id ^ s.session_id) & crate::protocol::GLP_SESSION != 0 {
+            return Err("cross-model session fork".into());
+        }
         let req_id = s.req_id;
         c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 } });
         // encoded from the request itself, which is dropped with it: a request with images carries their

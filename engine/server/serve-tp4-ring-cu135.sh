@@ -188,7 +188,12 @@ TOPO_ARGS="--setenv DSGB10_PROXY_SPIN=${DSGB10_PROXY_SPIN} --setenv DSGB10_PROXY
 
 L2PF_DEFAULT="pace=225/d:d0=50,da=40,db=60,dh=35/c0:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=55,w2=45,w3=16,w3i=36,w4=45,p1=5,q1=wqb,p2=8,q2=wqb,p4=7,q4=sh13/c1:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=8,w1=55+4.0,w2=45+1.5,w3=16+1.2,w3i=38,w4=45+1.5,pr=4,p1=4,q1=wqb,p4=6,q4=sh13/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=95,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=45+0.9,w2=20+0.4,w3=30,w3i=55,w4=35+0.75"
 
-export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
+GLP_ARGS=""
+if [[ -n "${GLP_FILE:-}" && "$GLP_FILE" != none ]]; then
+  [[ "$GLP_FILE" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "invalid GLP_FILE" >&2; exit 2; }
+  GLP_ARGS="--glp-file $GLP_FILE"
+fi
+export DSGB10_ENGINE_ARGS="${GLP_ARGS} --max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
   --prefill-rows ${DSGB10_PREFILL_ROWS:-16384} --ring-cap ${DSGB10_RING_CAP:-20971520} ${PREFAULT_ARGS} ${MEM_ARGS} \
   ${CUDA_LIB_ARGS} ${TOPO_ARGS} \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 ${OEA_ARGS} \

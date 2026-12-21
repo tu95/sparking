@@ -127,8 +127,13 @@ fn serve(args: &[String]) {
     if api_key.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
+    let model_name = opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash".into());
+    if model_name.ends_with("-weightless") {
+        eprintln!("--model-name is the base name, the weightless alias is reserved");
+        std::process::exit(2);
+    }
     let cfg = ServerConfig {
-        model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash".into()),
+        model_name,
         api_key,
         api_key_file,
         max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),

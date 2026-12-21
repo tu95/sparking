@@ -141,6 +141,7 @@ struct StepIn {
   int32_t pf_last[kMaxSess];               // 1: chunk reaches prompt_end (last row samples tok_0 & drafts!)
   int32_t pf_next[kMaxSess];               // when !pf_last: prompt[pf_pos0 + pf_rows] (for SpecState::bonus)
   int32_t pf_tok[kMaxSess][kPfChunkTok];   // known prompt tokens [0 .. pf_rows - 1]
+  uint32_t glp_mask;  // session bits separate from DSpark top_k
   uint32_t given_verify_mask;              // bit k: entry k carries multi-row speculative drafts on a kSpecGiven step
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
