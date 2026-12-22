@@ -1,3 +1,4 @@
+#include "lr.h"
 // MoE of one decode / verify step, per rank at TP=4: the routed MXFP4 experts (576-row slices of
 // w1/w3, 576-column slices of w2) and the FP8 shared expert, for M <= 16 rows (from 9 rows the _r16
 // kernels: the MMAs' upper half carries rows 8..15, the union holds up to 96 experts).
@@ -4425,6 +4426,10 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
   p.ctr = cfg.dyn ? reinterpret_cast<int*>(hq + kCtrOff) : nullptr;
   p.u = cfg.route_u;
   run_moe(p, cfg, st);
+  if(cfg.phases & 2) {
+    const int rb=row_budget(M), off=rb*kTopK*rb;
+    lr1214::add(w.sh_w2,p.hq+off*kInter,p.hs+off*kJB,M,kInter,y,true,st);
+  }
 }
 
 size_t moe_rows_workspace_bytes() { return (size_t)(kWPicks + kWRows) * (kInter + kJB); }
@@ -4434,6 +4439,9 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   if (M < 1 || M > kWRows) die("moe_rows: M=%d", M);
   uint8_t* hq = static_cast<uint8_t*>(ws);
   Params p{xq, xs, idx, wts, M, w, hq, hq + (size_t)(kWPicks + kWRows) * kInter, y};
+  auto add_shared=[&]{
+    lr1214::add(w.sh_w2,p.hq+kWPicks*kInter,p.hs+kWPicks*kJB,M,kInter,y,true,st);
+  };
   const bool raw = gq & 16;  // bit 16: the raw scales even when the weights carry their code
   gq &= 15;
   if (gq != 2 && gq != 4) gq = M <= 2 * kMaxRows ? 2 : 4;
@@ -4463,14 +4471,15 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
         launch_pdl(k_moe_down_rg_compact32<true, false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
       else
         launch_pdl(k_moe_down_rg_compact32<false, false, 8, 7, 1>, dim3(kGrid), dim3(256), kSmem, st, true, p);
-      return;
+      return add_shared();
     }
     if (csd) launch_pdl(k_moe_down_rg_compact32<true, false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
     else launch_pdl(k_moe_down_rg_compact32<false, false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
-    return;
+    return add_shared();
   }
   if (csd) launch_pdl(k_moe_down_rg<true>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
   else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
+  add_shared();
 }
 
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
@@ -4499,6 +4508,10 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
   run_moe(p, cfg, st);
+  if(cfg.phases & 2) {
+    const int rb=row_budget(M), off=rb*kTopK*rb;
+    lr1214::add(w.sh_w2,p.hq+off*kInter,p.hs+off*kJB,M,kInter,y,true,st);
+  }
 }
 
 }  // namespace dsk

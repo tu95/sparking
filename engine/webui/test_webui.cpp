@@ -629,6 +629,29 @@ void test_embedded_gateway_csrf_and_key_rotation() {
 }
 
 void test_honest_decode_and_prefill_statistics() {
+    {
+        ClusterInfo info;
+        info.max_slots = 16;
+        TelemetryHub h(info);
+        auto scrape = [&](int n) { h.update_upstream_metrics(n, 0, 0, 0, 0, 0, 0, 0, 0); };
+        auto rate = [&]() { return h.build_state_json()["live"]["prefill_tok_s_mean"].get<double>(); };
+        auto feed = [&](double ts) {
+            h.ingest_engine_log_line("serve: pfchunk 20480 65536 4096 16384 0.8 " + std::to_string(ts));
+        };
+        scrape(1);
+        feed(now_epoch_sec()-8);
+        CHECK(rate()==0, "ignore prior sample on reopen");
+        feed(now_epoch_sec()-0.05);
+        CHECK(rate()==20480, "sidecar counts just the latest chunk, excluding cache");
+        CHECK(h.build_state_json()["live"]["prefill_progress"]["done"]==20480, "prefill progress");
+        h.ingest_engine_log_line("serve: pfchunk end");
+        CHECK(rate()==0, "zero on last chunk or cancellation");
+        feed(now_epoch_sec()-0.05);
+        scrape(0);
+        CHECK(rate()==0, "zero at idle");
+        scrape(1);
+        CHECK(rate()==0, "new request cannot use previous speed");
+    }
     // 1. TelemetryHub: 1-token prefill probe (output_tokens == 1) must report null decode_tok_s
     //    and 0 decoded tokens / 0 decode_ms, while multi-token requests report (output_tokens - 1) / dec_s.
     {

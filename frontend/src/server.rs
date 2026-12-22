@@ -138,6 +138,28 @@ pub fn read_api_key_file_safe(path: &std::path::Path) -> Result<String, String> 
     Ok(trimmed)
 }
 
+fn glp_only_model(raw: &Value, available: bool) -> Result<&'static str, String> {
+    let name = crate::protocol::GLP_MODEL;
+    match raw.get("model") {
+        None | Some(Value::Null) => (),
+        Some(Value::String(s)) if s.is_empty() || s == name => (),
+        _ => return Err(format!("unknown model, expected {name}")),
+    }
+    if !available { return Err("GLP is not loaded".into()); }
+    Ok(name)
+}
+
+#[test]
+fn only_glp_routing() {
+    for req in [json!({}), json!({"model": null}), json!({"model": ""}), json!({"model":"deepseek-v4.1-flash-uncensored"})] {
+        assert_eq!(glp_only_model(&req, true).unwrap(), crate::protocol::GLP_MODEL);
+        assert!(glp_only_model(&req, false).is_err());
+    }
+    for req in [json!({"model":1}),json!({"model":"deepseek-v4.1-flash"}),json!({"model":"deepseek-v4.1-flash-weightless"})] {
+        assert!(glp_only_model(&req, true).is_err());
+    }
+}
+
 impl App {
     fn dual(&self) -> bool {
         self.engine.info().is_some_and(|i| i.name.ends_with(crate::protocol::GLP_CAP))
@@ -146,16 +168,7 @@ impl App {
     // Select before planning a text, image or token-ID session. The request retains this
     // Arc through its stream, including early errors, cancellation and Drop.
     pub(crate) fn for_request(self: &Arc<Self>, raw: &Value) -> Result<Arc<Self>, String> {
-        let Some(name) = raw.get("model").filter(|v| !v.is_null()) else { return Ok(self.clone()) };
-        let name = name.as_str().ok_or("model must be a string")?;
-        if name != crate::protocol::GLP_MODEL {
-            if (self.dual() && !matches!(name, "" | "deepseek-v4.1-flash" | "deepseek-v4.1-flash-uncensored") && name != self.cfg.model_name)
-                || name.ends_with("-weightless") {
-                return Err("unknown model".into());
-            }
-            return Ok(self.clone());
-        }
-        if !self.dual() { return Err("weightless model is not loaded".into()); }
+        let name = glp_only_model(raw, self.dual())?;
         Ok(self.projected.get_or_init(|| {
             let mut cfg = self.cfg.clone();
             cfg.model_name = name.to_owned();
@@ -594,8 +607,7 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let mut data = vec![make_model_json(&app, &app.cfg.model_name)];
-    if app.dual() { data.push(make_model_json(&app, crate::protocol::GLP_MODEL)); }
+    let data = if app.dual() { vec![make_model_json(&app, crate::protocol::GLP_MODEL)] } else { vec![] };
     let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }

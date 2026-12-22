@@ -1,14 +1,20 @@
 **English** · [简体中文](README.zh-CN.md)
 
-**GLP-40 source build** · [Request the file and start both models](#glp40). The deployment command below installs Base only.
+# SparKing v0.3.0 · LoRA edition
+
+**This tag serves only `deepseek-v4.1-flash-uncensored`.** Run the original DeepSeek V4.1 Flash 1214 checkpoint with the separate [rank-2 adapter](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/tree/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7) from mrfakename. The adapter changes outputs and may reduce refusals. Restrict access and evaluate behavior for your use case. For the unmodified model use [v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1).
+
+Download [the bundle, GGUF, MIT license and checksums](https://github.com/tu95/sparking/releases/tag/v0.3.0). Follow [the deployment guide](DEPLOY_AGENT.md). The launcher verifies all four copies before start. Use `scripts/serve-tp4-ring-cu135.sh check` to run only the adapter and executable checks. Live speed counters clear when idle. Auto scheduling interleaves long cold prompts with active decode streams.
+
+**The charts, API comparisons and benchmark tables below are archived base-model results.** The adapted model has no new quality or throughput score in this release.
 
 <a id="agent-deploy"></a>
 
 **Deploy with an agent** · Paste this into an agent with shell access to rank 0 and SSH access to the other three nodes.
 
 ```bash
-# Deploy sparking v0.2.1 on all four nodes using the guide below. Verify the API and keep keys private.
-curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c0f9343c445007932a35f9a8cb15ab/DEPLOY_AGENT.md
+# Deploy sparking v0.3.0 on all four nodes using the guide below. Verify the API and keep keys private.
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/v0.3.0/DEPLOY_AGENT.md
 ```
 
 [![Four directly connected DGX Spark nodes with v0.2.1 decode throughput and cold-prefill latency by workload](assets/sparking-v0.2.1.jpg)](assets/sparking-v0.2.1.jpg)
@@ -17,9 +23,9 @@ curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c
 
 Run **DeepSeek V4.1 Flash 1214** on four nodes connected in a 200G ring. The engine keeps the original FP8, MXFP4 and BF16 weights without further weight quantization or expert pruning. ConnectX-7 NICs handle forwarding between nodes. The ring reached **196.0 Gb/s** in testing.
 
-[Download v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [Release notes](CHANGES.md)
+[Download v0.3.0](https://github.com/tu95/sparking/releases/tag/v0.3.0) · [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [Release notes](CHANGES.md)
 
-[Hardware efficiency](#hardware-efficiency) · [Agent benchmark](#agent-runs) · [GLP source and usage](#glp40)
+[Hardware efficiency](#hardware-efficiency) · [Agent benchmark](#agent-runs)
 
 ## Four-node performance
 
@@ -163,29 +169,6 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
 [All reproduction commands](docs/GUIDE.md#agent-simulation-and-distinct-prompts) · [All seven runs](assets/benchmarks.json)
 
 </details>
-
-<a id="glp40"></a>
-
-## Using the GLP-40 dual-model build
-
-[GLP source branch](https://github.com/tu95/sparking/tree/glp40) · [GGUF loader](./engine/model/glp.h) · [CUDA kernels](./engine/model/glp.cu) · [Launcher](./scripts/serve-glp40.sh)
-
-Request access from the [model publisher](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40). Once approved, download `glp.dsv41-flash-1214-GLP-40-L1-30.gguf` and place it at the same absolute path on each authorized node. The default directory is `$HOME/dsgb10/glp/`. Set `GLP_FILE` to override the full path. The repository contains no GLP weights.
-
-This feature requires a GLP-enabled frontend and engine. The v0.2.1 command at the top installs the original release. See the [setup and verification notes](./GLP-local.md) for loading the separately authorized GGUF file.
-
-After [building the GLP branch](GLP-local.md) and configuring the four nodes, run these commands from the `glp40` checkout on rank 0. Use `start` on a stopped cluster or `restart` during a maintenance window if Base is running.
-
-```bash
-./scripts/serve-glp40.sh check
-./scripts/serve-glp40.sh start
-```
-
-1. **Check availability**. Use your existing API address and key to call `GET /v1/models`. Check that both model IDs below are listed.
-2. **Select a model**. Set `model` to `deepseek-v4.1-flash` for Base or `deepseek-v4.1-flash-weightless` for GLP. Omitting the field selects Base.
-3. **Switch per request**. The same field works on `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/messages` without a restart. The two modes manage sessions separately, so the first request after switching may need a fresh prefill.
-
-The hardware results and accuracy comparison above cover the original engine. Equivalent GLP benchmarks are pending.
 
 <a id="how-to-use"></a>
 

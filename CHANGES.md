@@ -1,3 +1,10 @@
+# v0.3.0 · 1214 LoRA edition
+
+- Serve one adapter-backed model ID with full-file SHA-256 validation on all four ranks and an isolated disk cache namespace.
+- Interleave long initial prefill chunks with active decoders in Auto mode. Display live throughput and clear idle samples.
+- Use this tag with the separate GGUF asset. Older base-only and GLP launch commands are incompatible. The internal GLP protocol bit remains reserved for adapter sessions. Runtime GLP projection is disabled.
+- The live prefill meter measures chunk activity. Very short and piggybacked prompts can finish without a visible sample.
+
 # Changelog — `sparking` (`tu95/sparking`)
 
 > **sparking — Fastest Switchless 4× NVIDIA DGX Spark Inference Engine**

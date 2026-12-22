@@ -1,25 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production launcher for sparking v0.2.1 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
-# sparking: Fastest Switchless 4x NVIDIA DGX Spark Inference Engine
-# 100% full-precision target model (zero extra weight quantization, zero lossy routing/pruning, ENABLE_OEA=0 by default).
-# Built with CUDA 13.5.1 + FULL LTO + Static CUDA Graphs + Lossless sm_121a Prefill & Decode MoE kernels +
-# Per-Op Asymmetric Hybrid Switchless Ring (CX-7 Hairpin + 16-slice Cut-Through) + Agentic 20K Dual-Window PLD v13 +
-# Auto-Sampled Compact 2-Branch DDTree (R<=6) + Single-Launch Fused State Snap + R=1..16 Certified Head + High-QD io_uring SSD KV Pool.
-# Works seamlessly from either a git checkout (engine/server/) or an extracted release tarball (scripts/).
-# Usage:
-#   ./serve-tp4-ring-cu135.sh start|stop|restart|status
-# Optional env overrides:
-#   CKPT=/path/to/DeepSeek-V4.1-Flash-1214   MODEL_NAME=deepseek-v4.1-flash-1214
-#   DSGB10_ENCODING=1214 (1214|1017|v4.1)    MAX_TOKENS=262144
-#   DSGB10_CUDA_LIB=/path/to/cuda135/compat:/path/to/cuda135/lib64
-#   ENGRAM_PREFAULT=1 (commit 4 GiB Engram cache at start)
-#   ENABLE_OEA=0 (default 0: 100% strictly lossless at all concurrencies; set 1 only to opt into batch MoE re-routing)   ENABLE_VISION=1
-#   ENABLE_HAIRPIN=auto (auto|1|0: auto-enables Per-Op Asymmetric Hybrid Ring when cx7_tx_tag is active)   STRICT_BF16_WOA=0 (set 1 for BF16 prefill wo_a)
-#   DSGB10_LOCK_CLOCKS=1  DSGB10_GPU_CLOCK=3003  DSGB10_TUNE_IRQS=1  DSGB10_IRQ_CPUS=0-4,10-14
-#   DSGB10_PROXY_SPIN=1   DSGB10_PROXY_BACKOFF_MS=0   DSGB10_NO_AFFINITY=0
-
+# SparKing v0.3.0 | Four GB10 nodes | DeepSeek V4.1 Flash 1214 + pinned LoRA.
+# Use check before start or restart. The adapter path must be identical on all ranks.
 ACTION="${1:-status}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SCRIPT_DIR/service.sh" ] && [ -d "$SCRIPT_DIR/../bin" ]; then
@@ -38,6 +21,36 @@ else
   DEFAULT_FRONT_BIN="$WORK_DIR/frontend/target/release/dsfront"
   DEFAULT_CF_MLP="$WORK_DIR/tools/stack4/cfmlp_cml.bin"
 fi
+
+export FLEET=${FLEET:-$HOME/dsgb10/fleet.conf}
+LORA_FILE=${LORA_FILE:-$HOME/dsgb10/abliteration-lora.gguf}
+MODEL_NAME=${MODEL_NAME:-deepseek-v4.1-flash-uncensored}
+DSGB10_ENCODING=${DSGB10_ENCODING:-1214}
+case "$ACTION" in
+  check|start|restart)
+    [[ "$MODEL_NAME" == deepseek-v4.1-flash-uncensored && "$DSGB10_ENCODING" == 1214 ]] ||
+      { echo 'Select deepseek-v4.1-flash-uncensored with encoding 1214.' >&2; exit 2; }
+    [[ "$LORA_FILE" =~ ^/[A-Za-z0-9_./-]+$ && -z "${GLP_FILE:-}" ]] ||
+      { echo 'Set an absolute LORA_FILE path without spaces and unset GLP_FILE.' >&2; exit 2; }
+    source "$SCRIPT_DIR/fleet.sh"
+    fleet_load "$FLEET"
+    digest=88c27fb384bacc4040f795d7bcff7c72003203004922e30eaf883951db879b33
+    printf '%s  %s\n' "$digest" "$LORA_FILE" | sha256sum --check --status ||
+      { echo "Rank 0: missing or incorrect adapter at $LORA_FILE" >&2; exit 1; }
+    for worker in "${FLEET_WORKERS[@]}"; do
+      [[ $worker != -* ]] || exit 2
+      ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 "$worker" \
+        "printf '%s  %s\\n' '$digest' '$LORA_FILE' | sha256sum --check --status" ||
+        { echo "Adapter check failed on $worker. Check SSH, path and SHA-256." >&2; exit 1; }
+    done
+    rank=${DSGB10_BIN:-$DEFAULT_BIN}
+    front=${DSGB10_FRONT_BIN:-$DEFAULT_FRONT_BIN}
+    [[ -x "$rank" ]] && grep -aqF -- '--lora-file' "$rank" || { echo 'Missing v0.3.0 engine.' >&2; exit 1; }
+    [[ -x "$front" ]] && grep -aqF -- 'deepseek-v4.1-flash-uncensored' "$front" || { echo 'Missing v0.3.0 frontend.' >&2; exit 1; }
+    echo "LoRA 1214: four pinned adapters and local engine/frontend verified."
+    [[ "$ACTION" != check ]] || exit 0
+    ;;
+esac
 
 if [ -z "${CKPT:-}" ] && [ "$ACTION" != "tune" ]; then
   for cand in \
@@ -103,8 +116,6 @@ if [ "${DSGB10_MOCK:-0}" != "1" ] && { [ "$ACTION" = "start" ] || [ "$ACTION" = 
   tune_gb10_node
 fi
 
-MODEL_NAME="${MODEL_NAME:-deepseek-v4.1-flash}"
-DSGB10_ENCODING="${DSGB10_ENCODING:-1214}"
 MAX_TOKENS="${MAX_TOKENS:-262144}"
 DISK_GIB="${DISK_GIB:-128}"
 export FLEET="${FLEET:-$HOME/dsgb10/fleet.conf}"
@@ -188,18 +199,13 @@ TOPO_ARGS="--setenv DSGB10_PROXY_SPIN=${DSGB10_PROXY_SPIN} --setenv DSGB10_PROXY
 
 L2PF_DEFAULT="pace=225/d:d0=50,da=40,db=60,dh=35/c0:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=55,w2=45,w3=16,w3i=36,w4=45,p1=5,q1=wqb,p2=8,q2=wqb,p4=7,q4=sh13/c1:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=8,w1=55+4.0,w2=45+1.5,w3=16+1.2,w3i=38,w4=45+1.5,pr=4,p1=4,q1=wqb,p4=6,q4=sh13/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=95,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=45+0.9,w2=20+0.4,w3=30,w3i=55,w4=35+0.75"
 
-GLP_ARGS=""
-if [[ -n "${GLP_FILE:-}" && "$GLP_FILE" != none ]]; then
-  [[ "$GLP_FILE" =~ ^/[A-Za-z0-9_./-]+$ ]] || { echo "invalid GLP_FILE" >&2; exit 2; }
-  GLP_ARGS="--glp-file $GLP_FILE"
-fi
-export DSGB10_ENGINE_ARGS="${GLP_ARGS} --max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
+export DSGB10_ENGINE_ARGS="--lora-file ${LORA_FILE} --max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
   --prefill-rows ${DSGB10_PREFILL_ROWS:-16384} --ring-cap ${DSGB10_RING_CAP:-20971520} ${PREFAULT_ARGS} ${MEM_ARGS} \
   ${CUDA_LIB_ARGS} ${TOPO_ARGS} \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 ${OEA_ARGS} \
   --setenv DSGB10_BATCH_PREFILL=${DSGB10_BATCH_PREFILL:-1} --setenv DSGB10_BATCH_PREFILL_MAX=${DSGB10_BATCH_PREFILL_MAX:-768} --setenv DSGB10_BATCH_PREFILL_WAIT_MS=${DSGB10_BATCH_PREFILL_WAIT_MS:-6} \
   --setenv DSGB10_BATCH_PREFILL_WARM_MAX=${DSGB10_BATCH_PREFILL_WARM_MAX:-0} --setenv DSGB10_BATCH_PREFILL_ROWS=${DSGB10_BATCH_PREFILL_ROWS:-256} \
-  --setenv DSGB10_SCHED_PD=${DSGB10_SCHED_PD:-1} --setenv DSGB10_PD_POLICY=${DSGB10_PD_POLICY:-normal} --setenv DSGB10_PD_POLICY_FILE=${DSGB10_PD_POLICY_FILE} \
+  --setenv DSGB10_SCHED_PD=${DSGB10_SCHED_PD:-1} --setenv DSGB10_PD_POLICY=${DSGB10_PD_POLICY:-auto} --setenv DSGB10_PD_POLICY_FILE=${DSGB10_PD_POLICY_FILE} \
   ${DSGB10_PD_PIGGY_MAX:+--setenv DSGB10_PD_PIGGY_MAX=${DSGB10_PD_PIGGY_MAX}} ${DSGB10_PD_MAX_PAUSE_MS:+--setenv DSGB10_PD_MAX_PAUSE_MS=${DSGB10_PD_MAX_PAUSE_MS}} \
   ${DSGB10_PD_MIN_STEPS:+--setenv DSGB10_PD_MIN_STEPS=${DSGB10_PD_MIN_STEPS}} ${DSGB10_PD_BURST_STEPS:+--setenv DSGB10_PD_BURST_STEPS=${DSGB10_PD_BURST_STEPS}} \
   --setenv DSGB10_DRAFT1=4 --setenv DSGB10_DRAFT1_RG=0 --setenv DSGB10_DRAFT1_GEMM=1 --setenv DSGB10_WIDE=${DSGB10_WIDE:-128} --setenv DSGB10_WIDE_S=2 \

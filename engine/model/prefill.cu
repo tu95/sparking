@@ -1,3 +1,4 @@
+#include "lr.h"
 // Prefill in chunks of many rows (model.h prefill): every layer, every row, with the prefill GEMMs
 // (engine/kernels prefill.cu) and the attention kernels' multi-row forms. The arithmetic follows the
 // decode step (model.cu): the same weights, sums in rank order, bf16 roundings at the same points, so
@@ -173,6 +174,7 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     g.wkv = dalloc<uint8_t>((size_t)kHead * kDim);
     g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
     g.wob = dalloc<uint8_t>((size_t)kRanks * kDim * kOPart);
+    for(int r=0;r<4;r++)lr1214::bind(g.wob+size_t(r)*kDim*kOPart,L,r,kOPart);
     g.sob = dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32));
     if (kv_src(L)) {
       g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
@@ -2298,7 +2300,7 @@ void Model::prefill_lookup(int a, int M) {
 }
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced, int next_rows, bool projected) {
-  d_->glp_active = projected || (sp && (sp->flags & kSampGlp));
+  d_->glp_active = false;
   if (d_->glp_active && !d_->glp.loaded) die("unarmed GLP prefill");
   return d_->prefill(a, M, sp, handle, snaps, ced, next_rows);
 }

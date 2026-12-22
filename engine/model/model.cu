@@ -1,3 +1,6 @@
+#include <string>
+namespace lr1214 {bool load(const std::string&,std::string*);}
+#include "lr.h"
 // The TP=4 forward (model.h). Layer structure follows ref/inference/model.py (Block.forward with the
 // single-pass mHC, Attention, Indexer, Compressor, MoE, Engram, ParallelHead); docs/engine.md has the
 // per-step sequence and where each collective sits.
@@ -518,6 +521,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
     f8("attn.wq_b", kQ, kQLora, &w.wqb, &w.sqb);
     f8("attn.wo_a", kOPart, kWoaK, &w.woa, &w.soa);
     f8("attn.wo_b", kDim, kOPart, &w.wob, &w.sob);
+    lr1214::bind(w.wob,L,rank,kOPart);
     w.q_norm = reinterpret_cast<const bf16*>(need(p + "attn.q_norm.weight", DType::BF16, {kQLora}));
     w.kv_norm = reinterpret_cast<const bf16*>(need(p + "attn.kv_norm.weight", DType::BF16, {kHead}));
     w.attn_norm = reinterpret_cast<const bf16*>(need(p + "attn_norm.weight", DType::BF16, {kDim}));
@@ -582,6 +586,7 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       f8("ffn.shared_experts.w1", kInterPart, kDim, &m.sh_w1, &m.sh_s1);
       f8("ffn.shared_experts.w3", kInterPart, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterPart, &m.sh_w2, &m.sh_s2);
+    lr1214::bind(m.sh_w2,L,rank,kInterPart);
     }
     // mHC: version 1 splits hc_fn by rows (6 of 24), version 2 by columns (rank r: [5120r, +5120));
     // either way every rank gets the whole projection.
@@ -1013,6 +1018,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     }
   }
   join(sa);
+  lr1214::add(w.wob,oq,os,R,kOPart,part,false,st);
   // Site A, as in the reference non-pipelined writer. Project rank partials before summation.
   if (glp_active && glp.has_layer(L)) glp_project_1copy(part, R, glp.dir(L), glp.alpha, in_d, st);
   if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce (+ fused hc when WIDE_AR>=3; same bits)
@@ -1242,8 +1248,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
 
 // ---- the step -----------------------------------------------------------------------------------
 
-bool Model::load_glp(const std::string& path, std::string* err) {
-  return d_->glp.load(path, kDim, kLayers, -1.f, err, true);
+bool Model::load_lora(const std::string& path, std::string* err) {
+  return lr1214::load(path,err);
 }
 
 void Model::Impl::select_glp(ops::StepIn& in, const Sampling* sp, int n) {
@@ -1251,7 +1257,7 @@ void Model::Impl::select_glp(ops::StepIn& in, const Sampling* sp, int n) {
   in.glp_mask = 0;
   for (int k = 0; k < n; ++k)
     if (sp[k].flags & kSampGlp) in.glp_mask |= 1u << k;
-  glp_active = in.glp_mask != 0;
+  glp_active = false;
   if (glp_active && !glp.loaded) die("GLP requested but not armed");
 }
 

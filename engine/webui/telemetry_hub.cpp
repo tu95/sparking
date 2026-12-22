@@ -1063,6 +1063,10 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
                            line.find("timeout") != std::string::npos) {
                     lvl = "warn";
                 }
+                if (ts.src == "eng" && line.starts_with("serve: pfchunk ")) {
+                    parse_engine_log_line(line);
+                    continue;
+                }
                 log(ts.src, lvl, line, false);
                 if (ts.src == "eng" || ts.src == "srv") parse_engine_log_line(line);
             }
@@ -1078,6 +1082,22 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
 }
 
 void TelemetryHub::parse_engine_log_line(const std::string& line) {
+    if (line.starts_with("serve: pfchunk ")) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pf_sample_ = {};
+        PrefillSample v;
+        int rows = 0;
+        double seconds = 0;
+        if (std::sscanf(line.c_str(), "serve: pfchunk %d %d %d %d %lf %lf",
+                        &v.done, &v.total, &v.cached, &rows, &seconds, &v.timestamp) == 6 &&
+            v.cached >= 0 && v.done > v.cached && v.total > v.done &&
+            rows > 0 && rows <= v.done - v.cached && std::isfinite(seconds) && seconds > 0 &&
+            std::isfinite(v.timestamp) && std::isfinite(rows / seconds)) {
+            v.rate = rows / seconds;
+            pf_sample_ = v;
+        }
+        return;
+    }
     // Parse front.log plan line so newly active sidecar slots display cached/reused context right away:
     // "req 27 plan: session 1884845045186560 in place: it shares 688784 of 689844 bytes, 195100 ids in common"
     {
@@ -1263,7 +1283,9 @@ void TelemetryHub::sampler_loop() {
                 live_decode_tok_s_ = 0.0;
             }
 
-            live_prefill_tok_s_ = (pf_active > 0) ? (pf_tps_sum / static_cast<double>(pf_active)) : 0.0;
+            live_prefill_tok_s_ = has_direct_slot_hooks_ && pf_active > 0
+                ? pf_tps_sum / static_cast<double>(pf_active)
+                : (live_chunk(now_epoch_sec()) ? pf_sample_.rate : 0.0);
             live_gpu_util_pct_ = (pf_active > 0) ? 98.0
                                : (dec_active > 0) ? std::min(96.0, 58.0 + 10.0 * static_cast<double>(dec_active))
                                : (has_upstream_metrics_ && upstream_running_ > 0) ? 75.0
@@ -1276,7 +1298,7 @@ void TelemetryHub::sampler_loop() {
                 };
                 const bool gen_now = (dec_active > 0) || (has_upstream_metrics_ && upstream_running_ > 0 && live_decode_tok_s_ > 0.0);
                 push_hist(hist_tok_s_, gen_now ? live_decode_tok_s_ : -1.0);
-                push_hist(hist_prefill_tok_s_, (pf_active > 0) ? live_prefill_tok_s_ : 0.0);
+                push_hist(hist_prefill_tok_s_, live_prefill_tok_s_);
                 push_hist(hist_gpu_util_, live_gpu_util_pct_);
                 push_hist(hist_gpu_temp_, last_sys_.gpu_temp_c);
                 push_hist(hist_disk_read_, last_sys_.disk_read_mb_s);
@@ -1557,6 +1579,7 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
         const int32_t clamped_run = std::clamp(running, 0, info_.max_slots);
         if (clamped_run != upstream_running_ || gen_delta > 0 || prompt_delta > 0) changed = true;
         upstream_running_ = clamped_run;
+        if (!clamped_run || (clamped_run == 1 && gen_delta > 0)) pf_sample_ = {};
         upstream_waiting_ = std::max(0, waiting);
         prev_up_gen_ = gen_total;
         prev_up_prompt_ = prompt_total;
@@ -1836,6 +1859,18 @@ ojson TelemetryHub::build_state_json() const {
         }
     }
 
+    const bool chunk = live_chunk(now_ep);
+    if (chunk) {
+        pf_slots = 1;
+        pf_done_sum = pf_sample_.done;
+        pf_total_sum = pf_sample_.total;
+        pf_cached_sum = pf_sample_.cached;
+    }
+    const bool fresh = has_direct_slot_hooks_ ||
+        std::chrono::steady_clock::now() - prev_up_scrape_ts_ < std::chrono::seconds(3);
+    const double dec_rate = fresh && dec_slots && !(chunk && active_slots <= 1) ? live_decode_tok_s_ : 0.0;
+    const double pf_rate = chunk ? pf_sample_.rate :
+        (has_direct_slot_hooks_ && pf_slots ? live_prefill_tok_s_ : 0.0);
     std::string live_state = "idle";
     if (pf_slots > 0) {
         live_state = "reading";
@@ -1878,8 +1913,8 @@ ojson TelemetryHub::build_state_json() const {
     ojson live = ojson{
         {"state", live_state},
         {"phase", ""},
-        {"tok_s", live_decode_tok_s_},
-        {"prefill_tok_s_mean", live_prefill_tok_s_},
+        {"tok_s", dec_rate},
+        {"prefill_tok_s_mean", pf_rate},
         {"queued", queued_count_},
         {"queue", std::move(queue_arr)},
         {"generated", single_gen},

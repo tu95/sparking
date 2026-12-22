@@ -15,3 +15,8 @@
 - Additional open-source references and adaptations: ConnectX-7 ASIC Hairpin switchless ring forwarding (`networking/`) and wide-step 2D certification head (`WIDE_CERT`) adapted from `bonellisystems/DeepSeek-V4.1-1214-Flash-Pico-4x-DGX-Spark` (MIT); speculative drafter, fused collective communication, and Consensus PLD inspirations from `manateelazycat/DeepSeek-V4.1-Flash-1214-Thor-TP4` (MIT); paced side-stream L2 prefetch inspiration from `sudoingX/dgx-spark-deepseek-v41` (Apache-2.0); switchless 4-node ring relay reference from `christopherowen/ring4`; async `io_uring` SSD KV spill/restore inspirations from `MiniMax-AI/MFlashKV` (MIT); benchmark prompt sets from `MiaAI-Lab` / `sparkDash` (Apache-2.0, not vendored).
 
 No model weights are included in this repository.
+
+The release asset abliteration-lora.gguf is by mrfakename, MIT (see LICENSE-LoRA.txt).
+Source: https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/tree/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7
+SHA-256: 88c27fb384bacc4040f795d7bcff7c72003203004922e30eaf883951db879b33
+The pinned adapter is separate from the base checkpoint. See GLP-NOTICE.txt for inherited support code. No GLP weights are included.

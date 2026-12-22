@@ -247,7 +247,7 @@ class Model {
   void bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft = nullptr);  // draft: mtp.* from it
   // the spec step's graph of every context bucket, captured now rather than at its first step (serve's
   // startup: ~0.2 GiB of device memory each)
-  bool load_glp(const std::string& path, std::string* err);
+  bool load_lora(const std::string& path, std::string* err);
   void spec_graphs();
   bool spec() const;
   uint64_t launch_spec(int R, int pos0, const int32_t* tokens, const Sampling& sp, const SpecCfg& c);

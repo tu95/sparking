@@ -1,6 +1,6 @@
-# sparking (`v0.2.1`) — Autonomous Agent Deployment Playbook (4× NVIDIA DGX Spark)
+# sparking (`v0.3.0`) — Autonomous Agent Deployment Playbook (4× NVIDIA DGX Spark)
 
-> **Agent task** — Deploy the v0.2.1 speed profile on four DGX Spark nodes. Start on rank 0. Read the guide in full before running commands. Use the actual hosts and paths from the operator or the existing fleet configuration. Ask for missing hosts instead of guessing. Reuse verified files and healthy services. Do not interrupt active workloads or overwrite an existing deployment without the operator’s approval.
+> **Agent task** — Deploy the v0.3.0 LoRA profile on four DGX Spark nodes. Start on rank 0. Read the guide in full before running commands. Use the actual hosts and paths from the operator or the existing fleet configuration. Ask for missing hosts instead of guessing. Reuse verified files and healthy services. Do not interrupt active workloads or overwrite an existing deployment without the operator’s approval.
 >
 > Verify the release checksum, 200G ring, 16 × 1M slots and up to 128 GiB of NVMe cache per node. Test an API request and report the dashboard and API endpoints. Keep keys out of output and logs. Stop on failed checks. This is a Markdown guide, never pipe it to a shell.
 >
@@ -8,14 +8,18 @@
 
 ---
 
-## 0. Target Architecture & Default Production Profile (`sparking v0.2.1`)
+## Required adapter
+
+This build serves only `deepseek-v4.1-flash-uncensored`. All ranks need the same `abliteration-lora.gguf` from [mrfakename](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/tree/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7) (MIT). The adapter changes model behavior and can reduce refusals. Keep access private and evaluate the adapted model before opening access. Do not use a pre-merged checkpoint. No GLP file is needed.
+
+## 0. Target Architecture & Default Production Profile (`sparking v0.3.0`)
 
 - **Model**: Official `deepseek-ai/DeepSeek-V4.1-Flash-1214` native weights (native FP8/MXFP4/BF16 format — **zero added quantization, zero expert pruning, zero relaxed acceptance (`RELAX=0`), and `ENABLE_OEA=0` zero lossy multi-user MoE re-routing by default**; optional `.safetensors` overlays supported via `dsw_patch`).
 - **Default Context Slots (Full-Scale, Do NOT Downgrade)**: **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) enabled out of the box — every single one of the 16 concurrent slots gets the full 1M context window (`16M` aggregate slot capacity), with automatic `3003 MHz` GPU clock lock, Cortex-X925 core/IRQ isolation, and `0 MiB` Swap across all 4 nodes.
 - **Default Local NVMe KV Cache Pool (`io_uring` Zero-Copy `READ_FIXED/WRITE_FIXED`, Explicit Disk Notice to User)**: **`128 GiB` per node on local PCIe 5.0 ×4 NVMe SSD** (`--disk-gib 128`, 4 nodes = **`512 GiB` cluster KV Cache pool**, stored in `~/dsgb10/spill`, **`14.84 GB/s/disk` (`102.3%` spec) read / `13.08 GB/s/disk` (`100.6%` spec) write**, `59.36 GB/s` 4-node aggregate). **Explicitly inform the user** that this directly allocates up to `128 GiB` of local hard-drive space on each DGX Spark as a persistent L2 KV Cache pool; users with tighter disks can override via `DISK_GIB=<N>`.
-- **Engine**: `sparking v0.2.1` for CUDA 13.5.1, built with full LTO.
+- **Engine**: `sparking v0.3.0` for CUDA 13.5.1, built with Release defaults.
   Use `--encoding 1214`, `--max-tokens 262144` and `DSGB10_SCHED_PD=1`.
-  Start with `DSGB10_PD_POLICY=normal` and select `auto` for interleaved agents.
+  Start with `DSGB10_PD_POLICY=auto` for interleaved agents.
   See the [benchmark results](README.md) and [measurement guide](docs/GUIDE.md#benchmark-records).
 - **Services on Rank 0**:
   - Unified Single-Port Pure C++20 Single-Page Console & Multi-Protocol Agent Gateway (`sparking_webui` / `dsgb10_webui`, ~14 MiB RAM, auto-detects `~/dsgb10/fleet.conf` for 4-node live GPU temps/power/load, live zero-restart API Key viewing/editing/rotation, live zero-restart P/D scheduler policy switching `prefill/auto/decode/custom`, live Request Inspector, and full OpenAI Chat/Completions/Responses + Anthropic Messages + SGLang APIs): `http://<rank0-ip>:8000/`
@@ -54,22 +58,23 @@ Checklist:
 
 ---
 
-## 2. Pull Prebuilt `sparking v0.2.1` ARM64 Release Bundle (Zero Compilation)
+## 2. Pull Prebuilt `sparking v0.3.0` ARM64 Release Bundle (Zero Compilation)
 
 Fetch the verified `aarch64` `sm_121a` CUDA 13.5 Full-LTO release tarball on Rank 0:
 
 ```bash
-RELEASE_TAG="v0.2.1"
+RELEASE_TAG="v0.3.0"
 TARBALL="sparking-${RELEASE_TAG}-aarch64-sm121a-cu135.tar.gz"
 BASE_URL="${GH_MIRROR:-}https://github.com/tu95/sparking/releases/download/${RELEASE_TAG}"
 
-mkdir -p ~/sparking-release && cd ~/sparking-release
+mkdir -p ~/sparking-release && cd ~/sparking-release || exit 1
+for f in abliteration-lora.gguf LICENSE-LoRA.txt; do curl -fL --retry 3 -o "$f" "$BASE_URL/$f" || exit 1; done
 curl -fL --retry 3 -o "$TARBALL" "${BASE_URL}/${TARBALL}"
 curl -fL --retry 3 -o SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"
 
 # Verify SHA-256 (fail-closed)
 sha256sum -c SHA256SUMS.txt || exit 1
-echo "61cfa7ac1afec89f9b26c99d8b72f9a70512a033f448ccbefbfe670d92c4750c  $TARBALL" | sha256sum -c - || exit 1
+echo "88c27fb384bacc4040f795d7bcff7c72003203004922e30eaf883951db879b33  abliteration-lora.gguf" | sha256sum -c - || exit 1
 
 # Extract standalone bundle
 tar -xzf "$TARBALL"
@@ -78,7 +83,7 @@ ls -la "$BUNDLE_DIR/bin" "$BUNDLE_DIR/scripts"
 ```
 
 Included prebuilt binaries in `$BUNDLE_DIR/bin/` (all verified `aarch64` / `sm_121a`):
-- `dsgb10_rank` — 4-rank TP=4 `sparking` inference engine (CUDA 13.5.1 `FULL-LTO`, `0` spill kernels, CED prefill and wide speculative decode)
+- `dsgb10_rank` — 4-rank TP=4 `sparking` inference engine (CUDA 13.5.1, CED prefill and wide speculative decode)
 - `dsfront` — OpenAI-compatible Rust HTTP frontend (`--encoding 1214`, Prometheus `/metrics`, Vision/Video, predicted outputs)
 - `dsgb10_webui` — Pure C++20 4-node real-time GPU telemetry & multi-concurrency benchmark Web UI
 - `cx7_tx_tag` — ConnectX-7 RDMA-TX EtherType tagging daemon for switchless hardware ASIC hairpin forwarding
@@ -94,7 +99,7 @@ umask 077
 for h in "${NODES[@]}"; do
   ssh "$h" 'mkdir -p ~/dsgb10/{bin,hairpin,weights,engram,spill,logs,service}'
   scp "$BUNDLE_DIR/tools/stack4/cfmlp_cml.bin" "$h:~/dsgb10/cfmlp_cml.bin"
-  scp "$BUNDLE_DIR/bin/dsgb10_rank" "$h:~/dsgb10/bin/dsgb10_rank"
+  scp "$HOME/sparking-release/abliteration-lora.gguf" "$h:~/dsgb10/abliteration-lora.gguf" || exit 1
 done
 
 if [ ! -f ~/dsgb10/api-key ]; then
@@ -103,7 +108,7 @@ if [ ! -f ~/dsgb10/api-key ]; then
 fi
 ```
 
-*(Optional build from source: `git clone https://github.com/tu95/sparking.git`, build engine with `cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc -DDSGB10_LTO=FULL && cmake --build engine/build -j20`, and build `dsfront` with `cd frontend && cargo build --release`.)*
+*(Optional build from source: `git clone --branch v0.3.0 https://github.com/tu95/sparking.git`, build engine with `cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$HOME/cuda135/bin/nvcc && cmake --build engine/build --target dsgb10_rank dsgb10_webui -j2`, and build `dsfront` with `cd frontend && cargo build --release`.)*
 
 ---
 
@@ -146,11 +151,10 @@ fi
 
 ### 4.2 Convert Per-Rank `.dsw` (`72.38 GiB/rank`) & Pack Engram Shards (`50.69 GB/rank`)
 
-Check each rank’s configured paths first. Reuse verified weights, shards and hash maps. On a fresh installation, the release bundle needs this additional hash map generator from the repository. Use Python 3.12 and stop if the generated map fails validation.
+Check each rank’s configured paths first. Reuse verified weights, shards and hash maps. The release bundle includes the hash map generator. Use Python 3.12 and stop if the generated map fails validation.
 
 ```bash
 MAP_TOOL="$BUNDLE_DIR/make_hashmap_stdlib.py"
-curl -fsSL --retry 3 -o "$MAP_TOOL" https://raw.githubusercontent.com/tu95/sparking/625929e338bb63650a4f2735f9da4d0145c16745/engine/engram/py/make_hashmap_stdlib.py || exit 1
 echo "5c3ff79c656761291854f983d9e7b8bc56f37597d450651608a8769296dc5048  $MAP_TOOL" | sha256sum -c - || exit 1
 python3.12 "$MAP_TOOL" "$CKPT" "$HOME/dsgb10/engram/engram_hashmap.bin" || exit 1
 ```
@@ -171,25 +175,26 @@ For each rank including rank 0, place its `rank{r}.dsw` at `RANK{r}_WEIGHTS`, th
 
 ---
 
-## 5. Mandatory GB10 Unified Memory Hygiene (Drop Clean Page Cache Before Start)
+## 5. Check memory before starting
 
-Run on **all 4 nodes** right before starting the engine so Linux page cache never shrinks the RAM `session store`:
+Check available memory on all four nodes. The production launcher can tune clocks, IRQ affinity, caches and swap. Review its settings before starting on shared hosts.
 
 ```bash
 for h in "${NODES[@]}"; do
-  ssh "$h" 'sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null && free -h | sed -n "1,2p"'
+  ssh "$h" 'free -h | sed -n "1,2p"'
 done
 ```
 
 ---
 
-## 6. Start `sparking v0.2.1` (`:8888`) and Pure C++20 Multi-Node Web UI (`:8000`)
+## 6. Start `sparking v0.3.0` (`:8888`) and Pure C++20 Multi-Node Web UI (`:8000`)
 
 > **User Disk Notice**: By default, `serve-tp4-ring-cu135.sh` opens all **`16 × 1M` full-context slots** (`--max-ctx 1048576 --slots 16 --big-slots 16`) and allocates **`128 GiB` of local NVMe disk per node** (`--disk-gib 128`, 4 nodes = `512 GiB` total) in `~/dsgb10/spill` as the persistent `io_uring` KV Cache pool. Clearly let the user know this directly uses up to `128 GiB` of local disk per node (override with `DISK_GIB=<N>` if needed).
 
 ```bash
+"$BUNDLE_DIR/scripts/serve-tp4-ring-cu135.sh" check || exit 1
 CKPT="$CKPT" \
-MODEL_NAME="${MODEL_NAME:-deepseek-v4.1-flash-1214}" \
+MODEL_NAME="${MODEL_NAME:-deepseek-v4.1-flash-uncensored}" \
 DSGB10_ADDR="${DSGB10_ADDR:-127.0.0.1}" \
 DSGB10_PORT="${DSGB10_PORT:-8888}" \
 DSGB10_ENCODING=1214 \
@@ -197,7 +202,7 @@ MAX_TOKENS=262144 \
 DISK_GIB=128 \
 ENGRAM_PREFAULT=1 \
 ENABLE_OEA=0 \
-DSGB10_PD_POLICY=normal \
+DSGB10_PD_POLICY=auto \
 "$BUNDLE_DIR/scripts/serve-tp4-ring-cu135.sh" start
 ```
 
@@ -209,7 +214,7 @@ nohup "$BUNDLE_DIR/bin/dsgb10_webui" \
   --addr "$RANK0_IP" --port 8000 \
   --web-dir "$BUNDLE_DIR/web" \
   --fleet "$HOME/dsgb10/fleet.conf" \
-  --model "${MODEL_NAME:-deepseek-v4.1-flash-1214}" \
+  --model "${MODEL_NAME:-deepseek-v4.1-flash-uncensored}" \
   --slots 16 --max-ctx 1048576 \
   --upstream "http://127.0.0.1:${DSGB10_PORT:-8888}" \
   --upstream-key "$HOME/dsgb10/api-key" \
@@ -237,6 +242,7 @@ grep -E "session store:" ~/dsgb10/service/logs/rank.0.log | tail -n 5
 
 # 2. /v1/models + --encoding 1214 control-token injection guard check
 MODEL_NAME=$(local_api http://127.0.0.1:8888/v1/models | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])') || exit 1
+[[ "$MODEL_NAME" == deepseek-v4.1-flash-uncensored ]] || exit 1
 local_api -H "Content-Type: application/json" \
   http://127.0.0.1:8888/v1/chat/completions \
   -d '{
@@ -250,3 +256,23 @@ local_api -H "Content-Type: application/json" \
 # 3. Multi-node Web UI check (verify 4 nodes report live GPU temps)
 curl -sf "http://${RANK0_IP}:8000/status" | python3 -c 'import sys,json; d=json.load(sys.stdin); print([(g["index"], g.get("node"), g["temp"], g.get("power")) for g in d["hardware"]["gpus"]])'
 ```
+
+
+## Adapter verification and rollback
+
+The preflight checks the GGUF on all four hosts at the same absolute path. The default is `$HOME/dsgb10/abliteration-lora.gguf` expanded by rank 0. Override `LORA_FILE` if necessary. Use a private API key and a trusted network. Evaluate responses before exposing the adapted model to clients.
+
+The optional GPU probe uses a small CUDA allocation on one idle Spark. It validates rank-2 linear residuals against a CPU reference across 39 shapes. It does not evaluate model behavior.
+
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  cd "$work"
+  touch lr.h
+  ln -s "${LORA_FILE:-$HOME/dsgb10/abliteration-lora.gguf}" adapter.gguf
+  "$BUNDLE_DIR/bin/lora_probe"
+)
+```
+
+Keep the previous release, its settings, API key and cache separate. To roll back in a maintenance window, drain requests, stop this service and its panel, restore the earlier launch settings and use the previous matching engine, frontend and dashboard. Confirm the expected model list before reopening traffic.

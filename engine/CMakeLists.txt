@@ -51,3 +51,6 @@ endforeach()
 foreach(dir server comm model)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../fleet/homelab.conf ${CMAKE_BINARY_DIR}/${dir}/fleet.conf COPYONLY)
 endforeach()
+
+# Run from a directory with lr.h and the release adapter as adapter.gguf.
+add_executable(lora_probe EXCLUDE_FROM_ALL lora_probe.cu)

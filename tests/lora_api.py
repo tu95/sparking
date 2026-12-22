@@ -2,7 +2,7 @@
 import json, socket, struct, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from pathlib import Path
 BASE='deepseek-v4.1-flash'
-ALT=BASE+'-weightless'
+ALT=BASE+'-uncensored'
 def run(d,dual):
     seen=[]
     uds=socket.socket(socket.AF_UNIX)
@@ -12,7 +12,7 @@ def run(d,dual):
     def mock():
         c,_=uds.accept()
         def send(t,b): c.sendall(struct.pack('<IHH',len(b),t,0)+b)
-        name=(BASE+('+glp40-v3' if dual else '')).encode()
+        name=(BASE+('+lora1214' if dual else '')).encode()
         send(129,struct.pack('<6I',1,131072,129280,1,16,len(name))+name)
         with c, c.makefile('rb') as f:
             while h:=f.read(8):
@@ -39,16 +39,16 @@ def run(d,dual):
             assert proc.poll() is None
             try:
                 code,out=call('models')
-                if code==200 and (not dual or len(out['data'])==2): break
+                if code==200 and (not dual or len(out['data'])==1): break
             except OSError:pass
             time.sleep(.05)
-        assert [x['id'] for x in out['data']]==([BASE,ALT] if dual else [BASE]),out
+        assert [x['id'] for x in out['data']]==([ALT] if dual else []),out
         msg=[dict(role='user',content='Write one letter. '*24)]
         for ep,fields in [('chat/completions',dict(messages=msg,max_tokens=4)),('completions',dict(prompt='Hello '*35,max_tokens=4)),('responses',dict(input='Hello '*35,max_output_tokens=16)),('messages',dict(messages=msg,max_tokens=4))]:
-            for model in (BASE,ALT,BASE,ALT):
+            for model in (BASE,ALT,BASE+'-weightless',ALT):
                 before=len(seen)
                 code,out=call(ep,dict(model=model,**fields))
-                if model==ALT and not dual:
+                if model!=ALT or not dual:
                     assert 400<=code<500 and len(seen)==before,(ep,code,out)
                     continue
                 assert code==200 and out['model']==model and len(seen)==before+1,(ep,code,out,seen)

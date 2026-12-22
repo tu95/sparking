@@ -154,8 +154,7 @@ function heatAt(t) {
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
 
-/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
-   its fallback all use that rule ---- */
+/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; only used in the request history ---- */
 const MIN_READ = 512;
 const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
 const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
@@ -167,42 +166,44 @@ function bestRead(best, reqs) {
   return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
 }
 
-/* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
-   tooltip and in Requests; the per-slot lines are in Slots ---- */
-function drawHero(live, hist, reqs, best, slots, total) {
-  const generating = live.state === "generating", reading = live.state === "reading";
-  // the live rate while generating, else the newest finished request's that has one
-  const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
-  const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
-  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : total > 1 && liveDec ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}`);
-  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
-  $("#dec-v").classList.toggle("idle", !liveDec);
-  $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
-  html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
-  hoverChart($("#dec-chart"), tail(hist.tok_s));
-  const bd = best.decode, bp = bestRead(best, reqs), conv = M.conversation;
-  const act = slots.filter(x => x.is_processing).length;
-  text($("#dec-sub"), total > 1 ? act ? BTI18N.t('hero.slotsBusy', { total, active: act }) : BTI18N.t('hero.slotsIdle', { total }) : act ? BTI18N.t('hero.oneSlotBusy') : BTI18N.t('hero.oneSlotIdle'));
-  $("#dec-v").title = [bd ? BTI18N.t('hero.bestDecodeTitle', { rate: fmt(bd.tok_s, 1), id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }) : "",
-    cached(conv, live) ? BTI18N.t('hero.chatCachedLine', { n: conv.parked, gib: gib(conv.bytes) }) : ""].filter(Boolean).join("\n");
-
-  // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
-  // few tokens past its cache has no meaningful rate)
-  const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
-  const pre = livePre ? live.prefill_tok_s_mean : lastPre;
-  html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
-  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
-  $("#pre-v").classList.toggle("idle", !livePre);
-  $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
-  const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
-  html($("#pre-chart"), miniChart(pa, livePre ? "var(--accent)" : "var(--fg-2)", "rgba(154,164,173,.08)", pre));
-  hoverChart($("#pre-chart"), pa);
-  const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
-  const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
-  $("#pre-v").title = [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
-    bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n");
+// Show only samples from the current active period. Never substitute completed requests.
+const speedSeries = {dec: [], pre: []};
+function liveRates(live, slots) {
+  const active = live.state === "reading" || live.state === "generating";
+  const decoding = active && (live.state === "generating" || slots.some(s => s.is_processing && s.state === "decode"));
+  const reading = active && (live.state === "reading" || slots.some(s => s.is_processing && s.state === "prefill"));
+  const positive = n => num(n) && n > 0 ? n : 0;
+  return {dec: decoding ? positive(live.tok_s) : 0,
+          pre: reading ? positive(live.prefill_tok_s_mean) : 0};
+}
+function drawHero(live, slots, total) {
+  const rates = liveRates(live, slots);
+  const now = Math.floor(Date.now() / 1000);
+  for (const id of ["dec", "pre"]) {
+    const value = rates[id], running = value > 0;
+    const el = $("#" + id + "-v"), chart = $("#" + id + "-chart");
+    const samples = speedSeries[id];
+    if (!running || (samples.length && now - samples[samples.length - 1].time > 2)) samples.length = 0;
+    if (running) {
+      if (samples.length && samples[samples.length - 1].time === now) samples.pop();
+      samples.push({time: now, value});
+      while (samples.length && samples[0].time <= now - HIST) samples.shift();
+    }
+    const line = Array(HIST).fill(null);
+    for (const s of samples) line[HIST - 1 - (now - s.time)] = s.value;
+    html(el, (running ? fmt(value, id === "dec" ? 1 : 0) : "0") + "<small>tok/s</small>");
+    el.classList.toggle("idle", !running);
+    el.style.color = running ? "var(--accent)" : "";
+    el.title = "";
+    html(chart, miniChart(line, "var(--accent)", "rgba(255,122,61,.14)", value));
+    hoverChart(chart, line);
+  }
+  text($("#dec-k"), BTI18N.t("hero.decode"));
+  text($("#pre-k"), BTI18N.t("hero.prefill"));
+  const count = slots.filter(s => s.is_processing && s.state === "decode").length;
+  text($("#dec-sub"), rates.dec && total > 1 ? BTI18N.t("hero.slotsBusy", {total, active: count}) : "");
+  const p = live.state === "reading" && live.prefill_progress;
+  text($("#pre-sub"), p && p.total > 0 ? fmt(p.done) + " / " + fmt(p.total) + " tok" : "");
 }
 
 /* ---- pure GPU unified-memory hero card (single-node or multi-node cluster with per-node temps) ---- */
@@ -923,7 +924,7 @@ function draw() {
   $("#none").hidden = !none;
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
-  drawHero(live, hist, reqs, M.best || {}, slots, total);
+  drawHero(live, slots, total);
   if (!none) drawGpuHero(M.hardware || {}, M.hardware_static || {}, eng, M.totals || {});
   drawTabs(live, reqs, slots, total, (M.hardware || {}).gpus || []);
   // only the open pane is drawn; the others are drawn when opened
@@ -1020,10 +1021,19 @@ function stream(path, receive, status) {
   window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
   return connect;
 }
+let staleLiveTimer;
+function clearLiveRates() {
+  clearTimeout(staleLiveTimer);
+  if (M) M.live = {...M.live, state: "offline", tok_s: 0, prefill_tok_s_mean: 0, prefill_progress: null};
+  drawHero({}, [], 0);
+}
 const connectState = stream(() => "api/state/stream", data => {
+  clearTimeout(staleLiveTimer);
+  staleLiveTimer = setTimeout(clearLiveRates, 3500);
   M = data; settle(M.models || [], true); $("#auth").hidden = true; draw();
 }, state => {
   if (state === "locked" || state === "offline") {
+    clearLiveRates();
     $("#auth").hidden = state !== "locked"; M = null;
     setState("offline", state === "locked" ? BTI18N.t('ui.locked') : BTI18N.t('ui.offline'));
   }

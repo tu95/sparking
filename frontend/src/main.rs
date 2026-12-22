@@ -127,11 +127,7 @@ fn serve(args: &[String]) {
     if api_key.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
-    let model_name = opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash".into());
-    if model_name.ends_with("-weightless") {
-        eprintln!("--model-name is the base name, the weightless alias is reserved");
-        std::process::exit(2);
-    }
+    let model_name = dsfront::protocol::GLP_MODEL.to_owned();
     let cfg = ServerConfig {
         model_name,
         api_key,

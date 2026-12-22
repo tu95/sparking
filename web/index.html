@@ -19,7 +19,7 @@
 <script src="web/i18n.js?v=0215"></script>
 <script defer src="web/bench.js?v=0215"></script>
 <script defer src="web/api-hub.js?v=0215"></script>
-<script defer src="web/app.js?v=0215"></script>
+<script defer src="web/app.js?v=live0216"></script>
 </head>
 <body>
 
@@ -55,11 +55,11 @@
   <!-- decode, prefill and unified-memory GPU overview -->
   <section class="hero" aria-label="Speed and GPU status" data-i18n-aria-label="static.main.heroAriaLabel">
     <div class="col dec">
-      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">0<small>tok/s</small></div><div class="sub" id="dec-sub"></div></div>
       <div class="ch big" id="dec-chart"></div>
     </div>
     <div class="col pc">
-      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">0<small>tok/s</small></div><div class="sub" id="pre-sub"></div></div>
       <div class="ch big" id="pre-chart"></div>
     </div>
     <div class="none" id="none" hidden></div>

@@ -1,3 +1,4 @@
+#include "lr.h"
 // Prefill GEMMs (M5): chunks of M = 128..8192 rows at per-rank TP=4 shapes, on tensor cores, reading
 // the decode weight layouts unchanged (L1 tile_fp8, L2 = bf16 rows through tile_fp8, L3 tile_fp4):
 //  - gemm_fp8_p: FP8 x FP8 block-scaled GEMM (mma.sync kind::mxf8f6f4.block_scale m16n8k32), a
@@ -9319,6 +9320,8 @@ void launch_down_p24a(MoePArgs a, const MoePWs& b, int M, int E, int B, bool h, 
 
 void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, cudaStream_t st) {
   gemm_fp8_any(xq, xs, M, segs, nseg, K, kEpiBf16, nullptr, nullptr, 0, st);
+  if ((K==2048||K==576)&&M>0) for(int i=0;i<nseg;i++)
+    if(segs[i].N==5120) lr1214::add(segs[i].W,xq,xs,M,K,segs[i].y,false,st);
 }
 
 void gemm_fp8_sum4_p(const uint8_t* xq0, const uint8_t* xs0, size_t xq_rank_stride, size_t xs_rank_stride,
@@ -9332,6 +9335,7 @@ void gemm_fp8_sum4_p(const uint8_t* xq0, const uint8_t* xs0, size_t xq_rank_stri
   else if (variant == 4) launch_gemm_fp8_sum4<64, 128, 32, 32, 4, 2, false>(a, st);
   else if (variant == 5) launch_gemm_fp8_sum4<128, 128, 64, 64, 2, 1, true>(a, st);
   else launch_gemm_fp8_sum4<64, 128, 32, 32, 3, 2, false>(a, st);
+  if(N==5120&&K==2048)lr1214::add(W0,xq0,xs0,M,K,out,false,st,xq_rank_stride,xs_rank_stride);
 }
 
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st) {

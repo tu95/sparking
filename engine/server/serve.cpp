@@ -2162,10 +2162,18 @@ class Server {
     const int rr_max = rr_raw == 0 ? 0
                                    : (rr_raw == 1 ? (o_.small_rows > 0 ? o_.small_rows : model::kMaxSessRows)
                                                   : std::min(rr_raw, kReplay - 1));
+    // Only an initial, non-strict Auto prefill can lend the GPU to existing
+    // decoders. A resume may already be constructing a batch in run().
+    // Keep this plan fixed: c.next can start lookup for the following chunk.
+    const bool mix = !resume && ced && sched_pd_enabled() && pd_.mode == kPdAuto &&
+                     !rot_.empty() && has_resident_decode(s);
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false;
+    // The standalone dashboard tails rank 0. Send only completed work, never prompt content.
+    double pf_sample_start = now_s();
+    bool pf_sample_open = false;
     while (pos < n) {
       if (Io::cancelled(f.rq)) {
         cancelled = true;
@@ -2182,6 +2190,7 @@ class Server {
       // (compressor_emit sets 255 + auto-finalizes 64-key pages), DSpark windows (launch_spec accept+draft), snapshots
       // (R<=8 + draft<=7 -> 143<256 ring slots), tetris_states, pld_hist, and S->pf.
       auto pf_chunk_len = [&](int left) {
+        if (mix) return mixed_rows(left, o_.prefill_rows);
         const int step =
             (sched_pd_enabled() && pd_.mode != kPdDecode && !rot_.empty() &&
              o_.prefill_rows > 16384 && o_.prefill_rows <= 18432)
@@ -2281,6 +2290,8 @@ class Server {
         c.next = (!rest_reuse_fast && (rest > o_.small_rows || ((ced || !step_ok) && rest > 0)))
                      ? pf_chunk_len(rest)
                      : 0;
+        // Do not leave a pending lookup or prefill L2 policy across a decode.
+        if (mix) c.next = 0;
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -2304,8 +2315,22 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
-      if (web_) web_->on_slot_prefill_progress(s, pos, n, q, now_s() - t0);
+      if (web_) {
+        web_->on_slot_prefill_progress(s, pos, n, q, now_s() - t0);
+      } else if (!last && !reuse_fast) {
+        const double end = now_s();
+        std::fprintf(stderr, "serve: pfchunk %d %d %d %d %.9f %.6f\n",
+                     pos, n, q, R, end - pf_sample_start, dswebui::now_epoch_sec());
+        pf_sample_start = end;
+        pf_sample_open = true;
+      }
+      if (mix && !last && !g_stop && !Io::cancelled(f.rq)) {
+        // Non-final prefill drained above. Only decode commands are allowed:
+        // another prefill could overwrite CED replay rows and image state.
+        if (lend_decode(s)) pf_sample_start = now_s();
+      }
     }
+    if (pf_sample_open) std::fputs("serve: pfchunk end\n", stderr);
     if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
       c.op = kCmdImages;
@@ -2553,10 +2578,59 @@ class Server {
     return ret_why;
   }
 
+  // Short tails fit in the last chunk when the device supports it.
+  static int mixed_rows(int left, int cap) {
+    const int step = std::min(cap, 8192);
+    return left <= std::min(cap, step + 512) ? left : step;
+  }
+
+  bool resident_decode(const Flight& f, int pf_slot) {
+    if (f.out.empty() || f.t_done > 0 || Io::cancelled(f.rq)) return false;
+    const auto* session = find(f.rq.h.session_id);
+    if (!session || session->slot < 0 || session->slot == pf_slot) return false;
+    return slot_[session->slot] == f.rq.h.session_id && fits(session->slot, need_clamped(f.rq));
+  }
+
+  bool has_resident_decode(int pf_slot) {
+    for (const auto& f : rot_) if (resident_decode(f, pf_slot)) return true;
+    return false;
+  }
+
+  bool lend_decode(int pf_slot) {
+    std::vector<Flight> batch;
+    std::vector<size_t> idx;
+    const double start = now_s();
+    for (size_t i = 0; i < rot_.size(); ++i) {
+      auto& f = rot_[i];
+      if (!resident_decode(f, pf_slot)) continue;
+      f.paused_s += start - f.t_paused;
+      idx.push_back(i);
+      batch.push_back(std::move(f));
+    }
+    if (batch.empty()) return false;
+    std::vector<uint32_t> why(batch.size());
+    decode_batch(batch, false, why, 1, 2);
+    // No slot allocation or recursive admission. Restore the FIFO positions
+    // before finish() can release a session and make a held turn ready.
+    const double end = now_s();
+    for (size_t k = batch.size(); k-- > 0;) {
+      if (why[k] == kPaused || why[k] == kTurn) {
+        batch[k].t_paused = end;
+        rot_[idx[k]] = std::move(batch[k]);
+      } else {
+        rot_.erase(rot_.begin() + (std::ptrdiff_t)idx[k]);
+      }
+    }
+    for (size_t k = 0; k < batch.size(); ++k)
+      if (why[k] != kPaused && why[k] != kTurn) finish(batch[k], why[k]);
+    return true;
+  }
+
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop, B3) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int min_steps = 1) {
+  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why,
+                    int min_steps = 1, int yield_steps = 0) {
     const int n = (int)fl.size();
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
@@ -2639,6 +2713,12 @@ class Server {
     const int eff_min_steps = std::max(1, min_steps);
     auto check_pause = [&](bool ends, int steps_now) {
       if ((ctl & kCtlPause) != 0) return;
+      // The unfinished prefill is not in ready_. Stop via the regular
+      // cross-rank pause protocol, retaining queued verified tokens.
+      if (yield_steps > 0 && steps_now >= yield_steps) {
+        m_.set_ctl(ctl |= kCtlPause);
+        return;
+      }
       if (!ready_.empty() || io_.submit_waiting() || !wait_.empty()) {
         maybe_reload_pd_policy();
         int dyn_min = eff_min_steps;

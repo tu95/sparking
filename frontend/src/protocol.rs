@@ -24,8 +24,8 @@ pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
 pub const FLAG_GLP: u32 = 1 << 5;
 pub const GLP_SESSION: u64 = 1 << 62;
-pub const GLP_MODEL: &str = "deepseek-v4.1-flash-weightless";
-pub const GLP_CAP: &str = "+glp40-v3";
+pub const GLP_MODEL: &str = "deepseek-v4.1-flash-uncensored";
+pub const GLP_CAP: &str = "+lora1214";
 pub const FLAG_LOGPROBS: u32 = 4;
 /// vision: the image part (vision::payload) follows prompt[]
 pub const FLAG_IMAGES: u32 = 8;

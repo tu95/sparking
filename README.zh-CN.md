@@ -1,14 +1,20 @@
 [English](README.md) · **简体中文**
 
-**GLP-40 源码版** · [申请文件和启动双模型](#glp40)。下方的一键部署命令仅安装原版。
+# SparKing v0.3.0 · LoRA 版
+
+**本标签只提供 `deepseek-v4.1-flash-uncensored`。** 用 DeepSeek V4.1 Flash 1214 原始权重，另加载 mrfakename 的 [秩 2 适配器](https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/tree/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7)。这会改变输出，可能减少拒答。请限制访问范围，按用途验证行为。需要原版模型请用 [v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1)。
+
+[下载运行包、GGUF、MIT 许可和校验表](https://github.com/tu95/sparking/releases/tag/v0.3.0)，按[部署指南](DEPLOY_AGENT.md)配置。启动前会核对四台的适配器。单独运行 `scripts/serve-tp4-ring-cu135.sh check` 只检查适配器和程序。面板空闲时速度归零。Auto 模式让长提示预填充和已有解码交错执行。
+
+**下方图表、API 对比和跑分均为此前基础模型记录。** 本次未对加载适配器后的模型重新跑分。
 
 <a id="agent-deploy"></a>
 
 **交给 Agent 部署** · 把下面这段发给能在主节点（Rank 0）执行命令、能通过 SSH 连接其余三台机器的 Agent。
 
 ```bash
-# 请执行下面的命令，按返回的指南在四台机器上部署 sparking v0.2.1，验证 API 并报告访问入口，不要输出密钥。
-curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c0f9343c445007932a35f9a8cb15ab/DEPLOY_AGENT.md
+# 请执行下面的命令，按返回的指南在四台机器上部署 sparking v0.3.0，验证 API 并报告访问入口，不要输出密钥。
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/v0.3.0/DEPLOY_AGENT.md
 ```
 
 [![四台 DGX Spark 直连实机与 v0.2.1 实测数据，含不同并发数的解码吞吐量和长文首字延迟](assets/zh/sparking-v0.2.1.jpg)](assets/zh/sparking-v0.2.1.jpg)
@@ -17,9 +23,9 @@ curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c
 
 四台机器通过 200G 环网直连，运行 **DeepSeek V4.1 Flash 1214**。保留原生 FP8、MXFP4 和 BF16 权重，不额外量化权重或裁剪专家。ConnectX-7 网卡负责跨节点转发，200G 环网实测达到 **196.0 Gb/s**。
 
-[下载 v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [部署步骤](DEPLOY_AGENT.md) · [使用指南](docs/GUIDE.md) · [版本记录](CHANGES.md)
+[下载 v0.3.0](https://github.com/tu95/sparking/releases/tag/v0.3.0) · [部署步骤](DEPLOY_AGENT.md) · [使用指南](docs/GUIDE.md) · [版本记录](CHANGES.md)
 
-[性能压榨率](#hardware-efficiency) · [Agent 实测](#agent-runs) · [GLP 源码与使用](#glp40)
+[性能压榨率](#hardware-efficiency) · [Agent 实测](#agent-runs)
 
 ## 四机实测
 
@@ -165,29 +171,6 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
 [全部复测命令](docs/GUIDE.md#agent-simulation-and-distinct-prompts) · [七组原始记录](assets/benchmarks.json)
 
 </details>
-
-<a id="glp40"></a>
-
-## 使用 GLP-40 双模型
-
-[GLP 源码分支](https://github.com/tu95/sparking/tree/glp40) · [GGUF 读取器](./engine/model/glp.h) · [CUDA 投影核](./engine/model/glp.cu) · [启动脚本](./scripts/serve-glp40.sh)
-
-请自行向[模型发布方](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40)申请访问权限。获批后下载 `glp.dsv41-flash-1214-GLP-40-L1-30.gguf`，按授权范围放在四台机器相同的绝对路径下。默认目录为 `$HOME/dsgb10/glp/`，可通过 `GLP_FILE` 指定完整路径。仓库不分发权重。
-
-此功能需要包含 GLP 的前端和引擎。顶部的 v0.2.1 部署命令只安装原版。[配置和校验步骤](./GLP-local.md)中说明了如何加载另行授权的 GGUF 文件。
-
-已经按[构建指南](GLP-local.md)编译好 GLP 版并完成四机基础配置后，进入主节点的 `glp40` 分支根目录执行。下方 `start` 适用于已停机的集群。若原版正在运行，请在维护窗口改用 `restart`。
-
-```bash
-./scripts/serve-glp40.sh check
-./scripts/serve-glp40.sh start
-```
-
-1. **确认服务已加载**。沿用原有 API 地址和密钥，查询 `GET /v1/models`，确认下面两个模型名都在列表中。
-2. **选择模型**。请求中的 `model` 填 `deepseek-v4.1-flash` 使用原版，填 `deepseek-v4.1-flash-weightless` 启用 GLP。省略时默认使用原版。
-3. **切换请求**。`/v1/chat/completions`、`/v1/completions`、`/v1/responses` 和 `/v1/messages` 均支持按请求切换，无需重启。两种模式分别管理会话，首次切换时可能需要重新预填充。
-
-上述压榨率和准确率均来自原版。GLP 版尚无同条件性能或准确率数据。
 
 ## 快速开始
 

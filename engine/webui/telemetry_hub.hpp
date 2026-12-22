@@ -461,6 +461,16 @@ private:
     uint64_t prev_up_ttft_cnt_ = 0;
     std::chrono::steady_clock::time_point prev_up_scrape_ts_{};
     double upstream_live_tok_s_ = 0.0;
+    // Serial prefill loop on rank 0. Sample timestamps exclude old lines after a log reopen.
+    struct PrefillSample {
+        int done = 0, total = 0, cached = 0;
+        double rate = 0, timestamp = 0;
+    } pf_sample_;
+    bool live_chunk(double now) const {
+        return !has_direct_slot_hooks_ && upstream_running_ > 0 && pf_sample_.rate > 0 &&
+               now >= pf_sample_.timestamp && now - pf_sample_.timestamp < 3.5 &&
+               std::chrono::steady_clock::now() - prev_up_scrape_ts_ < std::chrono::seconds(3);
+    }
     int32_t last_plan_reused_ = 0;
     uint64_t last_plan_req_id_ = 0;
 

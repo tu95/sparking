@@ -257,7 +257,7 @@ bool in_git_tree(const std::string& dir) {
 }
 
 struct Args {
-  std::string glp_file;
+  std::string lora_file;
   std::string fleet;  // the fleet file ("": fleet.conf beside this executable)
   int rank = -1;
   std::string mode = "prefill";
@@ -384,10 +384,10 @@ Args parse(int argc, char** argv) {
     else if (s == "--prefill-rows") a.prefill_rows = std::atoi(val().c_str());
     else if (s == "--top-p") a.top_p = std::atof(val().c_str());
     else if (s == "--top-k") a.top_k = std::atoi(val().c_str());
-    else if (s == "--glp-file") {
-      if (!a.glp_file.empty()) die("duplicate --glp-file");
-      a.glp_file = val();
-      if (a.glp_file.empty() || a.glp_file.front() != '/') die("--glp-file needs an absolute path");
+    else if (s == "--lora-file") {
+      if (!a.lora_file.empty()) die("duplicate --lora-file");
+      a.lora_file = val();
+      if (a.lora_file.empty() || a.lora_file.front() != '/') die("--lora-file needs an absolute path");
     }
     else if (s == "--socket") a.socket = val();
     else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
@@ -693,19 +693,18 @@ int main(int argc, char** argv) {
   ro.proxy_cpu = proxy_cpu;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
-  // All ranks participate, including base-only ranks. Every successful load pins the
-  // complete GGUF (including metadata) and checks its internal tensor digest.
+  // Every rank must load the pinned adapter in full-model serve mode.
   {
     std::string why;
-    const bool armed = !a.glp_file.empty();
-    const bool ok = !armed || (a.mode == "serve" && !a.wave_probe && !a.first &&
-        a.layers == model::kLayers && m.load_glp(a.glp_file, &why));
+    const bool armed = !a.lora_file.empty();
+    const bool ok = armed && (a.mode == "serve" && !a.wave_probe && !a.first &&
+        a.layers == model::kLayers && m.load_lora(a.lora_file, &why));
     const uint64_t status = !ok ? 0 : (armed ? 2 : 1);
     uint64_t all[comm::kRanks]{};
     ring.allgather_host(&status, all, sizeof status);
     for (int i = 0; i < comm::kRanks; ++i)
       if (!all[i] || all[i] != status)
-        die("rank %d: GLP file/config rejected or ranks disagree at rank %d. %s",
+        die("rank %d: 1214 LoRA file/config rejected or ranks disagree at rank %d. %s",
             a.rank, i, why.c_str());
   }
   std::unique_ptr<comm::Ring> ring2;
@@ -792,7 +791,7 @@ int main(int argc, char** argv) {
   // --session-margin-gib; every rank reserves the smallest offer, at most --session-gib.
   const std::string disk_dir = a.disk_dir;  // serve: from the fleet file unless given
   const std::string disk_tag = (a.disk_tag.empty() ? "" : "." + a.disk_tag) +
-                               (a.glp_file.empty() ? "" : ".glp40v3");
+                               (a.lora_file.empty() ? "" : ".lr1214a");
   const std::string disk_base = disk_dir + "/rank" + std::to_string(a.rank) + disk_tag;
   if (a.mode == "serve") {
     if (a.spec) m.spec_graphs();
@@ -903,8 +902,8 @@ int main(int argc, char** argv) {
 
   if (a.mode == "serve") {
     ServeOptions so;
-    so.glp = !a.glp_file.empty();
-    if (so.glp) so.name += "+glp40-v3";
+    so.glp = !a.lora_file.empty();
+    if (so.glp) so.name += "+lora1214";
     so.socket = a.socket;
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;

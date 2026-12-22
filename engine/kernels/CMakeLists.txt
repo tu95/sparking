@@ -1,4 +1,5 @@
 add_library(dsk_kernels STATIC
+  ../lr.cu
   act_quant.cu
   gemv_fp8.cu
   moe.cu
