@@ -241,11 +241,13 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
     if constexpr (kHi) comp16(b, p);
     else comp8(b, p);
   };
+  // Dual-weight register preload (pre2) before pdl_wait() (0-bit identical; inspired by https://github.com/blaesus/dsgx10).
   load_w(ba, p0);
+  if (p0 + KU < p1) load_w(bb, p0 + KU);
   if constexpr (NORM) {
     if ((lane & (TILED ? 7 : 3)) == 0) {
-      const int p_end = min(p1, p0 + KU + 16);
-      for (int p = p0 + KU; p < p_end; ++p)
+      const int p_end = min(p1, p0 + 2 * KU + 16);
+      for (int p = p0 + 2 * KU; p < p_end; ++p)
 #pragma unroll
         for (int i = 0; i < MT; ++i)
           asm volatile("prefetch.global.L2 [%0];" :: "l"(wrow[i] + p * (TILED ? 512 : 64)));
@@ -258,11 +260,11 @@ __device__ __forceinline__ void gemv_fp8_body(const uint8_t* __restrict__ xq, co
     __syncthreads();
   }
   for (int p = p0; p < p1; p += 2 * KU) {
-    if (p + KU < p1) load_w(bb, p + KU);
     comp(ba, p);
     if (p + KU >= p1) break;
     if (p + 2 * KU < p1) load_w(ba, p + 2 * KU);
     comp(bb, p + KU);
+    if (p + 3 * KU < p1) load_w(bb, p + 3 * KU);
   }
 
   // Partial sums per k-slice -> smem [wk][m][row], then a fixed-order sum over the slices.
@@ -388,14 +390,15 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
     }
   } else if constexpr (MT == 2) {
     uint4 w0 = p0 < p1 ? ldg_stream128(wrow[0] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
+    uint4 w1 = p0 < p1 ? ldg_stream128(wrow[1] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
     pdl_launch_dependents();
     pdl_wait();
 #pragma unroll 1
     for (int p = p0; p < p1; ++p) {
-      const uint4 w1 = ldg_stream128(wrow[1] + p * (TILED ? 512 : 64));
       comp_step(p, 0, w0);
       if (p + 1 < p1) w0 = ldg_stream128(wrow[0] + (p + 1) * (TILED ? 512 : 64));
       comp_step(p, 1, w1);
+      if (p + 1 < p1) w1 = ldg_stream128(wrow[1] + (p + 1) * (TILED ? 512 : 64));
     }
   } else {
     uint4 ba[KUL][MT], bb[KUL][MT];
@@ -414,14 +417,15 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
           for (int i = 0; i < MT; ++i) comp_step(p + u, i, b[u][i]);
     };
     load_w(ba, p0);
+    if (p0 + KUL < p1) load_w(bb, p0 + KUL);
     pdl_launch_dependents();
     pdl_wait();
     for (int p = p0; p < p1; p += 2 * KUL) {
-      if (p + KUL < p1) load_w(bb, p + KUL);
       comp(ba, p);
       if (p + KUL >= p1) break;
       if (p + 2 * KUL < p1) load_w(ba, p + 2 * KUL);
       comp(bb, p + KUL);
+      if (p + 3 * KUL < p1) load_w(bb, p + 3 * KUL);
     }
   }
   __nv_bfloat16* __restrict__ y = segs.s[si].y;

@@ -47,6 +47,7 @@ namespace srv {
 
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
+  int shared_match = 8, shared_mode = 0, shared_n0 = 15;
   int mintok = 0;
   int sw = 0, delta = 0, self = 0, sam = 0, repo_seed = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E SAM + Wave 5C repo seed)
   static int env(const char* k, int d) {
@@ -76,6 +77,9 @@ struct CopyKnobs {
       }
       c.reset = env("DSGB10_COPY_RESET", 0);
       c.mode = env("DSGB10_COPY_MODE", 0);
+      c.shared_match = std::max(1, env("DSGB10_COPY_SHARED_MATCH", c.match));
+      c.shared_mode = env("DSGB10_COPY_SHARED_MODE", c.mode);
+      c.shared_n0 = std::max(1, env("DSGB10_COPY_SHARED_N0", c.n0));
       c.enter = std::max(1, env("DSGB10_COPY_ENTER", 16));
       c.exit = std::max(1, env("DSGB10_COPY_EXIT", 24));
       c.log = env("DSGB10_COPY_LOG", 0);
@@ -772,11 +776,12 @@ struct CopySrc {
     return window(out, cap);
   }
   // a copy step of `drafts` drafts ended with `accepted` of them accepted
-  void copied(int drafts, int accepted, int max_width) {
+  void copied(int drafts, int accepted, int max_width, int base_n0 = -1) {
     const CopyKnobs& k = CopyKnobs::get();
+    const int n0 = base_n0 > 0 ? base_n0 : k.n0;
     ++steps, rows += drafts, acc += accepted, idle = 0;
     if (accepted >= drafts) ++whole, fails = 0, width = std::min(2 * width + 1, max_width);
-    else ++fails, width = k.reset ? std::max(k.n0, width / 2) : k.n0;
+    else ++fails, width = k.reset ? std::max(n0, width / 2) : n0;
     width = std::max(1, std::min(width, max_width));
   }
 };

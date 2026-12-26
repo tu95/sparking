@@ -1064,10 +1064,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
             is_jf[k] = 1;
           }
       }
+      const int eff_match = S > 1 ? kn.shared_match : kn.match;
+      const int eff_mode = S > 1 ? kn.shared_mode : kn.mode;
+      const int eff_n0 = S > 1 ? kn.shared_n0 : kn.n0;
       if (copy && (S == 1 || kn.shared > 0)) {
         for (int j = 0; j < n; ++j) {
           const int k = (j + n_launch) % n;
-          if (!is_jf[k] && b.on[k] && !ending[k] && src[k] && src[k]->ready(kn.match) &&
+          if (!is_jf[k] && b.on[k] && !ending[k] && src[k] && src[k]->ready(eff_match) &&
               (ext || end[k].sampled >= kn.mintok))
             cand[nc++] = k;
         }
@@ -1096,14 +1099,15 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
           bound = std::max(bound, nx[k].pos0 + got - 1);
           continue;
         }
-        const int width = std::min(src[k]->width, std::max(1, (eff_rows - S) / nc));
+        const int w_src = (S > 1 && src[k]->steps == 0) ? eff_n0 : src[k]->width;
+        const int width = std::min(w_src, std::max(1, (eff_rows - S) / nc));
         const int a = ahead ? run_rows[k] : 0;
         const int want = std::min(1 + a + width, room);
         if (want < 2 + a) continue;
         b.copy_tok[off] = nx[k].tok[0];
         const int got = 1 + src[k]->window(b.copy_tok + off + 1, want - 1);
         if (got < 2 + a) continue;  // nothing past the step running
-        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, kn.mode};
+        b.copy[nw++] = model::ops::CopyWin{k, nx[k].pos0, off, got, width, eff_mode};
         off += got;
         bound = std::max(bound, nx[k].pos0 + a + width);
       }
@@ -1196,7 +1200,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         d.jf_drafts += s.jf_n[k];
         d.jf_acc += std::min(s.jf_n[k], std::max(0, er - 1));
       } else if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        if (src[k]) src[k]->copied(sr - 1, er - 1, std::max(1, std::min(kn.rows, m.spec_batch_rows()) - 1));
+        const bool is_shared_step = (n > 1);
+        const int max_cw = std::max(1, std::min(is_shared_step ? kn.shared : kn.rows, m.spec_batch_rows()) - 1);
+        if (src[k]) src[k]->copied(sr - 1, er - 1, max_cw, is_shared_step ? kn.shared_n0 : kn.n0);
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
       } else {
         rate[k].add(c, er, sr);

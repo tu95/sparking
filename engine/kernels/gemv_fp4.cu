@@ -3320,8 +3320,9 @@ __global__ void __launch_bounds__(512, (MT == 1 && !NORM && RB == kLowRows) ? 2 
     }
   };
 
-  // Preload initial weights BEFORE pdl_wait() on BOTH NORM=false and NORM=true!
+  // Dual-weight register preload (pre2) before pdl_wait() (0-bit identical; inspired by https://github.com/blaesus/dsgx10).
   if (p0 < p1) load_step(ra, p0);
+  if (p0 + 1 < p1) load_step(rb, p0 + 1);
   pdl_launch_dependents();
   pdl_wait();
   if constexpr (NORM) {
@@ -3331,12 +3332,12 @@ __global__ void __launch_bounds__(512, (MT == 1 && !NORM && RB == kLowRows) ? 2 
   if (p0 < p1) prefetch_tails(ra);
   for (int p = p0; p < p1; p += 2) {
     const bool has1 = p + 1 < p1;
-    if (has1) load_step(rb, p + 1);
     comp_step(ra, p, has1, rb);
     if (!has1) break;
     const bool has2 = p + 2 < p1;
     if (has2) load_step(ra, p + 2);
     comp_step(rb, p + 1, has2, ra);
+    if (p + 3 < p1) load_step(rb, p + 3);
   }
 
 #pragma unroll
@@ -3430,19 +3431,21 @@ __global__ void __launch_bounds__(WK * 32, (WK <= 4) ? (HI ? 5 : 6) : (HI ? 2 : 
 
   if constexpr (DBUF) {
     Fp8xRaw ra, rb;
+    // Dual-weight register preload (pre2) before pdl_wait() (0-bit identical; inspired by https://github.com/blaesus/dsgx10).
     if (p0 < p1) ra = fp8x_load_raw(xv, trow + (size_t)p0, lane, pol);
+    if (p0 + 1 < p1) rb = fp8x_load_raw(xv, trow + (size_t)(p0 + 1), lane, pol);
     pdl_launch_dependents();
     pdl_wait();
     if (p0 < p1) fp8x_prefetch_tail(xv, ra.gd, ra.tile_sub, lane);
 #pragma unroll 1
     for (int p = p0; p < p1; p += 2) {
       const bool h1 = p + 1 < p1;
-      if (h1) rb = fp8x_load_raw(xv, trow + (size_t)(p + 1), lane, pol);
       do_comp(ra, p, h1, rb);
       if (!h1) break;
       const bool h2 = p + 2 < p1;
       if (h2) ra = fp8x_load_raw(xv, trow + (size_t)(p + 2), lane, pol);
       do_comp(rb, p + 1, h2, ra);
+      if (p + 3 < p1) rb = fp8x_load_raw(xv, trow + (size_t)(p + 3), lane, pol);
     }
   } else {
     pdl_launch_dependents();

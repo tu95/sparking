@@ -1155,7 +1155,7 @@ inline int choose_band_slices(int M, int rq, bool rs, uint32_t ch_cap, int tmp_m
   }();
   const uint64_t eb = (tmp_mode == 0) ? 4ull : 2ull;
   // GB10 persisting L2 cap is 16 MiB; exceeding it disables PersistFast and loses ~1,450 tok/s!
-  const uint64_t l2_budget = (tmp_mode == 0 && l2_pers_env > 0 && M >= 4096) ? (16ull << 20) : (21ull << 20);
+  const uint64_t l2_budget = (tmp_mode == 0 && l2_pers_env > 0 && M >= 2048) ? (16ull << 20) : (21ull << 20);
   auto ok = [&](int b) {
     if ((uint64_t)b * (uint64_t)M * 128ull * eb > l2_budget && b > 1) return false;
     if (rs) {
