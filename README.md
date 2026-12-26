@@ -17,7 +17,7 @@ Run **DeepSeek V4.1 Flash 1214** on four nodes connected in a 200G ConnectX-7 ri
 
 [Download v0.4.0](https://github.com/tu95/sparking/releases/tag/v0.4.0) · [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [Release notes](CHANGES.md)
 
-[What's new in v0.4.0](#whats-new) · [Decode throughput](#1-decode-throughput) · [Cold prefill](#2-cold-prefill) · [Agent benchmark](#agent-runs) · [Hardware efficiency](#hardware-efficiency)
+[What's new in v0.4.0](#whats-new) · [Decode throughput](#1-decode-throughput) · [Cold prefill](#2-cold-prefill) · [Agent benchmark](#agent-runs) · [P/D coexistence retention](#pd-retention) · [Hardware efficiency](#hardware-efficiency)
 
 <a id="whats-new"></a>
 
@@ -136,9 +136,31 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
   --thinking off --out-json messages-auto.json
 ```
 
+<a id="pd-retention"></a>
+
+## 4. P/D coexistence retention
+
+Measures colocated Prefill/Decode mutual interference with zero prefix-cache reuse (`cached=0`) while all background decode streams stay active across the entire Prefill shock window (`mode=auto`, `pf_yield_chunk=8192`, `pf_yield_steps=1`). `D-Retention` and `P-Retention` divide mixed-window throughput by isolated pure baselines (`c=4: 170.1 tok/s`, `c=8: 224.7 tok/s`; pure cold prefill `5.3K: 11,805`, `21.7K: 17,191`, `87.5K: 18,432 tok/s`), and `D + P` measures effective cluster efficiency during overlap (100% = zero switching overhead):
+
+| Background Decode | Cold Prefill Shock (`cached=0`) | D-Retention | P-Retention | `D + P` Efficiency | Shock TTFT (ms) | ITL P95 / Max Stall (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 4 streams (`170.1` pure) | 5.3K × 3 (`5,297` tok) | 15.4% (`26.2`) | 78.5% (`9,264`) | **93.9%** | 571.8 | 551.6 / 551.8 |
+| 4 streams (`170.1` pure) | 21.7K × 2 (`21,682` tok) | 16.6% (`28.2`) | 72.6% (`12,483`) | **89.2%** | 1,735.9 | 574.9 / 576.9 |
+| 4 streams (`170.1` pure) | 87.5K × 1 (`87,501` tok) | 12.5% (`21.3`) | 74.7% (`13,774`) | **87.2%** | 6,353.7 | 531.1 / 575.9 |
+| 8 streams (`224.7` pure) | 5.3K × 3 (`5,297` tok) | 22.4% (`50.3`) | 74.4% (`8,786`) | **96.8%** | 603.5 | 598.8 / 599.6 |
+| 8 streams (`224.7` pure) | 21.7K × 2 (`21,682` tok) | 21.2% (`47.6`) | 69.1% (`11,872`) | **90.3%** | 1,826.2 | 615.6 / 616.3 |
+| 8 streams (`224.7` pure) | 87.5K × 1 (`87,501` tok) | 17.6% (`39.6`) | 71.0% (`13,092`) | **88.7%** | 6,660.3 | 540.0 / 605.8 |
+
+Reproduce with [`tools/bench_pd_retention.py`](tools/bench_pd_retention.py):
+
+```bash
+python3 tools/bench_pd_retention.py --tag sparking --url http://127.0.0.1:8000 \
+  --key-file "$HOME/dsgb10/api-key" --out pd-retention.json
+```
+
 <a id="hardware-efficiency"></a>
 
-## 4. Hardware efficiency & accuracy reference
+## 5. Hardware efficiency & accuracy reference
 
 Each hardware metric below compares against its own physical limit:
 

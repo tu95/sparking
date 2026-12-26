@@ -17,7 +17,7 @@ curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/v0.4.0/DEPL
 
 [下载 v0.4.0](https://github.com/tu95/sparking/releases/tag/v0.4.0) · [部署步骤](DEPLOY_AGENT.md) · [使用指南](docs/GUIDE.md) · [版本记录](CHANGES.md)
 
-[v0.4.0 新特性](#whats-new) · [并发解码](#1-decode-throughput) · [冷预填充](#2-cold-prefill) · [Agent 实测](#agent-runs) · [硬件效率](#hardware-efficiency)
+[v0.4.0 新特性](#whats-new) · [并发解码](#1-decode-throughput) · [冷预填充](#2-cold-prefill) · [Agent 实测](#agent-runs) · [P/D 共存保留率](#pd-retention) · [硬件效率](#hardware-efficiency)
 
 <a id="whats-new"></a>
 
@@ -136,9 +136,31 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
   --thinking off --out-json messages-auto.json
 ```
 
+<a id="pd-retention"></a>
+
+## 4. P/D 共存保留率实测
+
+在混合调度（`mode=auto`、`pf_yield_chunk=8192`、`pf_yield_steps=1`）下量化冷 Prefill 冲击对稳态并发 Decode 的互相干扰：所有背景 Decode 流全程在途、冲击提示词严格 `cached=0`（零缓存复用）。`D 保留率` 与 `P 保留率` 分别除以孤立纯跑基线（`4 路: 170.1 tok/s`、`8 路: 224.7 tok/s`；纯冷 Prefill `5.3K: 11,805`、`21.7K: 17,191`、`87.5K: 18,432 tok/s`），`D + P 总效率` 反映重叠期间整机有效算力利用率（100% 为零切换损耗理论上限）：
+
+| 背景 Decode | 冷 Prefill 冲击（`cached=0`） | D 保留率 | P 保留率 | `D + P` 总效率 | 冲击首字 TTFT (ms) | ITL P95 / Max Stall (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 4 路（纯跑 `170.1`） | 5.3K × 3（`5,297` tok） | 15.4% (`26.2`) | 78.5% (`9,264`) | **93.9%** | 571.8 | 551.6 / 551.8 |
+| 4 路（纯跑 `170.1`） | 21.7K × 2（`21,682` tok） | 16.6% (`28.2`) | 72.6% (`12,483`) | **89.2%** | 1,735.9 | 574.9 / 576.9 |
+| 4 路（纯跑 `170.1`） | 87.5K × 1（`87,501` tok） | 12.5% (`21.3`) | 74.7% (`13,774`) | **87.2%** | 6,353.7 | 531.1 / 575.9 |
+| 8 路（纯跑 `224.7`） | 5.3K × 3（`5,297` tok） | 22.4% (`50.3`) | 74.4% (`8,786`) | **96.8%** | 603.5 | 598.8 / 599.6 |
+| 8 路（纯跑 `224.7`） | 21.7K × 2（`21,682` tok） | 21.2% (`47.6`) | 69.1% (`11,872`) | **90.3%** | 1,826.2 | 615.6 / 616.3 |
+| 8 路（纯跑 `224.7`） | 87.5K × 1（`87,501` tok） | 17.6% (`39.6`) | 71.0% (`13,092`) | **88.7%** | 6,660.3 | 540.0 / 605.8 |
+
+复测命令（脚本见 [`tools/bench_pd_retention.py`](tools/bench_pd_retention.py)）：
+
+```bash
+python3 tools/bench_pd_retention.py --tag sparking --url http://127.0.0.1:8000 \
+  --key-file "$HOME/dsgb10/api-key" --out pd-retention.json
+```
+
 <a id="hardware-efficiency"></a>
 
-## 4. 硬件效率与准确率参考
+## 5. 硬件效率与准确率参考
 
 各项硬件指标对照各自物理上限：
 
