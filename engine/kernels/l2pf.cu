@@ -1,7 +1,7 @@
-// The decode step's L2 prefetch (model::Options::l2pf; docs/GUIDE.md):
+// The decode step's L2 prefetch (model::Options::l2pf; docs/engine.md, "A paced L2 prefetch in the step's windows"):
 // while a collective, or the attention, leaves DRAM idle, one warp on a side stream issues
-// cp.async.bulk.prefetch.L2 of the weights the step reads next, 8 KiB chunks at a token bucket's pace.
-// It writes nothing the model reads, so no output changes.
+// cp.async.bulk.prefetch.L2 of the weights the step reads next, 8 KiB chunks at a token bucket's pace
+// (paced one-block side-stream L2 prefetch; see NOTICE for attributions). It writes nothing the model reads, so no output changes.
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -12,42 +12,38 @@
 
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "kernels/w5b_fidelity.cuh"
+#define W5G_DEFINE_STRONG_L2PF_HOOK 1
+#include "kernels/w5g_fused_ring.cuh"
 
 namespace dsk {
 namespace {
 
 constexpr uint32_t kChunk = 8192;
-constexpr int kRanges = 24;
-constexpr float kGbps = 225;  // GB10 LPDDR5X optimal background prefetch pace (~95% of 236.8 GB/s without RDMA contention)
-constexpr unsigned kAllTargetsPlan = (1u << kL2pfTargets) - 1u;
-
-__host__ __device__ __forceinline__ int default_upto(int window) {
-  // Keep prefetched working set strictly within GB10's 24 MiB L2 cache per window:
-  // W1: wqa(2.19MiB)+wqb(10.01..15.01MiB) <= 17.20MiB; W2: wqb+woa(8.01MiB) <= 18.02..23.02MiB;
-  // W3: woa+wob(10.01MiB) = 18.02MiB; W4: gate(3.75MiB)+sh13(5.63MiB)+sh2(2.82MiB) = 12.20MiB.
-  return window == 1 ? kL2pfWqb : window == 2 ? kL2pfWoa : window == 3 ? kL2pfWob : kL2pfSh2;
-}
-
-__host__ __device__ __forceinline__ float default_window_us(int cls, int window, int r, bool idx) {
-  if (window == 1) return cls == 0 ? 55.f : cls == 1 ? 55.f + 4.0f * (r - 1) : cls == 2 ? 95.f : 45.f + 0.9f * (r - 1);
-  if (window == 2) return cls == 0 ? 45.f : cls == 1 ? 45.f + 1.5f * (r - 1) : cls == 2 ? 50.f : 20.f + 0.4f * (r - 1);
-  if (window == 3) {
-    if (idx) return cls == 0 ? 36.f : cls == 1 ? 38.f : cls == 2 ? 40.f : 55.f;
-    return cls == 0 ? 16.f : cls == 1 ? 16.f + 1.2f * (r - 1) : cls == 2 ? 20.f : 30.f;
-  }
-  return cls == 0 ? 45.f : cls == 1 ? 45.f + 1.5f * (r - 1) : cls == 2 ? 60.f : 35.f + 0.75f * (r - 1);
-}
+constexpr int kRanges = 16;
+constexpr float kGbps = 200;  // the pace (micro/l2_retention's lat test: no fill cost at ~175 in small bursts)
 
 struct Queue {  // a layer's planned weights in the order the step reads them
   const uint8_t* p[kRanges];
   uint32_t n[kRanges];    // bytes (multiples of 16)
   uint32_t end[kRanges];  // chunks up to and including range i
-  uint32_t ix_mask;       // bit i: range i is the indexer's wq_b (skippable via skip_ix)
   int count;
 };
 
 __device__ __forceinline__ unsigned long long ld_volatile(const unsigned long long* p) {
   return *(volatile const unsigned long long*)p;
+}
+
+// Exact 32-bit unsigned quotient dt / d (d >= 1) via precomputed reciprocal (replaces ~60-insn UDIV64 on every poll).
+__device__ __forceinline__ uint32_t recip_u32(uint32_t d) {
+  return d <= 1u ? 0xffffffffu : (uint32_t)(0x100000000ull / d);
+}
+__device__ __forceinline__ uint32_t div_recip_u32(uint32_t dt, uint32_t d, uint32_t rc) {
+  if (d <= 1u) return dt;
+  uint32_t q = __umulhi(dt, rc);
+  const uint32_t rem = dt - q * d;
+  if (rem >= d) ++q;
+  return q;
 }
 
 __device__ __forceinline__ unsigned long long gtimer() {
@@ -63,61 +59,41 @@ __device__ __forceinline__ unsigned long long gtimer() {
 // *state.
 __global__ void __launch_bounds__(32) k_l2pf(const __grid_constant__ Queue q, int layer, uint32_t first,
                                              uint32_t budget, uint32_t ns_chunk, const unsigned long long* arrived,
-                                             const unsigned long long* finished, L2pfState* state, int n_colls,
-                                             const uint8_t* skip_ix) {
-  __shared__ uint32_t s_end[kRanges];
+                                             const unsigned long long* finished, L2pfState* state) {
   const int lane = threadIdx.x;
-  uint32_t c0 = 0, total = 0;
-  unsigned long long a0 = 0, f0 = 0;
+  uint32_t c0 = 0;
+  unsigned long long a0 = 0;
   if (lane == 0) {
-    const bool skip_idx = skip_ix && (*skip_ix != 0);
-    if (skip_idx && q.ix_mask) {
-      uint32_t c = 0, prev_end = 0, adj_first = first;
-      for (int i = 0; i < q.count; ++i) {
-        if (first == prev_end) adj_first = c;
-        if (!((q.ix_mask >> i) & 1u)) c += (q.n[i] + kChunk - 1) / kChunk;
-        s_end[i] = c;
-        prev_end = q.end[i];
-      }
-      if (first == prev_end) adj_first = c;
-      first = adj_first;
-      total = c;
-    } else {
-      for (int i = 0; i < q.count; ++i) s_end[i] = q.end[i];
-      total = q.count ? q.end[q.count - 1] : 0;
-    }
     if (state->layer == layer) c0 = state->chunk;
-    if (arrived) {
-      a0 = ld_volatile(arrived);
-      f0 = ld_volatile(finished);
-    }
+    if (arrived) a0 = ld_volatile(arrived);
   }
-  __syncwarp();
-  c0 = max(__shfl_sync(~0u, c0, 0), __shfl_sync(~0u, first, 0));
-  total = __shfl_sync(~0u, total, 0);
-  const uint32_t last = min(total, c0 + budget);
-  const unsigned long long t0 = __shfl_sync(~0u, gtimer(), 0);
+  c0 = max(__shfl_sync(~0u, c0, 0), first);
+  const uint32_t total = q.count ? q.end[q.count - 1] : 0, last = min(total, c0 + budget);
+  const unsigned long long t0 = lane == 0 ? gtimer() : 0ull;
+  const uint32_t rc = lane == 0 ? recip_u32(ns_chunk) : 0u;
   uint32_t done = min(c0, last);
+  int cur_i = 0;
   while (done < last) {
-    unsigned long long t = 0;
+    uint32_t due = 0;
     int quit = 0;
     if (lane == 0) {
-      t = gtimer();
+      const unsigned long long dt64 = gtimer() - t0;
       if (arrived) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished));
+        quit = a != a0 || a > ld_volatile(finished);
       }
+      const uint32_t cap = min(last, done + 32);
+      const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : last;
+      const uint32_t by_now = c0 + steps + 1;
+      due = by_now < cap ? by_now : cap;
     }
     if (__shfl_sync(~0u, quit, 0)) break;
-    t = __shfl_sync(~0u, t, 0);
-    const unsigned long long by_now = c0 + (t - t0) / ns_chunk + 1;
-    const uint32_t cap = min(last, done + 32), due = by_now < cap ? (uint32_t)by_now : cap;
+    due = __shfl_sync(~0u, due, 0);
     const uint32_t c = done + lane;
     if (c < due) {
-      int i = 0;
-      while (c >= s_end[i]) ++i;
-      const uint32_t off = (c - (i ? s_end[i - 1] : 0)) * kChunk, left = q.n[i] - off;
-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, kChunk))
+      while (c >= q.end[cur_i]) ++cur_i;
+      const uint32_t off = (c - (cur_i ? q.end[cur_i - 1] : 0)) * kChunk, left = q.n[cur_i] - off;
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[cur_i] + off), "r"(min(left, kChunk))
                    : "memory");
     }
     if (due > done) done = due;
@@ -154,30 +130,34 @@ struct Queue2 {  // every target's ranges, in the order the step reads them
 
 __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, int layer, int window, int R, int idx,
                                               const unsigned long long* arrived, const unsigned long long* finished,
-                                              L2pfState* state, const Tune* tune, int n_colls, const uint8_t* skip_ix) {
+                                              L2pfState* state, const Tune* tune) {
   __shared__ uint32_t s_end[kRanges * 2];
   __shared__ uint32_t s_par[4];  // first, budget, ns_chunk, where the layer's earlier windows ended
   __shared__ uint32_t s_lim;     // the chunks up to the window's last allowed target
   __shared__ uint32_t s_post[2]; // the post phase's first chunk, and its budget in chunks (0: none)
   const int lane = threadIdx.x;
-  unsigned long long a0 = 0, f0 = 0;
+  unsigned long long a0 = 0;
   if (lane == 0) {
     const int cls = R == 1 ? 0 : R <= 8 ? 1 : R <= 16 ? 2 : 3;
     const bool cu = tune->custom[cls] != 0;
-    const unsigned plan = cu ? tune->plan[cls] : kAllTargetsPlan;
+    uint32_t wqb_bytes = 0;
+    if (!cu && R <= 8) {
+      for (int i = 0; i < q.count; ++i)
+        if (q.tgt[i] == kL2pfWqb) { wqb_bytes = q.n[i]; break; }
+    }
+    const bool wqb_p = (R == 1) || (R <= 8 && wqb_bytes > 0 && wqb_bytes <= (6u << 20));
+    const unsigned plan = cu ? tune->plan[cls]
+                             : (wqb_p ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
     const int from = window == 1 ? kL2pfWqa : window == 2 ? kL2pfWqb : window == 3 ? kL2pfWoa : kL2pfGate;
-    const int upto = cu ? (int)tune->upto[cls][window - 1] : default_upto(window);
+    const int upto = cu ? (int)tune->upto[cls][window - 1] : kL2pfTargets - 1;
     const int pfrom = cu ? (int)tune->pfrom[cls][window - 1] : 0;
-    const bool skip_idx = skip_ix && (*skip_ix != 0);
     uint32_t c = 0, first = 0, lim = 0, pfirst = 0;
     for (int i = 0; i < q.count; ++i) {
-      const int tg = q.tgt[i] & 0x7fu;
-      const bool is_ix = (q.tgt[i] & 0x80u) != 0;
-      if ((plan >> tg & 1) && !(skip_idx && is_ix)) c += (q.n[i] + kChunk - 1) / kChunk;
+      if (plan >> q.tgt[i] & 1) c += (q.n[i] + kChunk - 1) / kChunk;
       s_end[i] = c;
-      if (tg < from) first = c;
-      if (tg <= upto) lim = c;
-      if (tg < pfrom) pfirst = c;
+      if (q.tgt[i] < from) first = c;
+      if (q.tgt[i] <= upto) lim = c;
+      if (q.tgt[i] < pfrom) pfirst = c;
     }
     s_lim = lim;
     s_post[0] = pfirst;
@@ -187,80 +167,86 @@ __global__ void __launch_bounds__(32) k_l2pf2(const __grid_constant__ Queue2 q, 
       us = window == 3 && idx && tune->w3i[cls] >= 0 ? tune->w3i[cls]
                                                      : tune->a[cls][window - 1] + tune->b[cls][window - 1] * (r - 1);
     } else {
-      const int r = min(R, cls == 3 ? 64 : 8);
-      us = default_window_us(cls, window, r, idx != 0);
+      const int r = min(R, 8);
+      us = window == 1 ? 18 + 5.1f * (r - 1) : window == 2 ? 18 : window == 3 ? (idx ? 30 : 11) : 14 + 1.2f * (r - 1);
     }
-    const float gbps = tune->gbps > 0 ? tune->gbps : kGbps;
+    const float gbps = cu && tune->gbps > 0 ? tune->gbps : kGbps;
     const uint32_t ns_chunk = (uint32_t)(kChunk / gbps + 0.5f);
     s_par[0] = first, s_par[1] = (uint32_t)(us * 1000 / ns_chunk), s_par[2] = ns_chunk;
     s_par[3] = state->layer == layer ? state->chunk : 0;
     const float pus = cu && arrived && R <= (int)tune->prow[cls] ? tune->post[cls][window - 1] : 0.f;
     s_post[1] = pus > 0 ? (uint32_t)(pus * 1000 / ns_chunk) : 0u;
-    if (arrived) { a0 = ld_volatile(arrived); f0 = ld_volatile(finished); }
+    if (arrived) a0 = ld_volatile(arrived);
   }
   __syncwarp();
   const uint32_t first = s_par[0], budget = s_par[1], ns_chunk = s_par[2];
   const uint32_t c0 = max(s_par[3], first);
   const uint32_t total = s_lim, last = min(total, c0 + budget);
-  const unsigned long long t0 = __shfl_sync(~0u, gtimer(), 0);
+  const unsigned long long t0 = lane == 0 ? gtimer() : 0ull;
+  const uint32_t rc = lane == 0 ? recip_u32(ns_chunk) : 0u;
   uint32_t done = min(c0, last);
+  int cur_i = 0;
   int stopped = 0;
   while (done < last) {
-    unsigned long long t = 0;
+    uint32_t due = 0;
     int quit = 0;
     if (lane == 0) {
-      t = gtimer();
+      const unsigned long long dt64 = gtimer() - t0;
       if (arrived) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished));
+        quit = a != a0 || a > ld_volatile(finished);
       }
+      const uint32_t cap = min(last, done + 32);
+      const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : last;
+      const uint32_t by_now = c0 + steps + 1;
+      due = by_now < cap ? by_now : cap;
     }
     if (__shfl_sync(~0u, quit, 0)) {
       stopped = 1;
       break;
     }
-    t = __shfl_sync(~0u, t, 0);
-    const unsigned long long by_now = c0 + (t - t0) / ns_chunk + 1;
-    const uint32_t cap = min(last, done + 32), due = by_now < cap ? (uint32_t)by_now : cap;
+    due = __shfl_sync(~0u, due, 0);
     const uint32_t c = done + lane;
     if (c < due) {
-      int i = 0;
-      while (c >= s_end[i]) ++i;
-      const uint32_t off = (c - (i ? s_end[i - 1] : 0)) * kChunk, left = q.n[i] - off;
-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, kChunk))
+      while (c >= s_end[cur_i]) ++cur_i;
+      const uint32_t off = (c - (cur_i ? s_end[cur_i - 1] : 0)) * kChunk, left = q.n[cur_i] - off;
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[cur_i] + off), "r"(min(left, kChunk))
                    : "memory");
     }
     if (due > done) done = due;
     else __nanosleep(64);
   }
-  // the post phase (pN > 0, a window with a collective). Run only when the immediate post-collective target
-  // (up to max(pfirst, first + pbudget)) is already resident in L2 so st computes out of L2 with DRAM idle.
+  // the post phase (pN > 0, a window with a collective). The budget may have run out before the
+  // collective arrived: wait for it (at most 80 us from the start), so that the phase is timed from the arrival.
   const uint32_t pbudget = s_post[1];
-  const uint32_t min_lead = max(s_post[0], first + min(pbudget, total > first ? total - first : 0u));
-  if (pbudget && done >= min_lead && done < total) {
+  if (pbudget) {
     while (!stopped) {
       int quit = 0;
       if (lane == 0) {
         const unsigned long long a = ld_volatile(arrived);
-        quit = (n_colls > 1 ? (a >= f0 + (unsigned long long)n_colls) : (a != a0 || a > ld_volatile(finished))) || gtimer() - t0 > 200000ull;
+        quit = a != a0 || a > ld_volatile(finished) || gtimer() - t0 > 80000ull;
       }
       if (__shfl_sync(~0u, quit, 0)) break;
       __nanosleep(64);
     }
     const uint32_t p0 = max(done, s_post[0]), plast = min(total, p0 + pbudget);
-    const unsigned long long t1 = __shfl_sync(~0u, gtimer(), 0);
+    const unsigned long long t1 = lane == 0 ? gtimer() : 0ull;
     uint32_t pd = min(p0, plast);
     while (pd < plast) {
-      unsigned long long t = lane == 0 ? gtimer() : 0ull;
-      t = __shfl_sync(~0u, t, 0);
-      const unsigned long long by_now = p0 + (t - t1) / ns_chunk + 1;
-      const uint32_t cap = min(plast, pd + 32), due = by_now < cap ? (uint32_t)by_now : cap;
+      uint32_t due = 0;
+      if (lane == 0) {
+        const unsigned long long dt64 = gtimer() - t1;
+        const uint32_t cap = min(plast, pd + 32);
+        const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : plast;
+        const uint32_t by_now = p0 + steps + 1;
+        due = by_now < cap ? by_now : cap;
+      }
+      due = __shfl_sync(~0u, due, 0);
       const uint32_t c = pd + lane;
       if (c < due) {
-        int i = 0;
-        while (c >= s_end[i]) ++i;
-        const uint32_t off = (c - (i ? s_end[i - 1] : 0)) * kChunk, left = q.n[i] - off;
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, kChunk))
+        while (c >= s_end[cur_i]) ++cur_i;
+        const uint32_t off = (c - (cur_i ? s_end[cur_i - 1] : 0)) * kChunk, left = q.n[cur_i] - off;
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[cur_i] + off), "r"(min(left, kChunk))
                      : "memory");
       }
       if (due > pd) pd = due;
@@ -286,19 +272,25 @@ __global__ void __launch_bounds__(32) k_l2pf_d(const __grid_constant__ Queue q, 
   __syncwarp();
   const uint32_t ns_chunk = s_par[1];
   const uint32_t total = q.count ? q.end[q.count - 1] : 0, last = min(total, s_par[0]);
-  const unsigned long long t0 = __shfl_sync(~0u, gtimer(), 0);
+  const unsigned long long t0 = lane == 0 ? gtimer() : 0ull;
+  const uint32_t rc = lane == 0 ? recip_u32(ns_chunk) : 0u;
   uint32_t done = 0;
+  int cur_i = 0;
   while (done < last) {
-    unsigned long long t = lane == 0 ? gtimer() : 0ull;
-    t = __shfl_sync(~0u, t, 0);
-    const unsigned long long by_now = (t - t0) / ns_chunk + 1;
-    const uint32_t cap = min(last, done + 32), due = by_now < cap ? (uint32_t)by_now : cap;
+    uint32_t due = 0;
+    if (lane == 0) {
+      const unsigned long long dt64 = gtimer() - t0;
+      const uint32_t cap = min(last, done + 32);
+      const uint32_t steps = dt64 < 0x100000000ull ? div_recip_u32((uint32_t)dt64, ns_chunk, rc) : last;
+      const uint32_t by_now = steps + 1;
+      due = by_now < cap ? by_now : cap;
+    }
+    due = __shfl_sync(~0u, due, 0);
     const uint32_t c = done + lane;
     if (c < due) {
-      int i = 0;
-      while (c >= q.end[i]) ++i;
-      const uint32_t off = (c - (i ? q.end[i - 1] : 0)) * kChunk, left = q.n[i] - off;
-      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[i] + off), "r"(min(left, kChunk))
+      while (c >= q.end[cur_i]) ++cur_i;
+      const uint32_t off = (c - (cur_i ? q.end[cur_i - 1] : 0)) * kChunk, left = q.n[cur_i] - off;
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(q.p[cur_i] + off), "r"(min(left, kChunk))
                    : "memory");
     }
     if (due > done) done = due;
@@ -316,22 +308,13 @@ uint32_t g_tune_epoch = 0;
 Tune parse_tune(const std::string& text) {
   Tune t{};
   static const char* kNames[kL2pfTargets] = {"wqa", "wqb", "woa", "wob", "gate", "sh13", "sh2"};
-  t.gbps = kGbps;
   for (int c = 0; c < kClasses; ++c) {
-    t.rcap[c] = c == 3 ? 64 : 8;
-    t.w3i[c] = c == 0 ? 36.f : c == 1 ? 38.f : c == 2 ? 40.f : 55.f;
-    for (int w = 0; w < 4; ++w) t.upto[c][w] = (uint32_t)default_upto(w + 1);
-    t.pfrom[c][0] = kL2pfWqb, t.pfrom[c][1] = kL2pfWqb, t.pfrom[c][2] = kL2pfWoa, t.pfrom[c][3] = kL2pfSh13;
+    t.rcap[c] = 8, t.w3i[c] = 30;
+    for (int w = 0; w < 4; ++w) t.upto[c][w] = kL2pfTargets - 1;
+    t.pfrom[c][0] = kL2pfWqb, t.pfrom[c][1] = kL2pfWoa, t.pfrom[c][2] = kL2pfWoa, t.pfrom[c][3] = kL2pfSh13;
     t.prow[c] = 1u << 20;
-    t.a[c][0] = default_window_us(c, 1, 1, false);
-    t.b[c][0] = c == 1 ? 4.0f : c == 3 ? 0.9f : 0.f;
-    t.a[c][1] = default_window_us(c, 2, 1, false);
-    t.b[c][1] = c == 1 ? 1.5f : c == 3 ? 0.4f : 0.f;
-    t.a[c][2] = default_window_us(c, 3, 1, false);
-    t.b[c][2] = c == 1 ? 1.2f : 0.f;
-    t.a[c][3] = default_window_us(c, 4, 1, false);
-    t.b[c][3] = c == 1 ? 1.5f : c == 3 ? 0.75f : 0.f;
-    t.plan[c] = kAllTargetsPlan;
+    t.a[c][0] = 18, t.b[c][0] = 5.1f, t.a[c][1] = 18, t.a[c][2] = 11, t.a[c][3] = 14, t.b[c][3] = 1.2f;
+    t.plan[c] = (c == 0 ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
   }
   size_t i = 0;
   while (i < text.size()) {
@@ -501,6 +484,7 @@ bool l2pf_draft_on() {
 bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cudaStream_t s) {
   if (!l2pf_draft_on()) return false;
   if (site < 0 || site >= kL2pfDraftSites) die("l2pf_draft: site %d", site);
+  if (g_tune_file.empty() && g_tune_h.dpf[site] <= 0.f) return false;
   Queue q{};
   uint32_t c = 0;
   for (int i = 0; i < count; ++i) {
@@ -520,8 +504,7 @@ bool l2pf_draft(const void* const* p, const size_t* n, int count, int site, cuda
 }
 
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, int n_colls,
-                 const uint8_t* skip_ix) {
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s) {
   if (!arrived != !finished) die("l2pf_window: arrived and finished go together");
   if (window < 1 || window > 4) die("l2pf_window: window %d", window);
   // DSGB10_L2PF: every target's ranges; the plan and budgets come from device memory. A fixed spec
@@ -535,27 +518,25 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
         if (q2.count == kRanges * 2) die("l2pf_window: more than %d ranges", kRanges * 2);
         q2.p[q2.count] = static_cast<const uint8_t*>(t[i].p[j]);
         q2.n[q2.count] = (uint32_t)n;
-        q2.tgt[q2.count++] = (uint8_t)i | ((i == kL2pfWqb && j >= 2) ? 0x80u : 0u);
+        q2.tgt[q2.count++] = (uint8_t)i;
       }
-    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d, n_colls,
-                             skip_ix);
+    k_l2pf2<<<1, 32, 0, s>>>(q2, layer, window, R, t[kL2pfWqb].n[2] > 0, arrived, finished, state, g_tune_d);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
-  // Stock / unnamed-class fallback: all 7 dense+shared targets with 24 MiB L2 per-window caps at 225 GB/s.
-  const int cls = R == 1 ? 0 : R <= 8 ? 1 : R <= 16 ? 2 : 3;
-  const unsigned plan = kAllTargetsPlan;
+  // the plan: wo_a, wo_b and the router gate; plus wq_b whenever persistent (R == 1, or R <= 8 MXFP4 via
+  // Wave 4C k_gemv_mxf4_norm_p which gains 25-41% from L2 prefetch and uses L2::evict_first to avoid thrashing)
+  const bool wqb_p = (R == 1) || (R <= 8 && t[kL2pfWqb].n[0] > 0 && t[kL2pfWqb].n[0] <= (6u << 20));
+  const unsigned plan = (wqb_p ? 1u << kL2pfWqb : 0u) | 1u << kL2pfWoa | 1u << kL2pfWob | 1u << kL2pfGate;
   static const int kFrom[5] = {0, kL2pfWqa, kL2pfWqb, kL2pfWoa, kL2pfGate};  // a window's first target not read
-  const int upto = default_upto(window);
   Queue q{};
   uint32_t c = 0, first = 0;
-  for (int i = 0; i <= upto; ++i) {
+  for (int i = 0; i < kL2pfTargets; ++i) {
     if (!(plan >> i & 1)) continue;
     for (int j = 0; j < 4; ++j) {
       const size_t n = t[i].n[j] & ~(size_t)15;
       if (!t[i].p[j] || n < 16) continue;
       if (q.count == kRanges) die("l2pf_window: more than %d ranges", kRanges);
-      if (i == kL2pfWqb && j >= 2) q.ix_mask |= 1u << q.count;
       q.p[q.count] = static_cast<const uint8_t*>(t[i].p[j]);
       q.n[q.count] = (uint32_t)n;
       c += (uint32_t)((n + kChunk - 1) / kChunk);
@@ -564,13 +545,258 @@ void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int
     if (i < kFrom[window]) first = c;
   }
   if (first >= c) return;
-  const int r = std::min(R, cls == 3 ? 64 : 8);
+  // the budget: the window's time at the pace. The collectives' at about their 75th percentile on rank 0 of the
+  // engine's 1k decode (a stop ends them earlier); the attention's at about its 5th (nothing does).
+  const int r = std::min(R, 8);
   const bool idx = t[kL2pfWqb].n[2] > 0;
-  const float us = default_window_us(cls, window, r, idx);
-  const float gbps = (g_tune_d && g_tune_h.gbps > 0) ? g_tune_h.gbps : kGbps;
-  const uint32_t ns_chunk = (uint32_t)(kChunk / gbps + 0.5f), budget = (uint32_t)(us * 1000 / ns_chunk);
-  k_l2pf<<<1, 32, 0, s>>>(q, layer, first, budget, ns_chunk, arrived, finished, state, n_colls, skip_ix);
+  const float us = window == 1   ? 18 + 5.1f * (r - 1)
+                   : window == 2 ? 18
+                   : window == 3 ? (idx ? 30 : 11)
+                                 : 14 + 1.2f * (r - 1);
+  const uint32_t ns_chunk = (uint32_t)(kChunk / kGbps + 0.5f), budget = (uint32_t)(us * 1000 / ns_chunk);
+  k_l2pf<<<1, 32, 0, s>>>(q, layer, first, budget, ns_chunk, arrived, finished, state);
   CUDA_CHECK(cudaGetLastError());
 }
 
+// ---- Wave 5B: L2 Cache Persistence Pinning (DSGB10_L2_PIN=1, default ON) ----
+
+L2PinCaps l2_pin_query() {
+  L2PinCaps caps{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return caps;
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return caps;
+  int max_win = 0;
+  if (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) max_win = 0;
+  caps.l2_bytes = prop.l2CacheSize > 0 ? (size_t)prop.l2CacheSize : 0;
+  caps.persist_max = prop.persistingL2CacheMaxSize > 0 ? (size_t)prop.persistingL2CacheMaxSize : 0;
+  caps.max_win = max_win > 0 ? (size_t)max_win : 0;
+  caps.supported = (caps.persist_max > 0 && caps.max_win > 0);
+  return caps;
+}
+
+bool l2_pin_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_L2_PIN");
+    return !e || std::atoi(e) != 0;
+  }();
+  return on && l2_pin_query().supported;
+}
+
+size_t l2_pin_reserve(size_t requested_bytes) {
+  if (!l2_pin_enabled() || requested_bytes == 0) return 0;
+  const L2PinCaps caps = l2_pin_query();
+  if (!caps.supported) return 0;
+  const size_t cap = std::min(caps.persist_max, caps.max_win);
+  const size_t actual = std::min(requested_bytes, cap);
+  if (actual == 0) return 0;
+  const cudaError_t err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, actual);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return 0;
+  }
+  return actual;
+}
+
+bool l2_pin_window(cudaStream_t st, const void* base_ptr, size_t num_bytes, float hit_ratio,
+                   cudaAccessProperty miss_prop) {
+  if (!l2_pin_enabled() || !base_ptr || num_bytes == 0) return false;
+  const L2PinCaps caps = l2_pin_query();
+  if (!caps.supported) return false;
+  const size_t bytes = std::min(num_bytes, caps.max_win);
+  const float hr = std::max(0.f, std::min(1.f, hit_ratio));
+  cudaStreamAttrValue attr{};
+  attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+  attr.accessPolicyWindow.num_bytes = bytes;
+  attr.accessPolicyWindow.hitRatio = hr;
+  attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+  attr.accessPolicyWindow.missProp = miss_prop;
+  const cudaError_t err = cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+void l2_pin_reset(cudaStream_t st) {
+  const L2PinCaps caps = l2_pin_query();
+  if (!caps.supported) return;
+  cudaStreamAttrValue attr{};
+  attr.accessPolicyWindow.num_bytes = 0;
+  const cudaError_t err = cudaStreamSetAttribute(st, cudaStreamAttributeAccessPolicyWindow, &attr);
+  if (err != cudaSuccess) cudaGetLastError();
+}
+
+// ---- Wave 5 Phase G: Speculative k+1 Sparse KV-Page L2 Prefetch (DSGB10_KV_L2_PREFETCH=1) ----
+namespace {
+
+int g_w5g_kv_pf_override = -1;  // -1: read DSGB10_KV_L2_PREFETCH (default 1), 0: off, 1: on
+
+// Non-blocking PTX prefetch.global.L2 kernel for speculative k+1 sparse KV-page L2 warmup.
+// Pure L2 cache hint: never modifies any model/attention buffer (100% lossless, 0-bit diff).
+// Strictly bounds-checked against kv_len (>= 16384), ckv_cap, slot limits, and slot reset epoch.
+// Grid: (rows, 1, 1), Block: (256, 1, 1) (one thread per top-256 block index).
+__global__ void __launch_bounds__(w5g::kKvPrevTopK)
+    k_kv_page_l2_prefetch(const w5g::W5gKvPrefetchArgs a) {
+  __shared__ uint32_t s_cnt;
+  __shared__ int32_t s_blks[w5g::kKvPrevTopK];
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  const int r = (int)blockIdx.x;
+  if (r >= a.rows) return;
+  const int tid = (int)threadIdx.x;
+
+  const int s = a.slot ? a.slot[r] : 0;
+  const bool slot_ok = (s >= 0 && s < a.max_slots && s < w5g::kKvMaxSlots) &&
+                       (s == 0 || (a.kv_stride > 0 && a.sc_stride > 0));
+  if (!slot_ok) return;
+
+  // For ring mode, only the last row of a session slot reads & updates ring[layer][s] (zero cross-CTA race).
+  const bool is_slot_last = (r == a.rows - 1) || (a.slot != nullptr && a.slot[r + 1] != s);
+  const int p = a.pos ? a.pos[r] : a.ckv_cap;
+  const bool len_ok = (p >= w5g::kKvPrefetchMinLen);
+
+  const int pos_entries = (a.ratio > 1) ? ((p + 1) / a.ratio) : (p + 1);
+  int cap_lim = a.ckv_cap;
+  if (pos_entries < cap_lim) cap_lim = pos_entries;
+  if (cap_lim < 0) cap_lim = 0;
+
+  const bool ring_valid = (a.ring_idx != nullptr && a.ring_meta != nullptr && a.layer_id >= 0 &&
+                           a.layer_id < w5g::kKvMaxLayers);
+  const size_t ring_slot_off = ring_valid ? ((size_t)a.layer_id * w5g::kKvMaxSlots + (size_t)s) : 0;
+
+  // Handle slot recycle / short-context bypass (< 16384): wipe stale high-pos ring meta, touch zero KV lines.
+  if (!len_ok || cap_lim <= 0) {
+    if (tid == 0 && ring_valid && is_slot_last) {
+      w5g::W5gKvSlotMeta& m = a.ring_meta[ring_slot_off];
+      if (m.epoch == a.layer_epoch && m.count > 0 && p < m.last_pos) {
+        m.count = 0;
+        m.last_pos = p;
+      }
+    }
+    return;
+  }
+
+  // Phase A: Speculative L2 prefetch of previous step's top-256 KV blocks (ckv + csc).
+  if (a.do_prefetch && a.ckv_kv != nullptr && a.ckv_sc != nullptr) {
+    const int* src_blocks = nullptr;
+    int n_blocks = 0;
+    int blk_ent = 1;
+    if (a.prev_blocks != nullptr) {
+      src_blocks = a.prev_blocks + (size_t)r * a.prev_stride;
+      n_blocks = a.prev_count < w5g::kKvPrevTopK ? a.prev_count : w5g::kKvPrevTopK;
+      blk_ent = a.block_entries < 1 ? 1 : (a.block_entries > 8 ? 8 : a.block_entries);
+    } else if (ring_valid && is_slot_last) {
+      const w5g::W5gKvSlotMeta m = a.ring_meta[ring_slot_off];
+      // Reject uninitialized slots, epoch-invalidated slots, or recycled slots (p < m.last_pos).
+      if (m.epoch == a.layer_epoch && m.count > 0 && m.last_pos >= 0 && p >= m.last_pos) {
+        src_blocks = a.ring_idx + ring_slot_off * w5g::kKvPrevTopK;
+        n_blocks = m.count < w5g::kKvPrevTopK ? m.count : w5g::kKvPrevTopK;
+        blk_ent = (m.block_entries >= 1 && m.block_entries <= 8) ? m.block_entries : 1;
+      }
+    }
+    if (src_blocks != nullptr && tid < n_blocks) {
+      const int bidx = src_blocks[tid];
+      if (bidx >= 0) {
+        const uint8_t* kv_base = a.ckv_kv + (size_t)s * a.kv_stride;
+        const uint8_t* sc_base = a.ckv_sc + (size_t)s * a.sc_stride;
+        const int64_t e0 = (int64_t)bidx * (int64_t)blk_ent;
+        const int64_t lim = (int64_t)cap_lim;
+        for (int j = 0; j < blk_ent; ++j) {
+          const int64_t e = e0 + j;
+          if (e >= 0 && e < lim) {
+            const uint8_t* kp = kv_base + (size_t)e * w5g::kCkvEntryBytes;
+            w5g::prefetch_l2_line(kp);
+            w5g::prefetch_l2_line(kp + 128);
+            if (j == 0 || ((e & 3) == 0)) {
+              const uint8_t* sp = sc_base + (size_t)e * w5g::kCscEntryBytes;
+              w5g::prefetch_l2_line(sp);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Phase B: Record current step's bounds-checked top-256 block indices into ring[layer][s] for step k+1.
+  if (a.cur_topk != nullptr && a.cur_kmax > 0 && ring_valid && is_slot_last) {
+    __syncthreads();  // ensure Phase A reads of ring_idx complete before overwriting ring_idx
+    int32_t* dst = a.ring_idx + ring_slot_off * w5g::kKvPrevTopK;
+    const int* cur = a.cur_topk + (size_t)r * a.cur_kmax;
+    if (a.cur_is_blocks != 0) {
+      const int b = (tid < a.cur_kmax) ? cur[tid] : -1;
+      const bool ok = (b >= 0 && (int64_t)b * 8 < (int64_t)cap_lim);
+      dst[tid] = ok ? b : -1;
+      if (tid == 0) {
+        const int cnt = a.cur_kmax < w5g::kKvPrevTopK ? a.cur_kmax : w5g::kKvPrevTopK;
+        a.ring_meta[ring_slot_off] = w5g::W5gKvSlotMeta{cnt, p, 8, a.layer_epoch};
+      }
+    } else if (a.cur_kmax <= w5g::kKvPrevTopK) {
+      const int kp = (tid < a.cur_kmax) ? cur[tid] : -1;
+      const bool ok = (kp >= 0 && kp < cap_lim);
+      dst[tid] = ok ? kp : -1;
+      if (tid == 0) {
+        a.ring_meta[ring_slot_off] = w5g::W5gKvSlotMeta{a.cur_kmax, p, 1, a.layer_epoch};
+      }
+    } else {
+      // Compress sorted kmax (e.g. 512..2048) entry indices into <= 256 unique 8-entry KV blocks.
+      if (tid == 0) s_cnt = 0u;
+      __syncthreads();
+      for (int i = tid; i < a.cur_kmax; i += w5g::kKvPrevTopK) {
+        const int kp = cur[i];
+        if (kp >= 0 && kp < cap_lim) {
+          const int blk = kp >> 3;
+          const int prev_kp = (i > 0) ? cur[i - 1] : -1;
+          const bool is_new = (i == 0) || (prev_kp < 0) || (prev_kp >= cap_lim) || ((prev_kp >> 3) != blk);
+          if (is_new) {
+            const uint32_t out_i = atomicAdd(&s_cnt, 1u);
+            if (out_i < (uint32_t)w5g::kKvPrevTopK) s_blks[out_i] = blk;
+          }
+        }
+      }
+      __syncthreads();
+      const uint32_t n_rec = s_cnt < (uint32_t)w5g::kKvPrevTopK ? s_cnt : (uint32_t)w5g::kKvPrevTopK;
+      dst[tid] = (tid < (int)n_rec) ? s_blks[tid] : -1;
+      if (tid == 0) {
+        a.ring_meta[ring_slot_off] = w5g::W5gKvSlotMeta{(int32_t)n_rec, p, 8, a.layer_epoch};
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool kv_l2_prefetch_enabled() {
+  if (g_w5g_kv_pf_override >= 0) return g_w5g_kv_pf_override != 0;
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_KV_L2_PREFETCH");
+    return !e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+void set_kv_l2_prefetch_override(int mode) { g_w5g_kv_pf_override = mode; }
+
+void kv_page_l2_prefetch(const w5g::W5gKvPrefetchArgs& args, bool pdl, cudaStream_t s) {
+  if (!kv_l2_prefetch_enabled() || args.rows <= 0) return;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3((unsigned)args.rows);
+  cfg.blockDim = dim3(w5g::kKvPrevTopK);
+  cfg.dynamicSmemBytes = 0;
+  cfg.stream = s;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = pdl ? 1 : 0;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_kv_page_l2_prefetch, args));
+}
+
 }  // namespace dsk
+
+extern "C" void w5g_l2pf_kv_pages_impl(const w5g::W5gKvPrefetchArgs* args, int pdl, cudaStream_t s) {
+  if (!args) return;
+  dsk::kv_page_l2_prefetch(*args, pdl != 0, s);
+}

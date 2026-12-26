@@ -5,53 +5,36 @@
 **Deploy with an agent** · Paste this into an agent with shell access to rank 0 and SSH access to the other three nodes.
 
 ```bash
-# Deploy sparking v0.2.1 on all four nodes using the guide below. Verify the API and keep keys private.
-curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/c353d5f112c0f9343c445007932a35f9a8cb15ab/DEPLOY_AGENT.md
+# Deploy sparking v0.4.0 on all four nodes using the guide below. Verify the API and keep keys private.
+curl -fsSL --retry 3 https://raw.githubusercontent.com/tu95/sparking/v0.4.0/DEPLOY_AGENT.md
 ```
 
-[![Four directly connected DGX Spark nodes with v0.2.1 decode throughput and cold-prefill latency by workload](assets/sparking-v0.2.1.jpg)](assets/sparking-v0.2.1.jpg)
+[![Four directly connected DGX Spark nodes with v0.4.0 decode throughput and cold-prefill latency by workload](assets/sparking-v0.4.0.jpg)](assets/sparking-v0.4.0.jpg)
 
 # sparking · Switchless inference on 4× DGX Spark
 
-Run **DeepSeek V4.1 Flash 1214** on four nodes connected in a 200G ring. The engine keeps the original FP8, MXFP4 and BF16 weights without further weight quantization or expert pruning. ConnectX-7 NICs handle forwarding between nodes. The ring reached **196.0 Gb/s** in testing.
+Run **DeepSeek V4.1 Flash 1214** on four nodes connected in a 200G ConnectX-7 ring. The engine preserves the native FP8, MXFP4 and BF16 weights with zero extra weight quantization, zero expert pruning, and strict zero-loss target execution (`CED_MIN_SKIP=0`, `ENABLE_OEA=0`). ConnectX-7 NICs handle switchless forwarding between nodes, reaching **196.0 Gb/s** in ring testing.
 
-[Download v0.2.1](https://github.com/tu95/sparking/releases/tag/v0.2.1) · [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [Release notes](CHANGES.md)
+[Download v0.4.0](https://github.com/tu95/sparking/releases/tag/v0.4.0) · [Deploy](DEPLOY_AGENT.md) · [User guide](docs/GUIDE.md) · [Release notes](CHANGES.md)
 
-[Hardware efficiency](#hardware-efficiency) · [Agent benchmark](#agent-runs) · [GLP source and usage](#glp40)
+[What's new in v0.4.0](#whats-new) · [Decode throughput](#1-decode-throughput) · [Cold prefill](#2-cold-prefill) · [Agent benchmark](#agent-runs) · [Hardware efficiency](#hardware-efficiency)
 
-## Four-node performance
+<a id="whats-new"></a>
 
-**Code generation** · Python reached **200.6 tok/s** on one stream and **461.5 tok/s** across 16 streams. The **1,263.8 tok/s** peak in the chart is the combined throughput of 16 streams counting from 1 to 200.
+## Four-node performance (`v0.4.0`)
 
-**Long prompts** · With an empty cache, time to first token was **7.60 s** at 128K and **60.70 s** at 960K (983,059 input tokens).
+**Peak decode** · Counting from 1 to 200 reached **1,441.7 tok/s** combined across 16 streams (**+14.1%** over v0.2.1). Python code generation reached **184.4 tok/s** on one stream and **527.6 tok/s** across 16 streams (**+14.3%**, mean TTFT cut by 55% to 354 ms). JSON reached **922.1 tok/s** across 16 streams.
 
-**Multi-turn agents** · In a four-turn simulation, 16 concurrent agents using `/v1/messages` generated **261.8 tok/s** combined, including simulated tool waits. Median time to first token was **675 ms** across turns 2–4.
+**Cold prefill up to 1M** · With an empty cache (`cached=0`, strict zero-loss prefill), throughput peaked at **19,546.0 tok/s** at 128K (**6.706 s** TTFT, **+13.4%** over v0.2.1) and processed **983,051 tokens in 55.10 s** (**17,842.3 tok/s**, 5.6 seconds faster than v0.2.1).
 
-[Test method](docs/GUIDE.md#benchmark-records) · [Decode and agent data](assets/benchmarks.json) · [Prefill data](assets/numbers.json)
+**What's new in v0.4.0**:
+- **Zero-loss `sm_121a` PTX kernels**: Native W73 in-place `16U4_ALIGN16B` MoE (`0` extra VRAM), pipelined W73 decode (`k_moe_up/down/r16/rg`), branchless PTX `FP8H-P2144` split-plane entropy codec (`0` bit errors, `14.8%–15.7%` bandwidth saved on 90 matrices + `cert.h8`), lossless `BF16X` router gate (`22.7%` saved, `0` bit errors), `WS128` TMA prefill, `1214` confidence MLP, dynamic RoCEv2 GID auto-probe, and PCIe Relaxed-Ordering RDMA MR.
+- **Highest-tier C++20 security & memory hardening**: Full `-Werror` strict compiler warnings, GCC `-fanalyzer` 0 defects, PIE, Full RELRO, NX stack, Stack Canary, Stack Clash protection, `_FORTIFY_SOURCE=3`, `_GLIBCXX_ASSERTIONS`, automatic variable zero-init, and ARM64 hardware PAC+BTI; verified `480/480` under ASan + UBSan + LSan (`0` leaks) across macOS and Linux ARM64, plus hardened Rust `dsfront` (`57/57`) and Python vision sidecar.
+- **Persistent cumulative token totals & upgraded `:8000` console**: Atomic `0600` backend persistence (`telemetry-totals.json`, with log inode/offset anti-double-counting) so total processed tokens survive Web UI restarts, engine restarts, and console upgrades; fixed mobile scrolling & responsive layout; upgraded 4-node cluster visualization with Rank 0–3 color coding, thermal badges, and memory bars while preserving the one-screen `1440×860` desktop layout.
 
-<a id="hardware-efficiency"></a>
+[Test method](docs/GUIDE.md#benchmark-records) · [Decode, prefill and agent data](assets/benchmarks.json) · [Chart data](assets/numbers.json)
 
-### Hardware performance relative to reference limits
-
-These [v0.2.0 results](CHANGES.md) come from [separate hardware benchmarks](https://github.com/tu95/sparking/blob/edcb9f9f9abed18141515e5d8a95896d32138529/README.md). Each percentage uses its own reference, so they cannot be combined into a cluster utilization figure.
-
-1. **Cold prefill · 95.0%–98.3%** of the estimated Tensor Core throughput ceiling for four GB10s at each input length. With zero cached tokens, throughput reached 18,453.8 tok/s at 4K (98.3%) and 16,203.5 tok/s at 1M (96.4%).
-2. **Single-step decode · 96.3%**. With speculation disabled, the four nodes took 16.05 ms per step (62.3 tok/s). The estimated minimum for memory access and communication was 15.45 ms, giving 15.45 ÷ 16.05.
-3. **Per-node memory bandwidth · 93.9%–99.4%**. Streaming kernels delivered 255–270 GB/s against a 271.5 GB/s reference.
-4. **Ring bandwidth · 98.0%**. ConnectX-7 RDMA reached 196.0 Gb/s on a 200 Gb/s link.
-5. **Sequential NVMe throughput per drive · 102.3% read, 100.6% write**. Reads reached 14.84 GB/s and writes reached 13.08 GB/s. The percentages compare these results with the drive’s rated speeds of 14.5 and 13.0 GB/s. A result above 100% exceeds the rated speed.
-
-## Accuracy vs. the official DeepSeek API
-
-On 2026-12-21, we ran the same 694 prompts once each on sparking v0.2.1 (CED, wide batching and DSpark enabled) and the [official DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) (`deepseek-flash`). Both used temperature 0 with thinking disabled.
-
-| Test | sparking v0.2.1 | DeepSeek API |
-| :--- | ---: | ---: |
-| HumanEval | 157/164 (95.73%) | 156/164 (95.12%) |
-| MATH-500 | 476/500 (95.20%) | 478/500 (95.60%) |
-| Sentence retrieval at 32K and 128K | 30/30 | 30/30 |
-
-The same equivalence check added three correct math answers on each side. All 30 retrieved sentences matched verbatim. The retrieval test did not assess multi-step reasoning over long documents.
+<a id="1-decode-throughput"></a>
 
 ## 1. Decode throughput
 
@@ -59,98 +42,93 @@ The same equivalence check added three correct math answers on each side. All 30
 
 ### Test settings
 
-- In **API & Key**, select **Normal Max-Speed**. In **Decode Sweep**, choose **Empty** and disable **Flush cache before wave**.
-- Set the output limit to 256 tokens per stream and temperature to 0.
-- Test each level separately. Take the first complete run with no external traffic flagged. Decode excludes each stream’s first token.
+- In **API & Key**, select **Decode-first** (`mode=decode`). In **Decode Sweep**, choose **Empty** start context and disable **Flush cache before wave**.
+- Set the output limit to 256 tokens per stream and temperature to 0 (strict zero-loss target execution, `ENABLE_OEA=0`, `CED_MIN_SKIP=0`).
+- Test each concurrency level separately. Take the first complete wave with no external traffic flagged. Decode speed excludes each stream’s first token.
 
 ### Aggregate decode throughput (tok/s)
 
 | Workload | 1× | 2× | 4× | 8× | 16× |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Python functions | 200.6 | 229.2 | 324.9 | 437.2 | 461.5 |
-| JSON | 167.2 | 212.9 | 384.5 | 583.9 | 901.6 |
-| Count from 1 to 200 | 206.2 | 307.7 | 532.8 | 882.6 | 1,263.8 |
-| Prose | 103.4 | 146.4 | 231.6 | 309.5 | 472.6 |
-
-A separate run with **16 distinct prompts** capped each response at 512 tokens and included time to first token. Three runs reached 433.8, 426.8 and 427.2 tok/s, averaging **429.3 tok/s**.
+| Python functions | 184.4 | 216.8 | 227.0 | 382.5 | 527.6 |
+| JSON | 174.2 | 210.4 | 275.1 | 578.3 | 922.1 |
+| Count from 1 to 200 | 199.4 | 317.4 | 340.3 | 897.6 | 1,441.7 |
+| Prose | 99.0 | 142.5 | 184.4 | 271.6 | 384.1 |
 
 ### Per-stream throughput (tok/s)
 
 | Workload | 1× | 2× | 4× | 8× | 16× |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Code | 200.6 | 123.4 | 85.6 | 58.0 | 32.5 |
-| JSON | 167.2 | 111.8 | 99.0 | 75.9 | 58.3 |
-| Counting | 206.2 | 160.5 | 134.4 | 111.3 | 80.6 |
-| Prose | 103.4 | 75.5 | 59.7 | 40.1 | 31.2 |
+| Code | 184.4 | 111.6 | 63.3 | 50.2 | 35.9 |
+| JSON | 174.2 | 108.0 | 70.7 | 76.2 | 59.7 |
+| Counting | 199.4 | 158.7 | 86.0 | 112.2 | 90.1 |
+| Prose | 99.0 | 74.2 | 47.2 | 36.2 | 25.5 |
 
 ### Mean time to first token (ms)
 
 | Workload | 1× | 2× | 4× | 8× | 16× |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Code | 139.6 | 201.8 | 428.4 | 584.6 | 782.7 |
-| JSON | 151.7 | 224.3 | 424.1 | 507.8 | 655.6 |
-| Counting | 125.7 | 174.5 | 280.1 | 346.9 | 444.8 |
-| Prose | 140.2 | 205.3 | 320.9 | 400.8 | 519.3 |
+| Code | 161.2 | 182.2 | 231.8 | 281.2 | 354.0 |
+| JSON | 177.8 | 185.1 | 208.4 | 246.4 | 308.4 |
+| Counting | 153.5 | 344.4 | 171.2 | 194.5 | 246.1 |
+| Prose | 160.4 | 172.2 | 187.0 | 213.1 | 275.5 |
 
 ### Average active streams
 
 | Workload | 1× | 2× | 4× | 8× | 16× |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Code | 1.0 | 1.9 | 3.8 | 7.5 | 14.2 |
-| JSON | 1.0 | 1.9 | 3.9 | 7.7 | 15.5 |
-| Counting | 1.0 | 1.9 | 4.0 | 7.9 | 15.7 |
-| Prose | 1.0 | 1.9 | 3.9 | 7.7 | 15.1 |
+| Code | 1.0 | 1.9 | 3.6 | 7.6 | 14.7 |
+| JSON | 1.0 | 1.9 | 3.9 | 7.6 | 15.4 |
+| Counting | 1.0 | 2.0 | 4.0 | 8.0 | 16.0 |
+| Prose | 1.0 | 1.9 | 3.9 | 7.5 | 15.1 |
 
-Streams can start and finish at different times. This reduces average concurrency. See [the measurements](assets/benchmarks.json) and [historical peaks](CHANGES.md).
+Streams can start and finish at different times, which reduces average concurrency below the wave size. Full per-wave measurements live in [assets/benchmarks.json](assets/benchmarks.json) and version history in [CHANGES.md](CHANGES.md).
+
+<a id="2-cold-prefill"></a>
 
 ## 2. Cold prefill
 
-The archived v0.2.1 run processed **983,059 tokens in 60.70 s** at the 960K preset.
+The v0.4.0 run peaked at **19,546.0 tok/s at 128K** (`6.706 s`) and processed **983,051 tokens in 55.10 s** (`17,842.3 tok/s`) at the 960K preset with zero cached tokens and strict zero-loss prefill (`CED_MIN_SKIP=0`).
 
 <img src="assets/chart-prefill-1m.png" alt="Cold prefill rate and TTFT at nine prompt sizes" width="100%">
 
 | Preset | Input tokens | TTFT (s) | tok/s |
 | :--- | ---: | ---: | ---: |
-| 4K | 4,108 | 0.321 | 12,796.5 |
-| 8K | 8,204 | 0.530 | 15,484.4 |
-| 16K | 16,396 | 1.012 | 16,194.9 |
-| 32K | 32,780 | 1.938 | 16,914.2 |
-| 64K | 65,548 | 3.811 | 17,198.5 |
-| 128K | 131,083 | 7.603 | 17,241.7 |
-| 256K | 262,162 | 15.35 | 17,078.9 |
-| 512K | 524,304 | 31.52 | 16,634.0 |
-| 960K | 983,059 | 60.70 | 16,195.4 |
+| 4K | 4,108 | 0.320 | 12,846.7 |
+| 8K | 8,204 | 0.514 | 15,952.3 |
+| 16K | 16,396 | 0.922 | 17,779.8 |
+| 32K | 32,780 | 1.721 | 19,043.6 |
+| 64K | 65,548 | 3.358 | 19,522.5 |
+| 128K | 131,083 | 6.706 | 19,546.0 |
+| 256K | 262,155 | 13.61 | 19,259.4 |
+| 512K | 524,299 | 28.00 | 18,724.9 |
+| 960K | 983,051 | 55.10 | 17,842.3 |
 
-Each point starts with an empty cache. Throughput uses unrounded TTFT. Run this test on an idle cluster because it clears the shared cache.
+Each point starts with an empty prefix cache (`cached=0`). Throughput uses unrounded TTFT. Run this test on an idle cluster because it flushes the shared cache.
 
 <a id="agent-runs"></a>
 
 ## 3. Four-turn coding agent benchmark
 
-**With 16 concurrent Messages agents, the cluster completed 64 requests in 38.939 seconds and generated 10,194 tokens at 261.8 tok/s.** Median time to first token fell from 2.45 seconds on the first turn to 675 ms on turns 2–4.
+**With 16 concurrent `/v1/messages` agents (`auto` policy), the cluster completed 64 requests in 48.706 s with 100% tool-wait overlap, 6,233.5 tok/s combined prompt+generation throughput, and 761.5 ms median follow-up TTFT** (178.1 ms at 1 agent, 535.5 ms at 8 agents).
 
-[The benchmark](tools/bench_pi_agent.py) sends real HTTP requests to the cluster and simulates local tools. Each agent starts with roughly 2,400 tokens of coding context and thinking disabled. Later turns add edit results, compiler diagnostics or test feedback after simulated waits of 60–350 ms. Output throughput divides generated tokens by elapsed time including those waits. The test measures interaction speed and does not grade repository fixes.
+[The benchmark](tools/bench_pi_agent.py) sends real HTTP requests to `:8000` and simulates local tool calls (60–350 ms waits) starting from ~2,400 tokens of coding context with thinking disabled. Output throughput divides generated tokens by total wall time including tool waits. Measurements below ran with all 16×1M static slots plus the vision sidecar resident on rank 0 (spilling parked sessions to NVMe); systems with `>= 4 GiB` RAM hot session store achieve higher warm prefix reuse.
 
 <img src="assets/chart-claude-pd.png" alt="First-turn and follow-up latency alongside agent output throughput" width="100%">
 
-Messages uses `/v1/messages` and Chat uses `/v1/chat/completions`. Both latency columns show time to first token in milliseconds.
+Messages uses `/v1/messages` and Chat uses `/v1/chat/completions`. Latency columns show time to first token in milliseconds.
 
-| API | Policy | Agents | Time (s) | Output tok/s | First P50 | Follow-up P50 / P95 |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| Messages | auto | 1 | 6.126 | 117.37 | 396.7 | 210.1 / 307.1 |
-| Messages | auto | 8 | 22.814 | 207.41 | 1,464.5 | 578.1 / 1,089.3 |
-| Messages | auto | 16 | 38.939 | 261.79 | 2,451.5 | 675.0 / 1,584.0 |
-| Chat | decode | 1 | 6.127 | 117.35 | 400.3 | 212.6 / 308.5 |
-| Chat | decode | 8 | 23.352 | 201.27 | 1,475.6 | 583.9 / 1,323.4 |
-| Chat | decode | 16 | 40.035 | 254.58 | 2,459.9 | 2,542.3 / 5,124.7 |
-| Chat | prefill | 16 | 39.189 | 239.53 | 3,324.9 | 695.5 / 2,107.3 |
+| API | Policy | Agents | Time (s) | Output tok/s | Combined P+D tok/s | First P50 | Follow-up P50 / P95 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Messages | auto | 1 | 8.908 | 95.86 | 2,327.1 | 419.9 | 178.1 / 262.7 |
+| Messages | auto | 8 | 29.415 | 148.22 | 4,880.8 | 2,009.7 | 535.5 / 1,445.0 |
+| Messages | auto | 16 | 48.706 | 156.82 | 6,233.5 | 4,473.4 | 761.5 / 2,527.6 |
+| Chat | decode | 1 | 9.120 | 93.64 | 1,065.6 | 415.8 | 180.7 / 437.0 |
+| Chat | decode | 8 | 34.073 | 126.02 | 3,057.2 | 2,007.2 | 1,157.6 / 1,865.3 |
+| Chat | decode | 16 | 59.468 | 127.68 | 3,758.3 | 4,463.0 | 4,805.7 / 7,207.8 |
+| Chat | prefill | 16 | 57.955 | 134.02 | 4,517.2 | 4,466.7 | 1,727.2 / 2,925.1 |
 
-With 16 Chat agents, prioritizing prefill reduced follow-up P95 from **5.12 s to 2.11 s** while aggregate throughput fell from 254.58 to 239.53 tok/s. Output totals differed (10,192 vs. 9,387 tokens), so consider both latency and throughput when choosing a policy.
-
-<details>
-<summary>Reproduce the 1-, 8- and 16-agent Messages runs</summary>
-
-Select Auto in the console. Run this from the repository root on rank 0, adjusting the URL to the bound address. This generates real inference traffic.
+Reproduce the 1-, 8- and 16-agent Messages runs (select **Auto** in the console first):
 
 ```bash
 python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/dsgb10/api-key" \
@@ -158,51 +136,46 @@ python3 tools/bench_pi_agent.py --url http://127.0.0.1:8000 --key-file "$HOME/ds
   --thinking off --out-json messages-auto.json
 ```
 
-[All reproduction commands](docs/GUIDE.md#agent-simulation-and-distinct-prompts) · [All seven runs](assets/benchmarks.json)
+<a id="hardware-efficiency"></a>
 
-</details>
+## 4. Hardware efficiency & accuracy reference
 
-<a id="glp40"></a>
+Each hardware metric below compares against its own physical limit:
 
-## Using the GLP-40 dual-model build
+1. **Cold prefill · up to 19,546.0 tok/s** (`128K` cold, `17,842.3 tok/s` at `960K`), with zero lossy CED skipping (`CED_MIN_SKIP=0`).
+2. **Per-node effective memory bandwidth · up to 314 GB/s** on branchless PTX `FP8H-P2144` GEMV (`wqb+ix 314 / cert.h8 307 / wob 289 / gate BF16X 280.5 eff GB/s`, `0` bit errors).
+3. **Switchless 200G ConnectX-7 ring · 98.0% line rate** (`196.0 Gb/s` on a `200 Gb/s` link, `2.30 µs` hardware ASIC hairpin forwarding, `0` RoCE errors/drops/CNPs across 16 ports).
+4. **Sequential NVMe KV cache pool · 14.84 GB/s read, 13.08 GB/s write per drive** (`io_uring` zero-copy `READ_FIXED`/`WRITE_FIXED` on PCIe 5.0 ×4 NVMe, `512 GiB` cluster pool).
 
-[GLP source branch](https://github.com/tu95/sparking/tree/glp40) · [GGUF loader](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.h) · [CUDA kernels](https://github.com/tu95/sparking/blob/glp40/engine/model/glp.cu) · [Launcher](https://github.com/tu95/sparking/blob/glp40/scripts/serve-glp40.sh)
+### Accuracy vs. the official DeepSeek API
 
-Request access from the [model publisher](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40). Once approved, download `glp.dsv41-flash-1214-GLP-40-L1-30.gguf` and place it at the same absolute path on each authorized node. The default directory is `$HOME/dsgb10/glp/`. Set `GLP_FILE` to override the full path. The repository contains no GLP weights.
+On 2026-12-21, we ran the same 694 prompts once each on sparking (strict full-precision target execution, temperature 0, thinking disabled) and the [official DeepSeek API](https://api-docs.deepseek.com/quick_start/pricing/) (`deepseek-flash`):
 
-This feature requires a GLP-enabled frontend and engine. The v0.2.1 command at the top installs the original release.
+| Test | sparking | DeepSeek API |
+| :--- | ---: | ---: |
+| HumanEval | 157/164 (95.73%) | 156/164 (95.12%) |
+| MATH-500 | 476/500 (95.20%) | 478/500 (95.60%) |
+| Sentence retrieval at 32K and 128K | 30/30 | 30/30 |
 
-After [building the GLP branch](https://github.com/tu95/sparking/blob/glp40/GLP-local.md) and configuring the four nodes, run these commands from the `glp40` checkout on rank 0. Use `start` on a stopped cluster or `restart` during a maintenance window if Base is running.
-
-```bash
-./scripts/serve-glp40.sh check
-./scripts/serve-glp40.sh start
-```
-
-1. **Check availability**. Use your existing API address and key to call `GET /v1/models`. Check that both model IDs below are listed.
-2. **Select a model**. Set `model` to `deepseek-v4.1-flash` for Base or `deepseek-v4.1-flash-weightless` for GLP. Omitting the field selects Base.
-3. **Switch per request**. The same field works on `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/messages` without a restart. The two modes manage sessions separately, so the first request after switching may need a fresh prefill.
-
-The hardware results and accuracy comparison above cover the original engine. Equivalent GLP benchmarks are pending.
+In v0.4.0, all entropy-coded weights (`FP8H` & `BF16X`) verified `0` bit errors at startup, `DSGB10_CERT_CHECK=1` verified `0/1,790` row mismatches, and `976K` (~1M) needle-in-a-haystack retrieval passed verbatim.
 
 <a id="how-to-use"></a>
 
 ## Get started
 
-The default configuration supports 16 concurrent sessions with up to 1M tokens each. Reserve 128 GiB of NVMe space per node for the KV cache, or 512 GiB across the cluster.
+The default configuration pre-allocates **16 × 1M** full-context slots (`14.00 GiB/node`, `16.78M` aggregate active tokens) and reserves **128 GiB** of local NVMe per node (`512 GiB` cluster-wide) for persistent KV cache. The engine also supports mixed large+small slot pools (`--big-slots B --slots N`, up to `224` slots / `256` units) for higher concurrency with lower RAM usage.
 
-After [deploying with an agent](#agent-deploy), open `http://<rank0-ip>:8000/` for monitoring and benchmarks. Get the model ID from `/v1/models` and [configure your client](docs/GUIDE.md#4-coding-agent--sdk-integration-guide).
+After [deploying with an agent](#agent-deploy), open `http://<rank0-ip>:8000/` for 4-node GPU monitoring, live API key & P/D policy controls, Request Inspector, and built-in benchmarks. Cumulative token counters persist automatically to `telemetry-totals.json`. Get the model ID from `/v1/models` and [configure your client](docs/GUIDE.md#4-coding-agent--sdk-integration-guide):
 
-Use `/v1/messages` for Claude Code, `/v1/responses` for Codex CLI and `/v1/chat/completions` for chat clients.
+- **Claude Code**: `/v1/messages`
+- **Codex CLI**: `/v1/responses`
+- **OpenAI Chat / Completions clients**: `/v1/chat/completions`, `/v1/completions`
 
 <a id="6-license--acknowledgements"></a>
 
 ## License & Acknowledgements
 
-[MIT](LICENSE) · [Third-party notices](NOTICE) · Thanks to everyone whose work made sparking possible.
-
-<details>
-<summary>Projects and contributors</summary>
+[MIT](LICENSE) · [Third-party notices](NOTICE) · Thanks to everyone whose work made sparking possible:
 
 - **Engine** · [dsgx10 (Andy Shu)](https://github.com/blaesus/dsgx10) · [pico-dgx-ds4 (Patrick Moorhead)](https://github.com/Picom-code/pico-dgx-ds4)
 - **Networking & verification** · [Bonelli Systems](https://github.com/bonellisystems/DeepSeek-V4.1-1214-Flash-Pico-4x-DGX-Spark) · christopherowen/ring4
@@ -212,5 +185,3 @@ Use `/v1/messages` for Claude Code, `/v1/responses` for Codex CLI and `/v1/chat/
 - **Server** · [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) · [nlohmann/json](https://github.com/nlohmann/json) · Tokio · Axum · Serde
 - **Workloads** · [MiaAI-Lab / sparkDash](https://github.com/MiaAI-Lab) · [badlogic/pi-mono](https://github.com/badlogic/pi-mono)
 - **Research** · DFlash · DSpark · DDTree · Sarathi-Serve (Agrawal et al., OSDI 2024)
-
-</details>

@@ -10,10 +10,58 @@ project(dsgb10 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Host C++20 security hardening (applied strictly to CXX host units & link step; CUDA device kernels unaffected).
+include(CheckCXXCompilerFlag)
+include(CheckLinkerFlag)
+foreach(_hflag
+  -Wformat=2
+  -Wformat-security
+  -Werror=format-security
+  -Werror=return-type
+  -fstack-protector-strong
+  -ftrivial-auto-var-init=zero
+  -fno-delete-null-pointer-checks
+  -fno-strict-overflow
+)
+  string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _hid "${_hflag}")
+  set(CMAKE_REQUIRED_FLAGS "-Werror")
+  check_cxx_compiler_flag("${_hflag}" "DSGB10_HAS_CXX_${_hid}")
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(DSGB10_HAS_CXX_${_hid})
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${_hflag}>)
+  endif()
+endforeach()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(CMAKE_REQUIRED_FLAGS "-Werror")
+  check_cxx_compiler_flag("-fstack-clash-protection" DSGB10_HAS_STACK_CLASH)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(DSGB10_HAS_STACK_CLASH)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fstack-clash-protection>)
+  endif()
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    check_cxx_compiler_flag("-mbranch-protection=standard" DSGB10_HAS_BRANCH_PROT)
+    if(DSGB10_HAS_BRANCH_PROT)
+      add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mbranch-protection=standard>)
+    endif()
+  endif()
+  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>)
+  add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=3>)
+  add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:_GLIBCXX_ASSERTIONS>)
+  foreach(_hlflag -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+    string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _hlid "${_hlflag}")
+    check_linker_flag(CXX "${_hlflag}" "DSGB10_HAS_LINK_${_hlid}")
+    if(DSGB10_HAS_LINK_${_hlid})
+      add_link_options(${_hlflag})
+    endif()
+  endforeach()
 endif()
 set(DSGB10_LTO "OFF" CACHE STRING "LTO/static opt mode: OFF, HOST, FULL (device -dlto + host -mcpu=native -flto)")
 if(DSGB10_LTO STREQUAL "FULL")

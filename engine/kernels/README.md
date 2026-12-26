@@ -51,7 +51,7 @@ CUDA-graph replays and report the median. The GPU is shared, so check `nvidia-sm
 
 Reference data comes from real layer-3 weights and the torch stand-ins in `ref/torchref/kernel.py`.
 It lands in `~/dsgb10-data/kerneltests`. To regenerate it, run from the configuration directory
-(``):
+(`ds41f-4xgx10-switchless/`):
 
 ```sh
 docker run --rm --gpus all --ipc=host --user 1000:1000 -e HOME=/tmp --entrypoint /opt/sglang/bin/python3 \

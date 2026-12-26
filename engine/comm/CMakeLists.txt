@@ -11,3 +11,6 @@ target_link_libraries(dsgb10_comm_test PUBLIC ibverbs CUDA::cuda_driver pthread)
 
 add_executable(ring_test tests/ring_test.cu)
 target_link_libraries(ring_test PRIVATE dsgb10_comm_test)
+
+add_executable(wave4r_thermal_c2c_test tests/wave4r_thermal_c2c_test.cu)
+target_link_libraries(wave4r_thermal_c2c_test PRIVATE dsgb10_comm engram dspark)

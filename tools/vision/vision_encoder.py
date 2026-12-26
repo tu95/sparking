@@ -81,7 +81,8 @@ class _FShim:
 if os.environ.get("VISION_SDPA_REF", "0") != "1":
     _vision.F = _FShim()
 
-cfg = json.load(open(os.path.join(a.model, "inference", "config.json")))
+with open(os.path.join(a.model, "inference", "config.json")) as _f:
+    cfg = json.load(_f)
 args = SimpleNamespace(**cfg)
 assert args.vision_n_layers > 0
 
@@ -103,7 +104,8 @@ def load():
     from safetensors import safe_open
 
     t0 = time.time()
-    idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
+    with open(os.path.join(a.model, "model.safetensors.index.json")) as _f:
+        idx = json.load(_f)["weight_map"]
     want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
     sd = {}
     for f in sorted({idx[k] for k in want}):
@@ -159,15 +161,22 @@ def _fetch_http_pinned(url, limit, kind="image"):
     import ssl
     from urllib.parse import urljoin, urlsplit
 
+    total_timeout = 60.0 if kind == "video" else 30.0
+    deadline = time.monotonic() + total_timeout
     cur = url
     for _ in range(4):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise MediaError("timeout fetching %s URL" % kind)
         u = urlsplit(cur)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise MediaError("%s url must be a data: URL or http(s)" % kind)
+        if any(c in u.hostname for c in "\r\n\x00") or any(c in (u.path or "") for c in "\r\n\x00") or any(c in (u.query or "") for c in "\r\n\x00"):
+            raise MediaError("invalid characters in %s URL" % kind)
         pinned_ip = _public(u.hostname, kind)
         port = u.port or (443 if u.scheme == "https" else 80)
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-        conn = http.client.HTTPConnection(pinned_ip, port, timeout=20)
+        conn = http.client.HTTPConnection(pinned_ip, port, timeout=min(20.0, max(1.0, rem)))
         try:
             conn.connect()
             if u.scheme == "https":
@@ -189,10 +198,20 @@ def _fetch_http_pinned(url, limit, kind="image"):
                 continue
             if resp.status != 200:
                 raise MediaError("upstream returned HTTP %d for %s" % (resp.status, kind))
-            b = resp.read(limit + 1)
-            if len(b) > limit:
-                raise MediaError("%s larger than %d bytes" % (kind, limit))
-            return b
+            buf = bytearray()
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise MediaError("timeout fetching %s URL" % kind)
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(20.0, rem))
+                chunk = resp.read(min(65536, limit + 1 - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > limit:
+                    raise MediaError("%s larger than %d bytes" % (kind, limit))
+            return bytes(buf)
         except MediaError:
             raise
         except Exception as e:
@@ -400,7 +419,7 @@ def handle(req):
             blobs.append(blob)
             out.append({"rows": span.shape[0], "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
             log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
-    return out, b"".join(blobs)
+    return out, blobs
 
 
 def recv_exact(s, n):
@@ -435,26 +454,30 @@ class H(socketserver.BaseRequestHandler):
                     req = json.loads(recv_exact(s, n))
                     if "videos" in req:
                         try:
-                            hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
+                            hdr, data_chunks = {"ok": True, "videos": decode_videos(req)}, ()
                         except MediaError:
                             raise
                         except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
                             log("video error:", repr(e))
                             raise MediaError("the video could not be processed") from e
                     else:
-                        imgs, data = handle(req)
+                        imgs, data_chunks = handle(req)
                         hdr = {"ok": True, "images": imgs}
                 except (MediaError, TooManyRows) as e:
                     log("media refusal:", repr(e))
-                    hdr, data = {"ok": False, "error": str(e)[:300]}, b""
+                    hdr, data_chunks = {"ok": False, "error": str(e)[:300]}, ()
                     if isinstance(e, TooManyRows):
                         hdr["code"] = "too_many_rows"
                 except Exception as e:  # noqa: BLE001
                     log("error:", repr(e))
-                    hdr, data = {"ok": False, "error": "cannot read or decode image"}, b""
+                    hdr, data_chunks = {"ok": False, "error": "cannot read or decode image"}, ()
                 _last = time.time()
                 j = json.dumps(hdr).encode()
-                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+                total_data_len = sum(len(c) for c in data_chunks)
+                s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", total_data_len))
+                for chunk in data_chunks:
+                    if chunk:
+                        s.sendall(chunk)
         finally:
             _conn_sem.release()
 

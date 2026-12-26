@@ -20,3 +20,7 @@ target_link_libraries(bench_step dsattn dsk_kernels)
 add_executable(bench_index tests/bench_index.cu)
 target_include_directories(bench_index PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 target_link_libraries(bench_index dsattn)
+
+add_executable(wave4q_cluster_test tests/wave4q_cluster_test.cu)
+target_include_directories(wave4q_cluster_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(wave4q_cluster_test dsattn dsk_kernels)

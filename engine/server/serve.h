@@ -18,8 +18,10 @@ struct ServeOptions {
   int snap_every = 1024;           // a window snapshot every this many positions (exact reuse)
   bool snap_thin = true;           // keep them dense near a session's end only (serve.cpp keep_snap); false
                                    // (--snap-all): every one kept
-  size_t budget = 12ull << 30;     // --session-gib: at most this much of the store's pool (main.cpp reserves
-                                   // it, model.h state_reserve) holds sessions' saved state; LRU eviction
+  size_t budget = 4ull << 30;      // --store-ram-gib / --session-gib: at most this much of the store's pool
+                                   // (main.cpp reserves it, model.h state_reserve) holds sessions' saved state
+  size_t min_avail_bytes = 6ull << 30;  // --store-min-avail-gib: proactive spill/cache-drop floor across all ranks
+  size_t max_hist_bytes = 256ull << 20; // --store-max-hist-mib: rank-0 host history RAM cap for idle sessions
   bool ced = true;                 // CED prefill (docs/ced.md) for turns of at least 128 new positions
   int slice = 64;                  // time-slicing (docs/batching.md, B1): a new request pauses the requests
                                    // decoding and is prefilled; while more of them decode than there are
@@ -44,13 +46,6 @@ struct ServeOptions {
   // --profile-from-req N: request N's first command opens nsys's capture range on every rank
   // (model::kFlagProfile; nsys --capture-range=cudaProfilerApi), until the server stops. 0: never.
   uint64_t profile_from_req = 0;
-  // Built-in pure C++20 real-time Web UI dashboard (rank 0 only, 0 = disabled by default).
-  int web_port = 0;
-  std::string web_addr = "127.0.0.1";
-  std::string web_dir = "web";
-  std::string web_upstream = "http://127.0.0.1:8888";
-  std::string web_key_file;
-  std::string web_upstream_key_file;
 };
 
 // Serves until SIGINT / SIGTERM, then stops the other ranks (kCmdStop). Rank 0 only.

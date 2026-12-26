@@ -47,11 +47,11 @@ if [ "${1:-}" = stop ]; then
 fi
 ring_take "run4.sh $*" || exit 75
 [ "$RING_NESTED" = 1 ] || echo "$(date '+%F %T') pid $$ ${OWNER:-?}: run4.sh $*" > "$RING_OWNER"
-printf -v QARGS '%q ' "$@"
+ARGS="$*"
 WR=${WRAP_RANK:-0}
 wrap() { [ "$WR" = "$1" ] && echo "${WRAP:-}"; }
 start() {  # host rank; a worker's timeout is a minute longer, so that rank 0's stops it (a server: cleanly)
-  ssh -- "$1" "pkill -x $NAME; mkdir -p $LD; setsid nohup timeout $((T + 60)) $(wrap $2) $BD/$NAME --rank $2 $QARGS > $LD/$NAME.$2.log 2>&1 < /dev/null &"
+  ssh "$1" "pkill -x $NAME; mkdir -p $LD; setsid nohup timeout $((T + 60)) $(wrap $2) $BD/$NAME --rank $2 $ARGS > $LD/$NAME.$2.log 2>&1 < /dev/null &"
 }
 run() {  # the run, under ring_run: stopped (exit 76) if the service takes the ring back
   # Stray ranks of an earlier job go first: workers outlive a failed rank 0 by up to their connect

@@ -13,29 +13,25 @@ namespace dsk {
 // ---- sparse attention (prefill_attn.cu) ---------------------------------------------------------
 // attn::sparse_attn for many rows: row r attends to positions [max(win_lo, pos-127), pos] of `win` (CED's
 // decoder replay truncates the window at its first row: win_lo = P - 128, docs/ced.md) and to the
-// compressed entries topk[r][0..kmax) of `ckv` (-1 = none; kmax a multiple of 64, at most 512, 0 for the
+// compressed entries topk[r][0..kmax) of `ckv` (-1 = none; kmax a multiple of 64, at most 4096, 0 for the
 // window-only layers 0-1). q_pre [rows][16][512] bf16 (RoPE at pos applied on load), sink [16], out
 // [rows][16][512] bf16 with the inverse RoPE applied. Online softmax over blocks of 64 keys with P rounded
 // to bf16 for PV and the sink in the denominator, as the reference; not bit-exact (summation order).
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo = 0);
-// High-occupancy 2-row 512-thread (16 warps/SM) sparse attention: shared FP8 window + in-CTA shared/private
-// partitioned FP4 top-k (enabled in sparse_attn_p via DSGB10_PF_ATTN_V2=1, or called directly for A/B tests).
-void sparse_attn_p_v2(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
-                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                      int win_lo = 0);
-void sparse_attn_p_v3(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
-                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                      int win_lo = 0);
-// Token-owner 64-head shared-KV sparse attention (CQSP-64): 1 CTA (512 threads = 4 head groups x 4 warps)
-// owns 1 query across all 64 heads, loading each packed KV block once for all 4 head groups (4x less global
-// KV traffic). q_pre / out are group-major: group g in 0..3 starts at base + g * grp_stride (in uint16_t).
-// sink64: [64] floats (4 groups of 16). Optional out_q/out_s write fused act_quant FP8 outputs directly.
-void sparse_attn_p64(const uint16_t* q_pre, size_t grp_stride, const int* pos, int rows, const float2* table,
-                     attn::Window win, attn::Compressed ckv, const int* topk, int kmax, const float* sink64,
-                     uint16_t* out, cudaStream_t s, int win_lo = 0, uint8_t* out_q = nullptr,
-                     uint8_t* out_s = nullptr);
+                   int win_lo = 0, const int* seg_base = nullptr, const int* seg_lo = nullptr);
+// Data-parallel (64-head, 4 head-groups of 16) sparse attention for row-sharded prefill:
+// q_pre [rows][64][512], sink [64], out [rows][64][512], topk [rows][kmax], pos [rows].
+void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                      attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
+                      cudaStream_t s, int win_lo = 0, const int* seg_base = nullptr);
+// 32-head fused DP sparse attention (2 head-groups per CTA, 2 CTAs per row = 64 heads):
+// halves KV DRAM/L2/SMEM loads and FP4->FP16 dequantization by reusing each unpacked KV block
+// across 32 query heads simultaneously.
+void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
+                        attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
+                        cudaStream_t s, int win_lo = 0, int out_fmt = 0, const int* seg_base = nullptr,
+                        bool force_fp16_qk = false);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
@@ -48,8 +44,9 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 // `batch` rows, each scored (index_score_p) and then selected by attn::index_topk (torch.topk-exact: the
 // min(kmax, len) best positions ascending, -1 padded; out [rows][kmax]) while the batch's keys
 // [batch][keys_stride] are still in L2. With bkeys ([batch][keys_stride/8] scratch) also the pool of
-// layer 20: the best pool_k blocks of 8 positions [rows][pool_k]. Optional gh/bmax_scratch support
-// Wave 4C sub-linear ReLU-Chord upper-bound pruning (DSGB10_PF_IDX_PRUNE=1|2, default 0).
+// layer 20: the best pool_k blocks of 8 positions [rows][pool_k]. With gh ([batch][2048] zero-initialised
+// global histogram, self-zeroed on select) and bmax_scratch ([batch][keys_stride/8]), fuses Pass 1 into
+// index_score_p and uses block-max filtering + smem candidate gather (21x fewer key reads at 1M context).
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s, uint32_t* gh = nullptr,
@@ -90,12 +87,13 @@ struct HcBoundary {
   uint16_t* y = nullptr;              // [rows][4][5120]; null: not written (layer 20's projection of
                                       // the rows before the CED replay needs only x)
   uint16_t* x_out = nullptr;          // [rows][5120]
-  uint8_t *xq = nullptr, *xs = nullptr;  // e4m3 [rows][5120], ue8m0 [rows][160]
+  uint8_t *xq = nullptr, *xs = nullptr;    // e4m3 [rows][5120], ue8m0 [rows][160]
+  uint8_t *xq4 = nullptr, *xs4 = nullptr;  // Wave 11D: fused lane-matched MXFP4 [rows][2560], ue8m0 [rows][160]
   float *pre_out = nullptr, *post_out = nullptr, *comb_out = nullptr;
   float* proj_out = nullptr;          // optional [rows][25]: hc_fn . y and sum(y^2) (tests)
-  bool write_x_out = true;            // false: skip writing x_out when callers only read xq/xs
-  bool discard_sub = false;           // discard dead L2 lines of sub after reading (128B aligned)
-  bool discard_res = false;           // discard dead L2 lines of res after reading (128B aligned)
+  bool skip_x_out = false;     // Wave 13: caller will not read x_out (normed p.y); skip DRAM write when x_raw is in SMEM
+  bool discard_sub = false;    // Wave 1F: discard dead L2 lines of sub after reading (128B aligned)
+  bool discard_res = false;    // Wave 1F: discard dead L2 lines of res after reading (128B aligned)
 };
 void hc_boundary_p(const HcBoundary& a, int rows, cudaStream_t s);
 // hc_boundary_p's rows per CTA (4, 8, 16, 32; -1: by the chunk's rows; 0: the default) and L2 prefetch

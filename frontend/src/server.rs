@@ -200,7 +200,7 @@ impl App {
 
     pub(crate) fn random_hex(&self, n: usize) -> String {
         // splitmix64 over time and a counter: ids only need to be unique
-        let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+        let mut x = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
             ^ self.counter.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E3779B97F4A7C15);
         let mut s = String::new();
         while s.len() < n {
@@ -274,7 +274,7 @@ fn body_limit<S: Clone + Send + Sync + 'static>(routes: Router<S>, max: usize) -
 }
 
 pub(crate) fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 pub(crate) fn error(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
@@ -1046,9 +1046,11 @@ impl Gen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        let tb = self.app.tok.token_bytes(id);
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
+                        if self.app.cfg.loop_guard.is_some() {
+                            let tb = self.app.tok.token_bytes(id);
+                            self.gen_bytes.extend_from_slice(tb);
+                            self.gen_ends.push(self.gen_bytes.len());
+                        }
                         if self.stop_ids.contains(&id) {
                             // a stop id ends the output; its text is not part of the answer
                             self.flush(out);

@@ -125,26 +125,6 @@ __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;"
 // a hint: the 128-byte line at p into L2 (e.g. weights while a kernel waits for its predecessor)
 __device__ __forceinline__ void prefetch_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
 
-// DDTree (Phase 4B): zero-spill packed 8x int8 ancestor row loader & accessor (LOCAL=0, STACK=0).
-__device__ __forceinline__ uint64_t tree_anc_pack(const TreeMeta* t, int r) {
-  const uint32_t lo = *reinterpret_cast<const uint32_t*>(&t->anc_node[r][0]);
-  const uint32_t hi = *reinterpret_cast<const uint32_t*>(&t->anc_node[r][4]);
-  return (uint64_t)lo | ((uint64_t)hi << 32);
-}
-__device__ __forceinline__ int tree_anc_get(uint64_t pack, int d) {
-  return (int)(int8_t)((pack >> ((d & 7) << 3)) & 0xFFu);
-}
-__device__ __forceinline__ int ckv_scratch_rel(const Compressed& c, int r) {
-  const int s_abs = c.scratch_base > 0 ? c.scratch_base : c.cap;
-  const int e0 = c.slot ? (int)((size_t)c.slot[r] * (c.kv_stride / (kHead / 2))) : 0;
-  return s_abs - e0;
-}
-__device__ __forceinline__ int ik_scratch_rel(const IndexKeys& k, int r) {
-  const int s_abs = k.scratch_base > 0 ? k.scratch_base : k.cap;
-  const int e0 = k.slot ? (int)((size_t)k.slot[r] * (k.k_stride / (kIdxDim / 2))) : 0;
-  return s_abs - e0;
-}
-
 // --- session slots (attn.h): row r's state, and the rows of its session ------------------------
 __device__ __forceinline__ Window win_at(Window w, int r) {
   if (w.slot) {
@@ -169,7 +149,6 @@ __device__ __forceinline__ IndexKeys ik_at(IndexKeys k, int r) {
     const size_t s = (size_t)k.slot[r];
     k.k += s * k.k_stride;
     k.sc += s * k.sc_stride;
-    if (k.max_ksc) k.max_ksc += s * k.max_ksc_stride;
     k.slot = nullptr;
   }
   return k;
@@ -213,8 +192,6 @@ inline void check_slots(const IndexKeys& k, const char* who) {  // whole entries
   if (k.slot && (k.k_stride % 64 || k.k_stride != 16 * k.sc_stride || k.k_stride / 64 > (1u << 24)))
     die("%s: index key slot strides %zu/%zu are not whole entries (k_stride = 16 * sc_stride)", who, k.k_stride,
         k.sc_stride);
-  if (k.slot && k.max_ksc && k.max_ksc_stride < ((k.k_stride / 64) + 63) / 64)
-    die("%s: max_ksc_stride %zu too small for %zu entries", who, k.max_ksc_stride, k.k_stride / 64);
 }
 
 }  // namespace attn

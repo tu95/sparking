@@ -19,7 +19,6 @@
 #include "common/keepfile.h"
 #include "model/spec.h"
 #include "model/spill.h"
-#include "model/state_snap_fused.cuh"
 
 namespace model {
 
@@ -417,6 +416,11 @@ void Model::Impl::state_spill(int h) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   Store::Sess& ss = it->second;
+  if (ss.pages.empty() && ss.snaps.empty() && !ss.end) {
+    state_free(h);
+    s.evicted.push_back(h);
+    return;
+  }
   const bool sp = spec != nullptr;
   const double t0 = wall_s();
   std::vector<size_t> dp;
@@ -488,9 +492,9 @@ void Model::Impl::state_unspill(int h) {
   const double t1 = wall_s();
   size_t got = 0;
   std::vector<size_t> back;  // the file offsets of the blocks that came back
-  std::vector<SpillFile::ReadReq> reqs;
-  const auto enqueue_read = [&](uint8_t* dst, size_t bytes, size_t off) {
-    reqs.push_back(SpillFile::ReadReq{dst, bytes, off});
+  const auto read = [&](uint8_t* dst, size_t bytes, size_t off) {
+    s.disk->read(dst, bytes, off, st);
+    sum_block(dst, bytes, s.disk->sum(off, true), st);
     back.push_back(off);
     got += Pool::round(bytes);
   };
@@ -498,32 +502,21 @@ void Model::Impl::state_unspill(int h) {
   for (size_t i = 0; i < ss.dpages.size(); ++i) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) break;
-    enqueue_read(p, kPageBytes, ss.dpages[i]);
+    read(p, kPageBytes, ss.dpages[i]);
     ss.pages.push_back(p);
   }
   ss.saved = std::min(ss.saved, (int)ss.pages.size() * kPagePos);
   if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
-    if ((ss.end = store_alloc(h, end_bytes(sp)))) enqueue_read(ss.end, end_bytes(sp), ss.dend);
+    if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
   if (!ss.end) ss.end_pos = -1;
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
+    if (i->first > ss.saved) continue;  // preserve invariant: every stored snap <= ss.saved
     uint8_t* b = store_alloc(h, snap_bytes(sp));
     if (!b) break;
-    enqueue_read(b, snap_bytes(sp), i->second);
+    read(b, snap_bytes(sp), i->second);
     ss.snaps.emplace(i->first, b);
   }
   s.pinned.pop_back();
-  struct ReadSumCtx {
-    SpillFile* disk;
-    const SpillFile::ReadReq* reqs;
-    cudaStream_t st;
-  } rctx{s.disk.get(), reqs.data(), st};
-  s.disk->read_batch(
-      reqs.data(), reqs.size(), st,
-      [](void* p, size_t i) {
-        auto* c = static_cast<ReadSumCtx*>(p);
-        sum_block(c->reqs[i].dst, c->reqs[i].bytes, c->disk->sum(c->reqs[i].off, true), c->st);
-      },
-      &rctx);
   CUDA_CHECK(cudaStreamSynchronize(st));
   const double t2 = wall_s();
   size_t bad = 0;
@@ -538,9 +531,9 @@ void Model::Impl::state_unspill(int h) {
   disk_release(s, ss, sp);
   ss.disk = false;
   if (rank == 0)
-    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s%s; %.1f ms waiting for its writes; "
+    std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s; %.1f ms waiting for its writes; "
                 "%zu blocks checked, %016llx)\n", h, got / 1048576.0, 1e3 * (t2 - t0), got / std::max(1e-9, t2 - t1) / 1e9,
-                s.disk->using_uring() ? ", io_uring" : "", 1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
+                1e3 * (t1 - t0), back.size(), (unsigned long long)fp);
 }
 
 namespace {
@@ -593,30 +586,18 @@ void Model::Impl::state_load(int h, int to) {
   if (!store_of().sess.count(h)) die("state: session %d loads with nothing stored", h);
   Store::Sess& ss = use_blocks(*this, h);
   if (to > ss.saved) die("state: session %d loads %d positions of %d", h, to, ss.saved);
-  const int su = slot_units(cur_slot);
   for (int k = 0; k < kKvSlots; ++k) {
     const int ratio = k < 3 ? 2 : 1, E = kPagePos / ratio;
     const KvSrc& dst = kvs[k];
     uint8_t* const arr[4] = {dst.ckv, dst.csc, dst.ik, dst.iksc};
-    const int j1 = to / ratio;
-    for (int j = 0; j < j1;) {
+    for (int j = 0, j1 = to / ratio; j < j1;) {
       const int pi = j / E, n = std::min(j1, (pi + 1) * E) - j;
       for (int a = 0; a < 4; ++a)
         CUDA_CHECK(cudaMemcpyAsync(arr[a] + (size_t)j * kArr[a], ss.pages[pi] + page_off(k, a) + (size_t)(j - pi * E) * kArr[a],
                                    (size_t)n * kArr[a], cudaMemcpyDeviceToDevice, st));
       j += n;
     }
-    if (dst.max_ksc) {
-      CUDA_CHECK(cudaMemsetAsync(dst.max_ksc, 0xFF, (size_t)su * dst.max_ksc_stride(), st));
-      if (j1 > 0) {
-        attn::IndexKeys ik = dst.keys();
-        ik.cap = su * dst.cap;
-        attn::index_recompute_max_ksc(ik, 0, j1, st);
-      }
-    }
   }
-  if (tetris_on && tetris_states)
-    CUDA_CHECK(cudaMemsetAsync(tetris_states + cur_unit, 0, sizeof(tetris::TetrisSlotState), st));
 }
 
 namespace {
@@ -665,26 +646,6 @@ void Model::Impl::state_snap(int h, int pos) {
   if (pos < kSnapRows) die("state: snapshot at %d", pos);
   uint8_t* b = state_snap_buf(h, pos);
   if (!b) return;
-  if (fused_snap_enabled()) {
-    SnapRingBatch batch;
-    const int p0 = pos - kSnapRows;
-    for (int L = 0; L < kLayers; ++L) {
-      batch.add(ring_kv[L], snap_kv(b, L), kHead, p0, pos, attn::kRing, true, st);
-      batch.add(ring_sc[L], snap_sc(b, L), kHead / 32, p0, pos, attn::kRing, true, st);
-    }
-    if (spec) {
-      uint8_t* sb = b + kSnapBytes;
-      for (int k = 0; k < dspark::kBlocks; ++k) {
-        const attn::Window w = spec->draft->window(k);
-        uint8_t* kv = sb + (size_t)k * kSnapRows * kSpecSlot;
-        uint8_t* sc = kv + (size_t)kSnapRows * kHead;
-        batch.add(w.kv, kv, kHead, p0, pos, attn::kRing, true, st);
-        batch.add(w.sc, sc, kHead / 32, p0, pos, attn::kRing, true, st);
-      }
-    }
-    batch.flush(p0, pos, attn::kRing, true, st);
-    return;
-  }
   for (int L = 0; L < kLayers; ++L) {
     ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, true, st);
     ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, true, st);
@@ -698,23 +659,7 @@ void Model::Impl::state_snap_spec(int h, int pos) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   const auto b = it->second.snaps.find(pos);
-  if (b != it->second.snaps.end()) {
-    if (fused_snap_enabled()) {
-      SnapRingBatch batch;
-      const int p0 = pos - kSnapRows;
-      uint8_t* sb = b->second + kSnapBytes;
-      for (int k = 0; k < dspark::kBlocks; ++k) {
-        const attn::Window w = spec->draft->window(k);
-        uint8_t* kv = sb + (size_t)k * kSnapRows * kSpecSlot;
-        uint8_t* sc = kv + (size_t)kSnapRows * kHead;
-        batch.add(w.kv, kv, kHead, p0, pos, attn::kRing, true, st);
-        batch.add(w.sc, sc, kHead / 32, p0, pos, attn::kRing, true, st);
-      }
-      batch.flush(p0, pos, attn::kRing, true, st);
-    } else {
-      spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
-    }
-  }
+  if (b != it->second.snaps.end()) spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
 }
 
 void Model::Impl::state_restore(int h, int pos) {
@@ -722,42 +667,11 @@ void Model::Impl::state_restore(int h, int pos) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.snaps.count(pos)) die("state: session %d has no snapshot at %d", h, pos);
   uint8_t* b = ss.snaps.at(pos);
-  if (fused_snap_enabled()) {
-    SnapRingBatch batch;
-    const int p0 = pos - kSnapRows;
-    for (int L = 0; L < kLayers; ++L) {
-      batch.add(ring_kv[L], snap_kv(b, L), kHead, p0, pos, attn::kRing, false, st);
-      batch.add(ring_sc[L], snap_sc(b, L), kHead / 32, p0, pos, attn::kRing, false, st);
-    }
-    if (spec) {
-      uint8_t* sb = b + kSnapBytes;
-      for (int k = 0; k < dspark::kBlocks; ++k) {
-        const attn::Window w = spec->draft->window(k);
-        uint8_t* kv = sb + (size_t)k * kSnapRows * kSpecSlot;
-        uint8_t* sc = kv + (size_t)kSnapRows * kHead;
-        batch.add(w.kv, kv, kHead, p0, pos, attn::kRing, false, st);
-        batch.add(w.sc, sc, kHead / 32, p0, pos, attn::kRing, false, st);
-      }
-    }
-    batch.flush(p0, pos, attn::kRing, false, st);
-  } else {
-    for (int L = 0; L < kLayers; ++L) {
-      ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, false, st);
-      ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, false, st);
-    }
-    if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, false, st);
+  for (int L = 0; L < kLayers; ++L) {
+    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, false, st);
+    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, false, st);
   }
-  // Invalidate CSA2 max_ksc pages at/after rollback position pos (zero stale finalized pages after prefix rewind).
-  const int su = slot_units(cur_slot);
-  for (int k = 0; k < kKvSlots; ++k) {
-    if (!kvs[k].max_ksc) continue;
-    const int ratio = k < 3 ? 2 : 1;
-    const size_t pg0 = (size_t)((pos / ratio) >> 6);
-    const size_t total_pg = (size_t)su * kvs[k].max_ksc_stride();
-    if (pg0 < total_pg) CUDA_CHECK(cudaMemsetAsync(kvs[k].max_ksc + pg0, 0xFF, total_pg - pg0, st));
-  }
-  if (tetris_on && tetris_states)
-    CUDA_CHECK(cudaMemsetAsync(tetris_states + cur_unit, 0, sizeof(tetris::TetrisSlotState), st));
+  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, false, st);
 }
 
 void Model::Impl::state_snap_end(int h, int pos) {
@@ -769,30 +683,6 @@ void Model::Impl::state_snap_end(int h, int pos) {
   }
   ss.end_pos = pos;
   uint8_t* b = ss.end;
-  if (fused_snap_enabled()) {
-    SnapCopyBatch batch;
-    for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
-      batch.add(b, ring_kv[L], (size_t)attn::kRing * kHead, st);
-      batch.add(b + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32, st);
-    }
-    for (int k = 0; k < kKvSlots; ++k, b += kCarryBytes) {
-      batch.add(b, kvs[k].carry_kv, kCarryBytes / 2, st);
-      batch.add(b + kCarryBytes / 2, kvs[k].carry_sc, kCarryBytes / 2, st);
-    }
-    if (spec) {
-      uint8_t* sb = ss.end + kEndBytes;
-      constexpr size_t n = attn::kRing;
-      for (int k = 0; k < dspark::kBlocks; ++k) {
-        const attn::Window w = spec->draft->window(k);
-        uint8_t* kv = sb + (size_t)k * n * kSpecSlot;
-        uint8_t* sc = kv + n * kHead;
-        batch.add(kv, w.kv, n * kHead, st);
-        batch.add(sc, w.sc, n * kHead / 32, st);
-      }
-    }
-    batch.flush(st);
-    return;
-  }
   for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
     CUDA_CHECK(cudaMemcpyAsync(b, ring_kv[L], (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(b + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32,
@@ -810,30 +700,6 @@ void Model::Impl::state_restore_end(int h) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.end) die("state: session %d has no end snapshot", h);
   const uint8_t* b = ss.end;
-  if (fused_snap_enabled()) {
-    SnapCopyBatch batch;
-    for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
-      batch.add(ring_kv[L], b, (size_t)attn::kRing * kHead, st);
-      batch.add(ring_sc[L], b + (size_t)attn::kRing * kHead, (size_t)attn::kRing * kHead / 32, st);
-    }
-    for (int k = 0; k < kKvSlots; ++k, b += kCarryBytes) {
-      batch.add(kvs[k].carry_kv, b, kCarryBytes / 2, st);
-      batch.add(kvs[k].carry_sc, b + kCarryBytes / 2, kCarryBytes / 2, st);
-    }
-    if (spec) {
-      const uint8_t* sb = ss.end + kEndBytes;
-      constexpr size_t n = attn::kRing;
-      for (int k = 0; k < dspark::kBlocks; ++k) {
-        const attn::Window w = spec->draft->window(k);
-        const uint8_t* kv = sb + (size_t)k * n * kSpecSlot;
-        const uint8_t* sc = kv + n * kHead;
-        batch.add(w.kv, kv, n * kHead, st);
-        batch.add(w.sc, sc, n * kHead / 32, st);
-      }
-    }
-    batch.flush(st);
-    return;
-  }
   for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
     CUDA_CHECK(cudaMemcpyAsync(ring_kv[L], b, (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(ring_sc[L], b + (size_t)attn::kRing * kHead, (size_t)attn::kRing * kHead / 32,
@@ -973,6 +839,10 @@ std::vector<int> Model::state_sessions() const {
 size_t Model::state_disk_capacity() const { return d_->store_s && d_->store_s->disk ? d_->store_s->dpool.size : 0; }
 size_t Model::state_disk_bytes() const { return d_->store_s ? d_->store_s->dbytes : 0; }
 std::string Model::state_disk_path() const { return d_->store_s && d_->store_s->disk ? d_->store_s->disk->path() : ""; }
+void Model::Impl::state_disk_drop_cache() {
+  if (store_s && store_s->disk) store_s->disk->drop_cache();
+}
+void Model::state_disk_drop_cache() { d_->state_disk_drop_cache(); }
 void Model::state_spill(int h) { d_->state_spill(h); }
 void Model::state_unspill(int h) { d_->state_unspill(h); }
 Model::StateInfo Model::state_info(int h) const {

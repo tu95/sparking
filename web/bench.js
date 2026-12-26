@@ -337,7 +337,8 @@
     const mark = () => {
       state.copiedUntil = Date.now() + 2000;
       renderResultsOnly();
-      setTimeout(() => renderResultsOnly(), 2100);
+      clearTimeout(state.copyTimer);
+      state.copyTimer = setTimeout(() => renderResultsOnly(), 2100);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(txt).then(mark).catch(() => fallbackCopy(txt, mark));
@@ -349,9 +350,10 @@
   function fallbackCopy(txt, done) {
     const ta = document.createElement("textarea");
     ta.value = txt;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
+    ta.readOnly = true;
+    ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
     document.body.appendChild(ta);
+    try { ta.focus({ preventScroll: true }); } catch (_) {}
     ta.select();
     try { document.execCommand("copy"); } catch (_) {}
     ta.remove();
@@ -512,6 +514,9 @@
       ? `<button type="button" class="bn-btn danger" id="bn-cancel">${esc(t("bench.cancel"))}</button>`
       : `<button type="button" class="bn-btn primary" id="bn-run"${canRun ? "" : " disabled"}>${esc(t("bench.run"))}</button>`;
 
+    const prevPaneScroll = root.scrollTop;
+    const prevWinX = window.scrollX;
+    const prevWinY = window.scrollY;
     root.innerHTML = `<div class="bn">`
       + `<div class="bn-cfg">`
       + `<div class="bn-mode" role="group">`
@@ -593,6 +598,10 @@
         if (found) { state.activeJob = found; render(); }
       };
     });
+    if (prevPaneScroll) root.scrollTop = prevPaneScroll;
+    if (window.scrollY !== prevWinY || window.scrollX !== prevWinX) {
+      window.scrollTo(prevWinX, prevWinY);
+    }
   }
 
   window.SPARK_BENCH = {

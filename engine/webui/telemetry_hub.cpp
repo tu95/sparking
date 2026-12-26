@@ -22,6 +22,8 @@
 #include <mach/mach.h>
 #include <mach/processor_info.h>
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/random.h>
 #endif
 
 namespace dswebui {
@@ -91,17 +93,21 @@ std::string collapse_line(std::string_view s, size_t limit = 240) {
 }
 
 std::string schema_type_str(const ojson& spec, int depth = 0) {
+    constexpr size_t kMaxTypeLen = 128;
     if (depth > 6 || !spec.is_object()) return "";
     std::string kind;
     if (auto it = spec.find("type"); it != spec.end()) {
         if (it->is_string()) {
-            kind = it->get<std::string>();
+            kind = it->get<std::string>().substr(0, kMaxTypeLen);
         } else if (it->is_array()) {
             size_t cnt = 0;
             for (const auto& k : *it) {
-                if (++cnt > 8) break;
+                if (++cnt > 8 || kind.size() >= kMaxTypeLen) break;
                 if (!kind.empty()) kind.append(" | ");
-                kind.append(k.is_string() ? k.get<std::string>() : "");
+                if (k.is_string()) {
+                    const auto& ks = k.get_ref<const std::string&>();
+                    kind.append(ks, 0, std::min(ks.size(), kMaxTypeLen - kind.size()));
+                }
             }
         }
     }
@@ -112,11 +118,11 @@ std::string schema_type_str(const ojson& spec, int depth = 0) {
         if (opts) {
             size_t cnt = 0;
             for (const auto& o : *opts) {
-                if (++cnt > 8) break;
+                if (++cnt > 8 || kind.size() >= kMaxTypeLen) break;
                 std::string t = schema_type_str(o, depth + 1);
                 if (!t.empty()) {
                     if (!kind.empty()) kind.append(" | ");
-                    kind.append(t);
+                    kind.append(t, 0, std::min(t.size(), kMaxTypeLen - kind.size()));
                 }
             }
         } else if (spec.contains("enum")) {
@@ -127,6 +133,7 @@ std::string schema_type_str(const ojson& spec, int depth = 0) {
         std::string itype = schema_type_str(spec["items"], depth + 1);
         if (!itype.empty()) kind = "array of " + itype;
     }
+    if (kind.size() > kMaxTypeLen) kind.resize(kMaxTypeLen);
     return kind;
 }
 
@@ -188,8 +195,9 @@ ojson extract_offered_tools(const ojson& tools) {
     ojson out = ojson::array();
     if (!tools.is_array()) return out;
     size_t count = 0;
+    size_t budget = kMaxMonitorBytes;
     for (const auto& tool : tools) {
-        if (count >= kMaxMonitorTools) break;
+        if (count >= kMaxMonitorTools || budget < 64) break;
         if (!tool.is_object()) continue;
         const ojson& fn = (tool.contains("function") && tool["function"].is_object()) ? tool["function"] : tool;
         std::string name;
@@ -206,29 +214,41 @@ ojson extract_offered_tools(const ojson& tools) {
         std::vector<std::string> req_list;
         if (schema->contains("required") && (*schema)["required"].is_array()) {
             for (const auto& r : (*schema)["required"]) {
-                if (r.is_string() && req_list.size() < 64) req_list.push_back(r.get<std::string>());
-            }
-        }
-        ojson params = ojson::array();
-        if (schema->contains("properties") && (*schema)["properties"].is_object()) {
-            size_t pc = 0;
-            for (auto it = (*schema)["properties"].begin(); it != (*schema)["properties"].end() && pc < 64; ++it, ++pc) {
-                std::string pdesc;
-                if (it.value().is_object() && it.value().contains("description") && it.value()["description"].is_string()) {
-                    pdesc = collapse_line(it.value()["description"].get_ref<const std::string&>());
+                if (r.is_string() && req_list.size() < 64) {
+                    req_list.push_back(r.get<std::string>().substr(0, 128));
                 }
-                bool is_req = std::find(req_list.begin(), req_list.end(), it.key()) != req_list.end();
-                params.push_back(ojson{
-                    {"name", it.key().substr(0, 128)},
-                    {"type", schema_type_str(it.value())},
-                    {"required", is_req},
-                    {"description", std::move(pdesc)},
-                });
             }
         }
         std::string desc;
         if (fn.contains("description") && fn["description"].is_string()) {
             desc = collapse_line(fn["description"].get_ref<const std::string&>());
+        }
+        const size_t base_cost = name.size() + desc.size() + 48;
+        if (base_cost >= budget) break;
+        budget -= base_cost;
+
+        ojson params = ojson::array();
+        if (schema->contains("properties") && (*schema)["properties"].is_object()) {
+            size_t pc = 0;
+            for (auto it = (*schema)["properties"].begin();
+                 it != (*schema)["properties"].end() && pc < 64 && budget >= 64; ++it, ++pc) {
+                std::string pdesc;
+                if (it.value().is_object() && it.value().contains("description") && it.value()["description"].is_string()) {
+                    pdesc = collapse_line(it.value()["description"].get_ref<const std::string&>());
+                }
+                std::string pname = it.key().substr(0, 128);
+                std::string ptype = schema_type_str(it.value());
+                const size_t pcost = pname.size() + ptype.size() + pdesc.size() + 48;
+                if (pcost > budget) break;
+                budget -= pcost;
+                bool is_req = std::find(req_list.begin(), req_list.end(), pname) != req_list.end();
+                params.push_back(ojson{
+                    {"name", std::move(pname)},
+                    {"type", std::move(ptype)},
+                    {"required", is_req},
+                    {"description", std::move(pdesc)},
+                });
+            }
         }
         out.push_back(ojson{
             {"name", std::move(name)},
@@ -236,6 +256,36 @@ ojson extract_offered_tools(const ojson& tools) {
             {"params", std::move(params)},
         });
         ++count;
+    }
+    return out;
+}
+
+ojson sanitize_monitor_metrics(const ojson& src, int depth = 0) {
+    ojson out = ojson::object();
+    if (depth > 2 || !src.is_object()) return out;
+    size_t count = 0;
+    for (auto it = src.begin(); it != src.end() && count < 24; ++it) {
+        std::string key = it.key().substr(0, 64);
+        const ojson& v = it.value();
+        if (v.is_number_integer() || v.is_number_unsigned()) {
+            out[std::move(key)] = v;
+            ++count;
+        } else if (v.is_number_float()) {
+            double d = v.get<double>();
+            if (std::isfinite(d)) {
+                out[std::move(key)] = d;
+                ++count;
+            }
+        } else if (v.is_boolean()) {
+            out[std::move(key)] = v;
+            ++count;
+        } else if (v.is_object() && depth < 2) {
+            ojson sub = sanitize_monitor_metrics(v, depth + 1);
+            if (!sub.empty()) {
+                out[std::move(key)] = std::move(sub);
+                ++count;
+            }
+        }
     }
     return out;
 }
@@ -310,14 +360,14 @@ std::array<uint8_t, 32> sha256_digest(std::string_view data) noexcept {
     tail[rem] = 0x80u;
     const size_t pad_blocks = (rem < 56) ? 1 : 2;
     const uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
-    for (int i = 0; i < 8; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         tail[pad_blocks * 64 - 1 - i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu);
     }
     compress(tail);
     if (pad_blocks == 2) compress(tail + 64);
 
     std::array<uint8_t, 32> out{};
-    for (int i = 0; i < 8; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         out[i * 4] = static_cast<uint8_t>((h[i] >> 24) & 0xffu);
         out[i * 4 + 1] = static_cast<uint8_t>((h[i] >> 16) & 0xffu);
         out[i * 4 + 2] = static_cast<uint8_t>((h[i] >> 8) & 0xffu);
@@ -341,20 +391,52 @@ bool constant_time_eq(std::string_view a, std::string_view b) {
 
 std::string random_hex(size_t n) {
     static constexpr char kHex[] = "0123456789abcdef";
-    thread_local std::mt19937_64 rng([]() {
+    if (n == 0) return "";
+    const size_t nbytes = (n + 1) / 2;
+    std::vector<uint8_t> buf(nbytes, 0);
+    bool filled = false;
+#ifdef __APPLE__
+    ::arc4random_buf(buf.data(), buf.size());
+    filled = true;
+#elif defined(__linux__)
+    size_t got = 0;
+    while (got < buf.size()) {
+        ssize_t r = ::getrandom(buf.data() + got, buf.size() - got, 0);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    filled = (got == buf.size());
+#endif
+    if (!filled) {
+        int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            size_t ugot = 0;
+            while (ugot < buf.size()) {
+                ssize_t r = ::read(fd, buf.data() + ugot, buf.size() - ugot);
+                if (r > 0) ugot += static_cast<size_t>(r);
+                else if (r < 0 && errno == EINTR) continue;
+                else break;
+            }
+            ::close(fd);
+            filled = (ugot == buf.size());
+        }
+    }
+    if (!filled) {
         std::random_device rd;
-        uint64_t s1 = static_cast<uint64_t>(rd());
-        uint64_t s2 = static_cast<uint64_t>(rd());
-        uint64_t ts = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        return (s1 << 32) ^ s2 ^ ts;
-    }());
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = static_cast<uint8_t>(rd() & 0xFFu);
+        }
+    }
     std::string out;
     out.reserve(n);
-    while (out.size() < n) {
-        uint64_t v = rng();
-        for (int i = 0; i < 16 && out.size() < n; ++i) {
-            out.push_back(kHex[(v >> (i * 4)) & 0xF]);
-        }
+    for (uint8_t b : buf) {
+        out.push_back(kHex[(b >> 4) & 0x0Fu]);
+        if (out.size() < n) out.push_back(kHex[b & 0x0Fu]);
     }
     return out;
 }
@@ -436,7 +518,8 @@ namespace {
 [[maybe_unused]] bool is_safe_ssh_token(const std::string& s) {
     if (s.empty() || s.size() > 128) return false;
     if (s[0] == '-') return false;
-    for (unsigned char c : s) {
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == ':' || c == '@')) return false;
     }
     return true;
@@ -464,15 +547,32 @@ namespace {
     return base;
 }
 
-[[maybe_unused]] std::string run_exec_capture(const std::vector<std::string>& args, int timeout_ms) {
+[[maybe_unused]] std::string run_exec_capture(const std::vector<std::string>& args, int timeout_ms,
+                                              const std::atomic<bool>* stop_flag = nullptr) {
 #ifdef __APPLE__
     (void)args;
     (void)timeout_ms;
+    (void)stop_flag;
     return "";
 #else
     if (args.empty()) return "";
+    // Build execvp argv BEFORE fork(): allocating heap memory after fork() in a multithreaded
+    // process can deadlock on glibc's malloc arena lock.
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
     int pipefd[2];
+#ifdef __linux__
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) return "";
+#else
     if (::pipe(pipefd) != 0) return "";
+    for (int idx = 0; idx < 2; ++idx) {
+        int fl = ::fcntl(pipefd[idx], F_GETFD, 0);
+        if (fl >= 0) ::fcntl(pipefd[idx], F_SETFD, fl | FD_CLOEXEC);
+    }
+#endif
     pid_t pid = ::fork();
     if (pid < 0) {
         ::close(pipefd[0]);
@@ -485,14 +585,10 @@ namespace {
         if (devnull >= 0) {
             ::dup2(devnull, STDIN_FILENO);
             ::dup2(devnull, STDERR_FILENO);
-            ::close(devnull);
+            if (devnull > STDERR_FILENO) ::close(devnull);
         }
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::close(pipefd[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
         ::execvp(argv[0], argv.data());
         ::_exit(127);
     }
@@ -506,16 +602,29 @@ namespace {
     bool timed_out = false;
     char buf[512];
     for (;;) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) {
+            timed_out = true;
+            break;
+        }
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             timed_out = true;
             break;
         }
         int rem_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        int slice_ms = stop_flag ? std::min(rem_ms, 100) : rem_ms;
         struct pollfd pfd{pipefd[0], POLLIN, 0};
-        int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
-        if (pr <= 0) {
-            if (pr == 0) timed_out = true;
+        int pr = ::poll(&pfd, 1, std::max(1, slice_ms));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            if (stop_flag && !stop_flag->load(std::memory_order_acquire) &&
+                std::chrono::steady_clock::now() < deadline) {
+                continue;
+            }
+            timed_out = true;
             break;
         }
         ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
@@ -523,7 +632,11 @@ namespace {
             if (out.size() < 4096) out.append(buf, static_cast<size_t>(n));
         } else if (n == 0) {
             break;
-        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        } else if (errno != EAGAIN &&
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+                   errno != EWOULDBLOCK &&
+#endif
+                   errno != EINTR) {
             break;
         }
     }
@@ -532,7 +645,7 @@ namespace {
         ::kill(pid, SIGKILL);
     }
     int status = 0;
-    ::waitpid(pid, &status, 0);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return timed_out ? "" : out;
 #endif
 }
@@ -605,8 +718,33 @@ namespace {
 }  // namespace
 
 std::vector<ClusterNode> TelemetryHub::parse_fleet_conf(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) return {};
+    if (path.empty()) return {};
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+        ::close(fd);
+        return {};
+    }
+    std::string raw;
+    raw.reserve(static_cast<size_t>(st.st_size));
+    char rbuf[4096];
+    while (true) {
+        ssize_t n = ::read(fd, rbuf, sizeof(rbuf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return {};
+        }
+        if (n == 0) break;
+        if (raw.size() + static_cast<size_t>(n) > 65536) {
+            ::close(fd);
+            return {};
+        }
+        raw.append(rbuf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    std::istringstream f(raw);
     std::map<int, std::string> names, sshs, hosts;
     std::string line;
     while (std::getline(f, line)) {
@@ -703,10 +841,11 @@ void TelemetryHub::update_node_gpu_sample(int node_idx, const NodeGpuSample& sam
     }
 }
 
-NodeGpuSample TelemetryHub::probe_node_gpu(const ClusterNode& node) {
+NodeGpuSample TelemetryHub::probe_node_gpu(const ClusterNode& node, const std::atomic<bool>* stop_flag) {
     NodeGpuSample out;
 #ifdef __APPLE__
     (void)node;
+    (void)stop_flag;
     return out;
 #else
     if (node.is_local) {
@@ -714,7 +853,7 @@ NodeGpuSample TelemetryHub::probe_node_gpu(const ClusterNode& node) {
             {"nvidia-smi",
              "--query-gpu=utilization.gpu,temperature.gpu,power.draw,power.limit,clocks.current.graphics",
              "--format=csv,noheader,nounits"},
-            1800);
+            1800, stop_flag);
         if (!smi.empty()) parse_node_probe_output(smi, out);
         // Local memory from /proc/meminfo
         std::ifstream mf("/proc/meminfo");
@@ -760,7 +899,7 @@ NodeGpuSample TelemetryHub::probe_node_gpu(const ClusterNode& node) {
     argv.push_back("--");
     argv.push_back(node.ssh_target);
     argv.push_back(remote_cmd);
-    std::string res = run_exec_capture(argv, 2500);
+    std::string res = run_exec_capture(argv, 2500, stop_flag);
     if (!res.empty()) parse_node_probe_output(res, out);
     return out;
 #endif
@@ -780,7 +919,9 @@ void TelemetryHub::cluster_probe_loop() {
             std::vector<std::future<NodeGpuSample>> futs;
             futs.reserve(targets.size());
             for (const auto& t : targets) {
-                futs.push_back(std::async(std::launch::async, [t]() { return probe_node_gpu(t); }));
+                futs.push_back(std::async(std::launch::async, [this, t]() {
+                    return probe_node_gpu(t, &sampler_stop_);
+                }));
             }
             for (size_t i = 0; i < targets.size(); ++i) {
                 NodeGpuSample smp = futs[i].get();
@@ -967,7 +1108,7 @@ TelemetryHub::SysSample TelemetryHub::read_sys_sample() {
         std::string freq_s = read_small_file("/sys/class/devfreq/gpu-0/cur_freq");
         if (!freq_s.empty()) {
             uint64_t hz = std::strtoull(freq_s.c_str(), nullptr, 10);
-            s.gpu_sm_mhz = static_cast<int>(hz / 1000000ULL);
+            s.gpu_sm_mhz = static_cast<int>(std::min<uint64_t>(hz / 1000000ULL, 100000ULL));
         }
     }
     // 5. GPU temp from thermal zone
@@ -985,6 +1126,7 @@ TelemetryHub::SysSample TelemetryHub::read_sys_sample() {
 }
 
 void TelemetryHub::start_sampler() {
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
     if (sampler_thread_.joinable()) return;
     sampler_stop_.store(false, std::memory_order_release);
     sampler_thread_ = std::thread(&TelemetryHub::sampler_loop, this);
@@ -995,6 +1137,7 @@ void TelemetryHub::stop_sampler() {
     sampler_stop_.store(true, std::memory_order_release);
     state_cv_.notify_all();
     log_cv_.notify_all();
+    std::lock_guard<std::mutex> lk(lifecycle_mu_);
     if (sampler_thread_.joinable()) sampler_thread_.join();
     if (cluster_probe_thread_.joinable()) cluster_probe_thread_.join();
 }
@@ -1012,11 +1155,28 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
     const uint64_t ino = static_cast<uint64_t>(st.st_ino);
     const uint64_t fsz = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
 
+    bool skip_all_initial_completions = false;
+    uint64_t skip_completions_up_to = 0;
     if (ts.inode == 0) {
         // First open: tail last 32 KiB only so giant historical logs never block startup.
         ts.inode = ino;
         ts.offset = (fsz > 32768ULL) ? (fsz - 32768ULL) : 0;
         ts.partial.clear();
+        if (ts.src == "eng") {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (totals_loaded_from_disk_) {
+                if (persisted_rank_log_inode_ == ino && persisted_rank_log_offset_ <= fsz) {
+                    // Resume exact completion accounting without double-counting lines already persisted.
+                    if (persisted_rank_log_offset_ < ts.offset && (fsz - persisted_rank_log_offset_) <= 262144ULL) {
+                        ts.offset = persisted_rank_log_offset_;
+                    }
+                    skip_completions_up_to = persisted_rank_log_offset_;
+                } else if (persisted_rank_log_inode_ == 0) {
+                    // Legacy totals file without saved log offset: avoid double-counting initial tail.
+                    skip_all_initial_completions = true;
+                }
+            }
+        }
     } else if (ts.inode != ino || fsz < ts.offset) {
         // Log rotated or truncated.
         ts.inode = ino;
@@ -1033,6 +1193,7 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
     }
     // Bounded 64 KiB read per tick
     char buf[65536];
+    const uint64_t read_base_off = ts.offset;
     const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), fsz - ts.offset));
     ssize_t n = ::read(fd, buf, want);
     ::close(fd);
@@ -1064,7 +1225,12 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
                     lvl = "warn";
                 }
                 log(ts.src, lvl, line, false);
-                if (ts.src == "eng" || ts.src == "srv") parse_engine_log_line(line);
+                if (ts.src == "eng" || ts.src == "srv") {
+                    const uint64_t line_end_off = read_base_off + static_cast<uint64_t>(i) + 1ULL;
+                    const bool count_comp = !skip_all_initial_completions &&
+                                            (skip_completions_up_to == 0 || line_end_off > skip_completions_up_to);
+                    parse_engine_log_line(line, count_comp);
+                }
             }
             start = static_cast<size_t>(i) + 1;
         }
@@ -1075,9 +1241,21 @@ void TelemetryHub::poll_log_tail(TailState& ts) {
             ts.partial.append(buf + start, std::min(rem, kMaxLogMsgBytes - ts.partial.size()));
         }
     }
+    if (ts.src == "eng") {
+        bool need_save_cursor = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (persisted_rank_log_inode_ != ts.inode || persisted_rank_log_offset_ != ts.offset) {
+                persisted_rank_log_inode_ = ts.inode;
+                persisted_rank_log_offset_ = ts.offset;
+                need_save_cursor = !totals_path_.empty();
+            }
+        }
+        if (need_save_cursor) persist_totals();
+    }
 }
 
-void TelemetryHub::parse_engine_log_line(const std::string& line) {
+void TelemetryHub::parse_engine_log_line(const std::string& line, bool count_completions) {
     // Parse front.log plan line so newly active sidecar slots display cached/reused context right away:
     // "req 27 plan: session 1884845045186560 in place: it shares 688784 of 689844 bytes, 195100 ids in common"
     {
@@ -1106,12 +1284,14 @@ void TelemetryHub::parse_engine_log_line(const std::string& line) {
     // Parse session store capacity lines at engine startup
     {
         double gib = 0.0;
-        if (std::sscanf(line.c_str(), "session store: %lf GiB on every rank", &gib) == 1 && gib > 0.0) {
+        if (std::sscanf(line.c_str(), "session store: %lf GiB on every rank", &gib) == 1 &&
+            std::isfinite(gib) && gib > 0.0 && gib < 1e6) {
             std::lock_guard<std::mutex> lk(mu_);
             store_.ram_cap_bytes = static_cast<uint64_t>(gib * 1073741824.0);
             return;
         }
-        if (std::sscanf(line.c_str(), "session store's disk tier: %lf GiB", &gib) == 1 && gib > 0.0) {
+        if (std::sscanf(line.c_str(), "session store's disk tier: %lf GiB", &gib) == 1 &&
+            std::isfinite(gib) && gib > 0.0 && gib < 1e6) {
             std::lock_guard<std::mutex> lk(mu_);
             store_.disk_cap_bytes = static_cast<uint64_t>(gib * 1073741824.0);
             return;
@@ -1133,25 +1313,28 @@ void TelemetryHub::parse_engine_log_line(const std::string& line) {
     if (parsed >= 11 && std::isfinite(pf_ms) && std::isfinite(dec_ms)) {
         if (auto pos = line.find("; store "); pos != std::string::npos) {
             double store_mib = 0.0;
-            if (std::sscanf(line.c_str() + pos, "; store %lf MiB", &store_mib) == 1 && store_mib >= 0.0) {
+            if (std::sscanf(line.c_str() + pos, "; store %lf MiB", &store_mib) == 1 &&
+                std::isfinite(store_mib) && store_mib >= 0.0 && store_mib < 1e9) {
                 std::lock_guard<std::mutex> lk(mu_);
                 store_.ram_used_bytes = static_cast<uint64_t>(store_mib * 1048576.0);
             }
         }
-        CompletedRequestInfo c;
-        c.req_id = static_cast<uint64_t>(req_id);
-        c.session_id = static_cast<uint64_t>(sess_id);
-        c.id_str = "req-" + std::to_string(req_id);
-        c.prompt_tokens = static_cast<int32_t>(std::min<unsigned int>(n_prompt, 20000000U));
-        c.reused_tokens = std::clamp(reused, 0, c.prompt_tokens);
-        c.output_tokens = static_cast<int32_t>(std::min<unsigned long long>(n_out, 20000000ULL));
-        c.decoded_tokens = std::max<int32_t>(0, c.output_tokens - 1);
-        c.prompt_ms = std::max(0.0, pf_ms);
-        c.decode_ms = std::max(0.0, dec_ms);
-        c.ttft_s = c.prompt_ms / 1000.0;
-        c.duration_s = (c.prompt_ms + c.decode_ms) / 1000.0;
-        c.finish_reason = fin;
-        on_request_complete(c);
+        if (count_completions) {
+            CompletedRequestInfo c;
+            c.req_id = static_cast<uint64_t>(req_id);
+            c.session_id = static_cast<uint64_t>(sess_id);
+            c.id_str = "req-" + std::to_string(req_id);
+            c.prompt_tokens = static_cast<int32_t>(std::min<unsigned int>(n_prompt, 20000000U));
+            c.reused_tokens = std::clamp(reused, 0, c.prompt_tokens);
+            c.output_tokens = static_cast<int32_t>(std::min<unsigned long long>(n_out, 20000000ULL));
+            c.decoded_tokens = std::max<int32_t>(0, c.output_tokens - 1);
+            c.prompt_ms = std::max(0.0, pf_ms);
+            c.decode_ms = std::max(0.0, dec_ms);
+            c.ttft_s = c.prompt_ms / 1000.0;
+            c.duration_s = (c.prompt_ms + c.decode_ms) / 1000.0;
+            c.finish_reason = fin;
+            on_request_complete(c);
+        }
     }
 }
 
@@ -1231,8 +1414,9 @@ void TelemetryHub::sampler_loop() {
                 prev_slot_tok_counter_[idx] = cur;
 
                 if (delta > 0) {
-                    sl.generated += static_cast<int32_t>(std::min<uint64_t>(delta, 1000000ULL));
-                    sl.ctx_used = std::min(sl.n_ctx, sl.ctx_used + static_cast<int32_t>(delta));
+                    const int32_t inc = static_cast<int32_t>(std::min<uint64_t>(delta, 1000000ULL));
+                    sl.generated = static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t{sl.generated} + inc));
+                    sl.ctx_used = static_cast<int32_t>(std::min<int64_t>(sl.n_ctx, int64_t{sl.ctx_used} + inc));
                 }
 
                 if (sl.is_processing) {
@@ -1501,6 +1685,7 @@ void TelemetryHub::on_request_complete(const CompletedRequestInfo& req) {
             }
         }
     }
+    persist_totals();
     notify_state_changed();
 }
 
@@ -1567,7 +1752,9 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
         if (!has_direct_slot_hooks_) {
             const double per_slot_tps = (clamped_run > 0) ? (upstream_live_tok_s_ / static_cast<double>(clamped_run)) : 0.0;
             const int32_t per_slot_gen = (clamped_run > 0 && gen_delta > 0)
-                ? static_cast<int32_t>(std::max<int64_t>(1, static_cast<int64_t>(std::lround(static_cast<double>(gen_delta) / clamped_run))))
+                ? static_cast<int32_t>(std::clamp<int64_t>(
+                      static_cast<int64_t>(std::lround(static_cast<double>(std::min<uint64_t>(gen_delta, 100000000ULL)) / clamped_run)),
+                      1, 100000000))
                 : 0;
             for (int i = 0; i < info_.max_slots; ++i) {
                 auto& sl = slots_[static_cast<size_t>(i)];
@@ -1588,8 +1775,9 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
                     }
                     sl.is_processing = true;
                     if (per_slot_gen > 0) {
-                        sl.generated += per_slot_gen;
-                        sl.ctx_used = std::min(sl.n_ctx, std::max(sl.prompt_tokens, sl.reused) + sl.generated);
+                        sl.generated = static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t{sl.generated} + per_slot_gen));
+                        sl.ctx_used = static_cast<int32_t>(std::min<int64_t>(
+                            sl.n_ctx, int64_t{std::max(sl.prompt_tokens, sl.reused)} + sl.generated));
                     }
                     if (upstream_live_tok_s_ > 0.0 || sl.generated > 0) {
                         sl.state = "decode";
@@ -1609,7 +1797,8 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
         }
 
         // Hydrate cumulative totals from upstream when direct engine hooks haven't populated them
-        if (tot_requests_ == 0 && prefill_cnt > 0) {
+        bool hydrated = false;
+        if (tot_requests_ == 0 && !totals_loaded_from_disk_ && prefill_cnt > 0) {
             tot_requests_ = prefill_cnt;
             tot_written_ = gen_total;
             tot_decoded_ = gen_total > prefill_cnt ? (gen_total - prefill_cnt) : 0;
@@ -1618,7 +1807,9 @@ void TelemetryHub::update_upstream_metrics(int32_t running, int32_t waiting,
             tot_prompt_ms_ = std::max(0.0, prefill_sum_s) * 1000.0;
             tot_ttft_s_ = std::max(0.0, ttft_sum_s);
             tot_ttft_cnt_ = ttft_cnt;
+            hydrated = true;
         }
+        changed = changed || hydrated;
     }
     if (changed) notify_state_changed();
 }
@@ -1728,8 +1919,208 @@ ojson TelemetryHub::logs_wait_next(int64_t after_id, const std::string& client_i
 }
 
 // ============================================================================
-// Pricing & Totals
+// Pricing & Totals (with 0600 atomic JSON persistence)
 // ============================================================================
+void TelemetryHub::set_totals_path(std::string path) {
+    bool should_persist = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        totals_path_ = std::move(path);
+        totals_loaded_from_disk_ = false;
+        persisted_rank_log_inode_ = 0;
+        persisted_rank_log_offset_ = 0;
+        load_totals_locked();
+        should_persist = (!totals_path_.empty() && !totals_loaded_from_disk_ && tot_requests_ > 0);
+    }
+    if (should_persist) persist_totals();
+    notify_state_changed();
+}
+
+void TelemetryHub::load_totals_locked() {
+    if (totals_path_.empty()) return;
+    int fd = ::open(totals_path_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 65536) {
+        ::close(fd);
+        return;
+    }
+    std::string raw;
+    raw.reserve(static_cast<size_t>(st.st_size));
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return;
+        }
+        if (n == 0) break;
+        if (raw.size() + static_cast<size_t>(n) > 65536) {
+            ::close(fd);
+            return;
+        }
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    auto read_u64 = [](const ojson& obj, const char* k, uint64_t& dst) -> bool {
+        auto it = obj.find(k);
+        if (it == obj.end()) return false;
+        if (it->is_number_unsigned()) {
+            dst = it->get<uint64_t>();
+            return true;
+        }
+        if (it->is_number_integer()) {
+            int64_t v = it->get<int64_t>();
+            if (v >= 0) {
+                dst = static_cast<uint64_t>(v);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto read_f64 = [](const ojson& obj, const char* k, double& dst, double max_val) -> bool {
+        auto it = obj.find(k);
+        if (it == obj.end() || !it->is_number()) return false;
+        double v = it->get<double>();
+        if (!std::isfinite(v) || v < 0.0 || v > max_val) return false;
+        dst = v;
+        return true;
+    };
+
+    try {
+        ojson j = ojson::parse(raw);
+        if (!j.is_object()) return;
+        if (j.contains("version")) {
+            if (!j["version"].is_number_integer() || j["version"].get<int64_t>() != 1) return;
+        }
+        double since = totals_since_;
+        uint64_t reqs = 0, written = 0, decoded = 0, prompt = 0, reused = 0;
+        double pf_ms = 0.0, dec_ms = 0.0;
+        (void)read_f64(j, "since", since, 1e12);
+        const bool has_req = read_u64(j, "requests", reqs);
+        const bool has_w = read_u64(j, "written", written);
+        const bool has_p = read_u64(j, "prompt", prompt);
+        if (!has_req && !has_w && !has_p) return;
+        (void)read_u64(j, "decoded", decoded);
+        (void)read_u64(j, "reused", reused);
+        (void)read_f64(j, "prompt_ms", pf_ms, 1e15);
+        (void)read_f64(j, "decode_ms", dec_ms, 1e15);
+
+        totals_since_ = (since > 0.0) ? since : totals_since_;
+        tot_requests_ = reqs;
+        tot_written_ = written;
+        tot_decoded_ = std::min(decoded, written);
+        tot_prompt_ = prompt;
+        tot_reused_ = std::min(reused, prompt);
+        tot_prompt_ms_ = pf_ms;
+        tot_decode_ms_ = dec_ms;
+
+        (void)read_u64(j, "rank_log_inode", persisted_rank_log_inode_);
+        (void)read_u64(j, "rank_log_offset", persisted_rank_log_offset_);
+
+        double pin = 0.0, pout = 0.0, cw = 0.0, ch = 0.0;
+        if (read_f64(j, "cost_input_per_million", pin, 1e6)) price_input_per_m_ = pin;
+        if (read_f64(j, "cost_output_per_million", pout, 1e6)) price_output_per_m_ = pout;
+        if (read_f64(j, "cost_cache_write_per_million", cw, 1e6)) price_cache_write_per_m_ = cw;
+        if (read_f64(j, "cost_cache_hit_per_million", ch, 1e6)) price_cache_hit_per_m_ = ch;
+
+        auto load_best = [&](const char* k, BestRecord& dst) {
+            auto it = j.find(k);
+            if (it == j.end() || !it->is_object()) return;
+            double tps = 0.0, tm = 0.0;
+            uint64_t toks = 0;
+            if (!read_f64(*it, "tok_s", tps, 1e7) || tps <= 0.0) return;
+            (void)read_f64(*it, "time", tm, 1e12);
+            (void)read_u64(*it, "tokens", toks);
+            std::string id = (it->contains("id") && (*it)["id"].is_string())
+                ? (*it)["id"].get<std::string>().substr(0, 48)
+                : "";
+            dst = BestRecord{true, tps, std::move(id), static_cast<int32_t>(std::min<uint64_t>(toks, 20000000ULL)), tm};
+        };
+        load_best("best_decode", best_decode_);
+        load_best("best_prefill", best_prefill_);
+        totals_loaded_from_disk_ = true;
+    } catch (...) {
+    }
+}
+
+void TelemetryHub::persist_totals() {
+    std::string path;
+    std::string payload;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (totals_path_.empty()) return;
+        path = totals_path_;
+        ojson j{
+            {"version", 1},
+            {"since", totals_since_},
+            {"requests", tot_requests_},
+            {"written", tot_written_},
+            {"decoded", tot_decoded_},
+            {"prompt", tot_prompt_},
+            {"reused", tot_reused_},
+            {"prompt_ms", tot_prompt_ms_},
+            {"decode_ms", tot_decode_ms_},
+            {"cost_input_per_million", price_input_per_m_},
+            {"cost_output_per_million", price_output_per_m_},
+            {"cost_cache_write_per_million", price_cache_write_per_m_.has_value() ? ojson(*price_cache_write_per_m_) : ojson(nullptr)},
+            {"cost_cache_hit_per_million", price_cache_hit_per_m_.has_value() ? ojson(*price_cache_hit_per_m_) : ojson(nullptr)},
+            {"rank_log_inode", persisted_rank_log_inode_},
+            {"rank_log_offset", persisted_rank_log_offset_},
+        };
+        if (best_decode_.valid) {
+            j["best_decode"] = ojson{
+                {"tok_s", best_decode_.tok_s},
+                {"id", best_decode_.id},
+                {"tokens", best_decode_.tokens},
+                {"time", best_decode_.time},
+            };
+        }
+        if (best_prefill_.valid) {
+            j["best_prefill"] = ojson{
+                {"tok_s", best_prefill_.tok_s},
+                {"id", best_prefill_.id},
+                {"tokens", best_prefill_.tokens},
+                {"time", best_prefill_.time},
+            };
+        }
+        payload = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        payload.push_back('\n');
+    }
+
+    std::lock_guard<std::mutex> iolk(totals_io_mu_);
+    struct stat lst{};
+    if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        return;
+    }
+    const std::string tmp_path = path + ".tmp." + random_hex(8);
+    int fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    if (::fchmod(fd, 0600) != 0) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        return;
+    }
+    size_t off = 0;
+    while (off < payload.size()) {
+        ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            return;
+        }
+        off += static_cast<size_t>(n);
+    }
+    (void)::fsync(fd);
+    ::close(fd);
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+    }
+}
+
 void TelemetryHub::set_pricing(double in_per_m, double out_per_m,
                                std::optional<double> cw_per_m, std::optional<double> ch_per_m) {
     auto clamp_p = [](double v) { return std::isfinite(v) ? std::clamp(v, 0.0, 1e6) : 0.0; };
@@ -1740,6 +2131,7 @@ void TelemetryHub::set_pricing(double in_per_m, double out_per_m,
         price_cache_write_per_m_ = cw_per_m.has_value() ? std::optional<double>(clamp_p(*cw_per_m)) : std::nullopt;
         price_cache_hit_per_m_ = ch_per_m.has_value() ? std::optional<double>(clamp_p(*ch_per_m)) : std::nullopt;
     }
+    persist_totals();
     notify_state_changed();
 }
 
@@ -1755,6 +2147,7 @@ void TelemetryHub::reset_totals() {
         tot_prompt_ms_ = 0.0;
         tot_decode_ms_ = 0.0;
     }
+    persist_totals();
     notify_state_changed();
 }
 
@@ -2305,8 +2698,14 @@ void TelemetryHub::monitor_finish(const std::string& id, int http_status,
                 } else if (it->state != "error") {
                     it->state = "completed";
                 }
-                if (usage.is_object() && !usage.empty()) it->usage = usage;
-                if (timings.is_object() && !timings.empty()) it->timings = timings;
+                if (usage.is_object() && !usage.empty()) {
+                    ojson clean_u = sanitize_monitor_metrics(usage);
+                    if (!clean_u.empty()) it->usage = std::move(clean_u);
+                }
+                if (timings.is_object() && !timings.empty()) {
+                    ojson clean_t = sanitize_monitor_metrics(timings);
+                    if (!clean_t.empty()) it->timings = std::move(clean_t);
+                }
             }
             return;
         }

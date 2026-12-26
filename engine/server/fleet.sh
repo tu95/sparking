@@ -9,7 +9,7 @@ FLEET=${FLEET:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/fleet/homelab
 fleet_load() {
   local f=$1 line n=0 key val k v
   local skip='^[[:blank:]]*(#.*)?$' re='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/~:,@+%{}-]*)([[:blank:]]+(#.*)?)?$'
-  local known='^(GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-3]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|NEXT_DEV[01]|PREV_DEV[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$'
+  local known='^(GID_INDEX|NEXT_DEV[01]|PREV_DEV[01]|BIN_DIR|LOG_DIR|SERVICE_DIR|RING_LOCK|RANK[0-3]_(NAME|HOSTNAME|SSH|NEXT_IP[01]|PREV_IP[01]|WEIGHTS|HASHMAP|ENGRAM|ENGRAM_READ_BATCH|SPILL))$'
   local -A seen=()
   if [ ! -r "$f" ] || [ -d "$f" ]; then
     echo "fleet: cannot read the fleet file $f (FLEET=FILE)" >&2
@@ -80,10 +80,11 @@ fleet_rank() {
 # fleet_model_files R: rank R's weight file, hash map and Engram shards, quoted for a command line
 # (tools/evict_cache.py takes them, and expands their ~/ on the box that runs it)
 fleet_model_files() {
-  local e w h
+  local e w h sp
   w=$(fleet_rank "$(fleet_get "RANK${1}_WEIGHTS")" "$1") h=$(fleet_rank "$(fleet_get "RANK${1}_HASHMAP")" "$1")
-  e=$(fleet_rank "$(fleet_get "RANK${1}_ENGRAM")" "$1")
+  e=$(fleet_rank "$(fleet_get "RANK${1}_ENGRAM")" "$1") sp=$(fleet_rank "$(fleet_get "RANK${1}_SPILL")" "$1")
   [ -z "$w" ] || printf "'%s' " "$w"
   [ -z "$h" ] || printf "'%s' " "$h"
   [ -z "$e" ] || printf "'%s' '%s' " "$e/engram-l1-r${1}of4.bin" "$e/engram-l14-r${1}of4.bin"
+  [ -z "$sp" ] || printf "'%s' " "$sp"
 }

@@ -6,14 +6,12 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include "attn/attn.h"
 #include "comm/collectives.h"
 #include "model/config.h"
 
 namespace model::ops {
 
 using bf16 = __nv_bfloat16;
-using TreeMeta = attn::TreeMeta;
 
 #ifdef __CUDACC__
 // Single source of truth for deterministic Gumbel(0,1) noise shared by k_sample and certified head (DSGB10_CERT=2).
@@ -38,37 +36,58 @@ __host__ __device__ __forceinline__ float gumbel_noise(uint64_t h) {
 // so the next step can be queued while one runs); step_in copies the next slot to device memory first
 // thing, so one captured graph serves every step of its row count.
 constexpr int kInSlots = 4;
-constexpr int kDrafts = 28;  // DSpark's drafts per pass AT MOST (dspark::kDraft; blk7..28 Jacobi)
+constexpr int kDrafts = 7;  // DSpark's drafts per pass AT MOST (dspark::kDraft; blk7: the passes run dspark::draft_rows())
 enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // How a spec step chooses the next step's drafts (StepIn::gate; spec.cu k_spec_next):
 // - kGateThresh: draft j while survival[j - 1] >= thresh;
 // - kGateRatio: the prefix of n drafts with the most expected tokens per ms,
 //   (1 + survival[0] + .. + survival[n - 1]) / step_ms[n];
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
-//   being the tokens per ms of the steps so far;
-// - kGateNet: prefix of n drafts maximizing E(n) - thresh * step_ms[n] with clamped non-increasing survival.
-enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2, kGateNet = 3 };
-constexpr int kMaxSess = 16;  // sessions in a step, at most (docs/batching.md, B2; wide64: no longer kMaxRows)
+//   being the tokens per ms of the steps so far.
+enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
+constexpr int kMaxSess = 224; // sessions in a step, at most (docs/batching.md, B2; Wave 1F: up to 224 slots)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
 // row_budget): a step of at most 8 rows runs the kernels and launches it ran.
 constexpr int kLowRows = 8;
 constexpr int row_budget(int R) { return R <= kLowRows ? kLowRows : R <= kDecodeRows ? kDecodeRows : kMaxRows; }
-constexpr int kSessTok = 32;  // up to 32 rows/session (1 bonus + up to 31 Jacobi+PLD drafts) in wide256 batch steps
-constexpr int kPfChunkTok = 16;  // up to 16 teacher-forced prefill rows/session per mixed P+D spec_batch step
-static_assert(kSessTok <= 32, "a session's spec rows fit kSessTok");
+constexpr int kSessTok = 1 + kDrafts;  // a session's rows in a spec step, at most: its bonus token and its drafts
+static_assert(kSessTok <= kMaxSessRows, "a session's spec rows fit its rows of a step");
 // couple (DSGB10_GSAMPLE, model.h gsample_top_k): a sampled session on the Gumbel path carries this bit in StepSamp::top_k
 // (its real top-k in the bits below). Its truncated (top-p / top-k) rows then take the Gumbel-max winner among the SAME kept
 // tokens today's sampler keeps (noise hashed from seed, position and token id, as the untruncated sampler's), and its
 // drafts may be coupled (DSGB10_GCOUPLE, dspark.h). Never set unless DSGB10_GSAMPLE is: every path is then today's.
 constexpr int32_t kSampGumbel = 1 << 30;
+constexpr int32_t kSampExact = 1 << 29;  // Wave 11: disable RELAX_P (e.g. structured JSON response_format)
+// Wave 5 Track N: real-time per-session vocab bitset mask pool slot packed into StepSamp::n_top upper bits
+// so sizeof(StepSamp) == 24 and sizeof(StepIn) remain completely unchanged (0 extra bytes copied by k_step_in).
+constexpr int kVocabMaskWords = (kVocab + 31) / 32;  // 4040 words for 129,280-vocab
+constexpr int kMaxMaskSlots = 32;                    // 32 * 4040 * 4 = 517,120 bytes (~505 KiB)
+constexpr int32_t kSampNTopMask = 0xFF;
+constexpr int32_t kSampMaskSlotShift = 16;
+constexpr int32_t kSampMaskSlotMask = 0x3F << kSampMaskSlotShift;  // 0 = none, 1..32 = pool slot 0..31
+inline __host__ __device__ int32_t samp_n_top(int32_t raw) {
+  if (raw <= 0) return 0;
+  const int32_t nt = raw & kSampNTopMask;
+  return nt > 20 ? 20 : nt;
+}
+inline __host__ __device__ int32_t samp_mask_slot(int32_t raw) {
+  if (raw <= 0) return -1;
+  const int32_t enc = (raw & kSampMaskSlotMask) >> kSampMaskSlotShift;
+  return (enc >= 1 && enc <= kMaxMaskSlots) ? (enc - 1) : -1;
+}
+inline __host__ __device__ int32_t pack_samp_ntop_mask(int32_t n_top, int32_t mask_slot) {
+  const int32_t nt = n_top <= 0 ? 0 : (n_top > 20 ? 20 : n_top);
+  const int32_t enc = (mask_slot >= 0 && mask_slot < kMaxMaskSlots) ? ((mask_slot + 1) << kSampMaskSlotShift) : 0;
+  return nt | enc;
+}
 // Copy drafts (DSGB10_COPY, docs/copy.md): the host's predicted tokens for entries of a batch verify step, by
 // position. Window w says "entry ent's token at position pos0 + j is copy_tok[off + j]", j < n; [0] is a token the
 // host knows. The device uses a window when the entry's first row (its real token, at a position inside the window)
 // equals the window's token there; the entry's drafts are then the (at most max) tokens after it instead of the draft
 // module's (spec_batch.h). Every draft is verified as any draft is, so a wrong window costs rows, never a token.
 // mode bit 0: only when the draft module's own gated drafts agree with the window.
-constexpr int kCopyWin = 16;   // windows a step (all 16 concurrent sessions!)
+constexpr int kCopyWin = 32;    // windows a step (Wave 1F: multi-user Dual-SAM)
 constexpr int kCopyTok = 1024;  // their tokens, in all
 struct CopyWin {
   int32_t ent, pos0, off, n, max, mode;
@@ -120,33 +139,22 @@ struct StepIn {
   // (DSGB10_WIDE_SMIN; a row past 16 costs ~2.4 ms against ~3.7 ms a row at 16, so a draft must pay for it)
   float wsmin;
   // wide64: the gate's step-cost model (ms) by the rows R a step runs: R <= kDecodeRows: wcost[0] + wcost[1] R; a
-  // wide bucket of Rb rows: wcost[2] + wcost[3] Rb (DSGB10_WIDE_COST; fit to serve's GPU ms by rows, 2026-11-05: 26, 2.1, 56, 1.6)
+  // wide bucket of Rb rows: concave piecewise linear + S*nd drafter offset:
+  //   Rb <= wcost_ex[0]: wcost[2] + wcost[3] * Rb + wcost_ex[2]
+  //   Rb >  wcost_ex[0]: (wcost[2] + wcost[3] * Bk) + wcost_ex[1] * (Rb - Bk) + wcost_ex[2]
+  // DSGB10_WIDE_COST=c0,c1,c2,c3[,Bk,c4[,cs]] (4-arg form keeps Bk=0, c4=c3, cs=0 for backwards compatibility).
   float wcost[4];
+  float wcost_ex[3];        // [0]=Bk (knee rows, 0=single slope), [1]=c4 (post-knee ms/row), [2]=drafter_ms (cs*S*nd)
+  int32_t wide_use_thresh;  // 1: honor DSGB10_WIDE_THRESH in wide steps even when --spec-gate ratio is set
   // copy drafts (above): read only when sbatch = 1 and copy_on = 1. copy_cap: the step's rows in all, at most, once a
   // window is used (the entries' own rows always fit; a step already in a wide bucket may fill that bucket)
   int32_t copy_on, copy_cap;
   CopyWin copy[kCopyWin];
   int32_t copy_tok[kCopyTok];
-  // BATCH_ALLOC_V7 (batch_cost.h, spec.cu k_spec_gate_batch_all): nonlinear global verification-row allocator.
-  int32_t batch_global_r16;     // 0: legacy, 1: ratio etok/us, 2: net etok - lambda*us
-  uint32_t batch_lambda_q;      // fixed-point lambda in tokens / 1000 s (= tok/ms * 1e6)
-  uint32_t batch_allowed_mask;  // bitmask of allowed bucket indices b = spec_body(R)+1 (0 = unconstrained)
-  uint32_t batch_cost_us[32];   // calibrated step microseconds per bucket b = 0..31
-  // DDTree (Phase 4B): BFS-ordered micro-tree verification metadata (on == 0 -> linear fast path).
-  TreeMeta tree{};
-  // Dynamic mixed P+D teacher-forced prefill chunks inside spec_batch_graph (0 = normal decode/verify entry).
-  int32_t pf_reserve;                      // extra prefill rows beyond 1/entry reserved on the NEXT step
-  int32_t pf_rows[kMaxSess];               // 0: decode entry; 1..kPfChunkTok: teacher-forced prefill chunk
-  int32_t pf_pos0[kMaxSess];               // first position of this prefill chunk
-  int32_t pf_last[kMaxSess];               // 1: chunk reaches prompt_end (last row samples tok_0 & drafts!)
-  int32_t pf_next[kMaxSess];               // when !pf_last: prompt[pf_pos0 + pf_rows] (for SpecState::bonus)
-  int32_t pf_tok[kMaxSess][kPfChunkTok];   // known prompt tokens [0 .. pf_rows - 1]
-  uint32_t given_verify_mask;              // bit k: entry k carries multi-row speculative drafts on a kSpecGiven step
 };
 static_assert(sizeof(StepIn) % 4 == 0, "StepIn is copied word by word");
 // slot = *counter % kInSlots of ring -> dev, feedback tokens resolved from fb, ++*counter.
-void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s,
-             uint8_t* skip_ix_d = nullptr);
+void step_in(const StepIn* ring, uint32_t* counter, const int32_t* fb, StepIn* dev, cudaStream_t s);
 
 // ---- sampling (sample.cu) ----
 constexpr int kTopLogprobs = 20;  // top logprobs per row, at most
@@ -159,12 +167,16 @@ struct SampleRow {
   float value;     // what won: the logit (greedy, top-k / top-p) or the Gumbel-perturbed logit / T
   uint32_t flags;  // kSampApprox: the kept candidates reached past the exactly known ones
 };
-enum : uint32_t { kSampApprox = 1, kSampNumerical = 2 };
+enum : uint32_t { kSampApprox = 1 };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
-  uint32_t seq;  // StepIn::step + 1, written last
-  uint32_t ctl;  // rank 0's control word as the step read it
+  uint32_t seq;       // StepIn::step + 1, written last
+  uint32_t pad_seq_;  // 8-byte alignment for 64-bit ctl
+  uint64_t ctl;       // rank 0's control word 0 (bits 0..63: slots 0..63)
+  uint64_t ctl_hi;    // rank 0's control word 1 (bits 0..63: slots 64..127)
+  uint64_t ctl2;      // rank 0's control word 2 (bits 0..63: slots 128..191)
+  uint64_t ctl3;      // rank 0's control word 3 (bits 0..62: slots 192..254, bit 63: kCtlPauseHi)
   int32_t rows;  // rows of row[]: the step's rows; a verify step's: the tokens it emits (accepted drafts,
                  // then the token after them), row[j] and top_*[j] from row j's distribution
   int32_t n_top;  // the most top logprobs of any session; row r has its own session's n_top
@@ -185,11 +197,6 @@ struct SampleOut {
   int32_t sess_pos0[kMaxSess];  // its first row's position
   int32_t next_srows[kMaxSess], next_spos0[kMaxSess];  // its rows of the next step (0: it was off this step)
   int32_t next_stok[kMaxSess][kSessTok];
-  // DDTree (Phase 4B): tree topology of the NEXT step (for host engram_late) and whether THIS step ran as a tree.
-  int8_t tree_parent[8];
-  uint8_t tree_on;
-  uint8_t was_tree;
-  uint8_t tree_pad_[2];
 };
 // The device's side of speculative steps (spec.cu), in device memory: what a spec step's sampling
 // decided, and the rows of the verify step after it.
@@ -198,9 +205,6 @@ struct SpecState {
   int32_t bonus;        // the token after them (what the next draft pass starts from)
   int32_t next_rows, next_pos0;
   int32_t next_tok[kMaxRows];
-  // DDTree (Phase 4B): next step's tree topology and this step's winning branch node indices.
-  TreeMeta next_tree{};
-  int8_t win_path[8];
 };
 
 // The step's sampling for rows [0, in->rows) of this rank's logits [R][32320] (global ids from vocab0),
@@ -221,47 +225,14 @@ struct SpecState {
 // max_rows (kLowRows or kMaxRows, row_budget): the grid, a block per row, and the bytes each rank posts; the
 // step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
 // kLowRows, a batch graph's kMaxRows).
-// Certified-head top-p tail verification context passed to sample() when DSGB10_CERT runs on T > 0 top-p rows.
-struct CertSample {
-  const uint32_t* active = nullptr;    // device flag: 1 if cert_head ran on this step
-  const float* clog = nullptr;         // coarse FP8 logits [R][kVocabPart]
-  const float* B = nullptr;            // per-row error bound [kVocabPart]
-  const float* xn = nullptr;           // per-row hidden norm bound [R]
-  const uint8_t* mask = nullptr;       // surviving 16-row CTA mask [kVocabPart/16]
-  const comm::ArgMax* gcand = nullptr; // global lower bound M_lo per row
-  uint32_t* fb_flag = nullptr;         // device scratch flag OR'd if any row needs exact fallback
-  uint32_t* stats = nullptr;           // cert stats[6] incremented on fallback
-  cudaGraphConditionalHandle h_fb{};   // conditional handle for exact fallback
-  bool has_hfb = false;
-  bool fb_switch = false;              // false: If handle (0/1); true: Switch handle (0=skip, 1=r8, 2=r16)
-};
-
-#ifdef __CUDACC__
-// Certified head eligibility per row: greedy (Mode 0), untruncated Gumbel-max (Mode 1), or top-p on the Gumbel path
-// (Mode 2), all without top logprobs.
-__host__ __device__ __forceinline__ bool cert_row_ok(const StepSamp& sp, bool sampled = true, bool mode2_ok = true) {
-  if (sp.n_top > 0) return false;
-  if (!(sp.temperature > 0.f)) return true;  // Mode 0: greedy
-  if (!sampled) return false;
-  const int raw_tk = sp.top_k > 0 ? (sp.top_k & (kSampGumbel - 1)) : 0;
-  const int top_k = raw_tk >= kVocab ? 0 : raw_tk;
-  if (top_k > 0) return false;
-  if (sp.top_p >= 1.f) return true;  // Mode 1: untruncated Gumbel-max
-  return mode2_ok && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;  // Mode 2: certified top-p on Gumbel path
-}
-#endif
-
-// Certified head lower-bound and CTA-mask launchers (implemented in model.cu; K defaults to kDim=5120).
-void cert_lo(const float* C, const bf16* x, const float* B, const StepIn* in, int R, int ncand, int vocab0, float* xn,
-             comm::ArgMax* cand, uint8_t* mask, uint32_t* stats, float bscale, bool sampled, cudaStream_t s,
-             int K = kDim);
-void cert_mask(const float* C, const float* B, const float* xn, const comm::ArgMax* g, const StepIn* in, int R, int ncand,
-               int vocab0, float* logits, uint8_t* mask, uint32_t* stats, int force, bool sampled, float delta_scale,
-               cudaStream_t s);
-
-void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
+void set_token_mask_pool(const uint32_t* pool, int max_slots);
+void sample_with_mask(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in,
+                      const uint64_t* ctl, SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s,
+                      SpecState* ss, int max_rows, int32_t* dsml_state, const uint32_t* mask_pool, int mask_slots);
+void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows, CertSample cert = {});
+            int max_rows = kDecodeRows, int32_t* dsml_state = nullptr);
+void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);
@@ -297,20 +268,17 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // before its norm, yraw = attn::hc_pre(stream, pre) without norm_w, and sub itself. Bit-identical to
 // the separate kernels.
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
-                  const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
-                  int early_res_override = -1);
-// Single-chunk FP32 reduce-scatter -> BF16 all-gather fused with hc_post/hc_pre (no mixes, R=1..28, STACK:0, PDL).
-void allreduce_hc_rs(const comm::DevChannel& ch, const void* part, int R, const bf16* res, const float* post,
-                     const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
-// Bulk all-reduce (reduce-scatter + all-gather, f32->bf16 when f32=true) fused with hc_post + hc_pre:
-// eliminates the intermediate sub write/read, stream re-read, and 2 kernel launches per sublayer. Bit-identical.
-void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
-                       const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s,
-                       int blocks = 48, int discard_override = -1);
-// Pure-lossless column-strip [col0, col0 + cols) variant of allreduce_bulk_hc (f32=true keeps full FP32 wire).
-void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, int R, int col0, int cols,
-                             int part_stride, const bf16* res, const float* post, const float* comb, const float* pre,
-                             bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s);
+                  const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+// Wide bulk all-reduce fused with hc_post + hc_pre(norm_w=nullptr) in the gather phase (eliminates sub DRAM round-trip
+// and hc_post_pre launch). When f32 && bf16_wire, converts fp32 partial to bf16 on the wire for half RS bytes.
+void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, const bf16* res,
+                       const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
+                       cudaStream_t s);
+// Wave 8A: column-strip [col0, col0 + cols) variant of allreduce_bulk_hc for stream-overlapped wide MoE / wo_b.
+// part has stride part_stride (kDim when sliced from [R][kDim], or cols when contiguous [R][cols]); blocks limits SM share.
+void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
+                             int cols, int part_stride, const bf16* res, const float* post, const float* comb,
+                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and
@@ -350,11 +318,5 @@ void mul_bf16(const bf16* a, const bf16* b, float* out, int n, cudaStream_t s);
 
 // Spin until *flag == *seq (flag: host memory written by another agent, e.g. the Engram store's worker).
 void wait_seq(const uint64_t* flag, const uint64_t* seq, cudaStream_t s);
-
-// Direct GPU test hooks for Phase 3B gate verification (kGateNet and BATCH_ALLOC_V7).
-void test_spec_next_gate(const StepIn* in_d, SpecState* ss_d, const int* drafts_d, const float* surv_d,
-                         SampleOut* outs_d, cudaStream_t s);
-void test_spec_gate_batch_all(const StepIn* in_d, SpecState* ss_d, const int* tok0_d, int tok_stride,
-                              const float* surv0_d, int surv_stride, SampleOut* outs_d, cudaStream_t s);
 
 }  // namespace model::ops

@@ -38,7 +38,7 @@ using ops::SampleOut;
 // are picked by the request's own noise. Greedy requests are never on it.
 int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
-  int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
+  int32_t k = top_k > 0 ? (top_k < ops::kSampExact ? top_k : ops::kSampExact - 1) : 0;
   const int mode = gsample_mode();
   if (mode <= 0) return top_k > 0 ? k : top_k;
   const bool trunc = k > 0 || top_p < 1.f;
@@ -61,7 +61,6 @@ struct Batch {
   Sampling sp[ops::kMaxSess];
   uint32_t flags = 0;
   Sink* sink = nullptr;
-  bool prefill_wave = false;
 };
 
 // What a spec step (spec.cu) lets its draft pass choose for the step after it: by default draft j is
@@ -73,14 +72,9 @@ struct SpecCfg {
   int max_drafts = 5;  // 0..5
   int pos_end = 0;
   int force = -1;  // >= 0: draft from this token instead of the step's last sample (teacher-forced checks)
-  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
+  int probe[ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // EXPERIMENT (Options::tree_probe): the probe's path
   int gate = ops::kGateThresh;
-  float step_ms[ops::kDrafts + 1] = {
-      21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f,
-      47.20f, 49.70f, 52.20f, 54.70f, 57.20f, 59.70f, 62.20f, 64.70f,
-      67.70f, 70.70f, 73.70f, 76.70f, 79.70f, 82.70f, 85.70f, 88.70f,
-      91.70f, 94.70f, 97.70f, 100.70f, 103.70f};  // 0..28 drafts
+  float step_ms[ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};  // 0..5 drafts
 };
 
 // A batch spec step (docs/batching.md, B3: drafts across sessions; Model::launch_spec_batch and
@@ -104,25 +98,7 @@ struct SpecBatch {
   int copy_on = 0, copy_cap = 0;
   ops::CopyWin copy[ops::kCopyWin] = {};
   int32_t copy_tok[ops::kCopyTok] = {};
-  // BATCH_ALLOC_V7 (batch_cost.h): nonlinear global verification-row allocator (0 = legacy).
-  int global_r16 = 0;
-  uint32_t lambda_q = 0;
-  uint32_t allowed_mask = 0;
-  uint32_t cost_us[32] = {};
-  // Dynamic mixed P+D teacher-forced prefill chunks inside spec_batch_graph (0 = normal decode/verify entry).
-  int32_t pf_reserve = 0;
-  int32_t pf_rows[ops::kMaxSess] = {};
-  int32_t pf_pos0[ops::kMaxSess] = {};
-  int32_t pf_last[ops::kMaxSess] = {};
-  int32_t pf_next[ops::kMaxSess] = {};
-  int32_t pf_tok[ops::kMaxSess][ops::kPfChunkTok] = {};
-  // Hot draft continuation across batch pauses: multi-row speculative verify on kSpecGiven for untouched slots.
-  int32_t init_rows[ops::kMaxSess] = {};
-  int32_t init_tok[ops::kMaxSess][ops::kPfChunkTok] = {};
 };
-
-// DSGB10_VERIFIED_PUBLISH (0: off, 1: poll ver_seq, 2: early verified token streaming at S>=13).
-int verified_publish();
 
 // One step, as rank 0 decided it (the golden and bench modes: every rank receives the same).
 struct Ctl {
@@ -142,6 +118,9 @@ enum : uint32_t {
   kFlagLogits = 4,     // all-gather the full logits; rank 0 hands them to Sink::logits
   kFlagInjectSub = 8,  // also the FFN's input stream (mid), after it was dumped
   kFlagProfile = 16,   // every rank starts the CUDA profiler's capture range (nsys) before this step
+  kFlagNoHead = 32,    // Wave 5A: skip LM head + sampler collective (intermediate batch_tf prefill steps)
+  kFlagSpecAccept = 64,  // Wave 7A-4: populate DSpark KV windows during batch_prefill via accept_wide
+  kFlagPrefillCed = 128, // Wave 10C: packed CED prefill (L=0..19 all rows, L=20..39 last 128 rows/session)
 };
 
 // Rank 0's view into a step (eager steps only), for the golden comparison.
@@ -276,17 +255,13 @@ class Model {
   // engram_late() of a batch verify step: its rows as the device laid them out (the entries on in entry
   // order, each its next_s* of the step before): their tokens, positions and slots.
   void engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, const int32_t* slot);
-  // Fire-and-forget asynchronous Engram RowCache prefetch (DSGB10_ENGRAM_PREFETCH=1, 0 KL delta).
+  // Wave 1F: fire-and-forget asynchronous Engram RowCache prefetch (DSGB10_ENGRAM_PREFETCH=1, 0 KL delta).
   void engram_prefetch_tokens(int slot, int pos0, const int32_t* tokens, int n);
   // Spin until step n's sample is in. The result stays valid until step n + ops::kOutSlots is launched.
   const SampleOut& wait(uint64_t n);
-  // Early verified token publication (DSGB10_VERIFIED_PUBLISH): true once step n's verified tokens are ready
-  // (before DSpark accept/draft finishes); final_ready() checks whether full SampleOut (including next_s*) is ready.
-  bool try_verified(uint64_t n, const SampleOut** out) const;
-  bool final_ready(uint64_t n) const;
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
-  void set_ctl(uint32_t v);
+  void set_ctl(uint64_t v, uint64_t hi = 0, uint64_t w2 = 0, uint64_t w3 = 0);
   // Prefill: positions [a, a + M) (M <= Options::prefill_rows) through every layer, with the tokens of
   // set_tokens(). Window snapshots (state_snap) of session `handle` at the positions `snaps`, all in
   // (a, a + M], are taken on the way. With sp the last row is sampled: returns its step number (wait()
@@ -310,9 +285,13 @@ class Model {
   // the barrier. Returns this rank's free device memory afterwards.
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
-                   bool ced = false, int next_rows = 0);
-  void prefill_batch_init(const int* slots, int n_slots);
-  const SampleOut& prefill_batch_step(const Batch& b);
+                   bool ced = false, comm::Ring* ring = nullptr, float* prompt_lp = nullptr, int total_prompt = 0, int next_m = 0);
+  // Wave 7B-1 / 10C: packed multi-session prefill for N cold or warm prompts (pos0[k] + lens[k] <= 16384, sum(lens) <= prefill_cap()).
+  // Runs all N prompts in one 40-layer prefill pass (DP=4 NVFP4/MXFP4), samples the N final tokens, and populates
+  // each slot's window ring, compressed KV/carry, and (when spec_accept) DSpark KV windows.
+  int prefill_cap() const;
+  uint64_t prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
+                         bool spec_accept = true, const int* pos0 = nullptr, bool ced = false);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.
@@ -366,6 +345,7 @@ class Model {
   size_t state_disk_capacity() const;
   size_t state_disk_bytes() const;  // the file's bytes in spilled sessions
   std::string state_disk_path() const;
+  void state_disk_drop_cache();
   void state_spill(int h);    // session h's state to the disk tier (freed without one: state_evicted)
   void state_unspill(int h);  // and back
   struct StateInfo {
@@ -380,6 +360,7 @@ class Model {
   size_t state_bytes() const;                  // device memory the store holds
   // Wait for everything queued.
   void drain();
+  std::string hang_diag() const;
 
   // launch + wait: sampled [R] (host) gets the chosen token of each row, the same everywhere.
   void step(const Ctl& c, int32_t* sampled, Sink* sink = nullptr);
@@ -409,6 +390,14 @@ class Model {
   // stack4 (DSGB10_MH_DUMP): step n's rows of main_hidden [kMaxSessRows][15360] bf16 in pinned memory (valid once
   // wait(n) returned, until step n + 4 runs); null: off or not this rank
   const uint16_t* mh_dump(uint64_t n) const;
+
+  // Wave 5 Track N: real-time per-slot vocab bitset mask pool (kMaxMaskSlots x kVocabMaskWords u32).
+  uint32_t* token_mask_pool() const;
+  int token_mask_slots() const;
+
+  // Opt-in recurrent-depth looping (R5-A@300; default depth = 1, zero overhead).
+  void set_loop_depth(int d);
+  bool loop_loaded() const;
 
   int rank() const;
   cudaStream_t stream() const;

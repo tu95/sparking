@@ -5,26 +5,26 @@
 <meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>sparking</title>
-<link rel="icon" href="web/favicon.svg?v=0215" type="image/svg+xml">
-<link rel="icon" href="web/favicon-32.png?v=0215" type="image/png" sizes="32x32">
-<link rel="apple-touch-icon" href="web/apple-touch-icon.png?v=0215" sizes="180x180">
+<link rel="icon" href="web/favicon.svg?v=0231" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png?v=0231" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png?v=0231" sizes="180x180">
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="web/app.css?v=0215">
-<script defer src="web/logs.js?v=0215"></script>
-<script src="web/i18n-en.js?v=0215"></script>
-<script src="web/i18n-zh.js?v=0215"></script>
-<script src="web/i18n-es.js?v=0215"></script>
-<script src="web/i18n-ru.js?v=0215"></script>
-<script src="web/i18n.js?v=0215"></script>
-<script defer src="web/bench.js?v=0215"></script>
-<script defer src="web/api-hub.js?v=0215"></script>
-<script defer src="web/app.js?v=0215"></script>
+<link rel="stylesheet" href="web/app.css?v=0233">
+<script defer src="web/logs.js?v=0231"></script>
+<script src="web/i18n-en.js?v=0231"></script>
+<script src="web/i18n-zh.js?v=0231"></script>
+<script src="web/i18n-es.js?v=0231"></script>
+<script src="web/i18n-ru.js?v=0231"></script>
+<script src="web/i18n.js?v=0231"></script>
+<script defer src="web/bench.js?v=0231"></script>
+<script defer src="web/api-hub.js?v=0231"></script>
+<script defer src="web/app.js?v=0233"></script>
 </head>
 <body>
 
 <header class="top">
-  <div class="brand"><img src="web/mark.svg?v=0215" alt=""><span class="wordmark">sparking</span></div>
+  <div class="brand"><img src="web/mark.svg?v=0231" alt=""><span class="wordmark">sparking</span></div>
   <div class="crumb">
     <span class="crumb-sep" aria-hidden="true">/</span>
     <span class="model" id="model"></span>
@@ -32,13 +32,14 @@
     <button type="button" class="unload" id="unload" hidden data-i18n="static.main.unload">Unload</button>
   </div>
   <span class="grow"></span>
-  <button type="button" class="unload" id="btn-api" data-i18n="tabs.api">API &amp; Key</button>
-  <button type="button" class="unload" id="btn-bench" data-i18n="tabs.bench">Benchmark</button>
-  <span class="sp">
-    <span class="lab"><span class="state" id="state" data-s="offline" data-i18n="static.main.connecting">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
+  <span class="sp" data-s="idle">
+    <span class="lab"><span class="state" id="state" data-s="idle" data-i18n="static.main.connecting">Connecting</span><span class="state" id="pct" data-s="loading" hidden></span></span>
     <span class="pbar" id="pbar" hidden><i></i></span>
   </span>
-  <span class="where" id="host"></span>
+  <div class="pd-top" id="top-pd"></div>
+  <button type="button" class="unload" id="btn-api" data-i18n="tabs.api">API &amp; Key</button>
+  <button type="button" class="unload" id="btn-bench" data-i18n="tabs.bench">Benchmark</button>
+  <span class="where" id="host" hidden></span>
   <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="en">English</option><option value="zh">中文</option><option value="es">Español</option><option value="ru">Русский</option></select>
   <span class="where" id="keyed" hidden data-i18n="static.main.apiKey">API key</span>
 </header>
@@ -49,17 +50,16 @@
   <button data-i18n="static.main.connect">Connect</button>
 </form>
 
-<section class="api-strip" id="api-strip" aria-label="API endpoint and password"></section>
-
 <main>
-  <!-- decode, prefill and unified-memory GPU overview -->
+  <!-- 4-KPI big-number ribbon + decode, prefill and unified-memory GPU overview -->
   <section class="hero" aria-label="Speed and GPU status" data-i18n-aria-label="static.main.heroAriaLabel">
+    <div class="hero-kpis" id="hero-kpis"></div>
     <div class="col dec">
-      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">0<small>tok/s</small></div><div class="sub" id="dec-sub"></div></div>
       <div class="ch big" id="dec-chart"></div>
     </div>
     <div class="col pc">
-      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">0<small>tok/s</small></div><div class="sub" id="pre-sub"></div></div>
       <div class="ch big" id="pre-chart"></div>
     </div>
     <div class="none" id="none" hidden></div>

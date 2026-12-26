@@ -11,14 +11,23 @@
 #include <string>
 #include <thread>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace {
 
 std::atomic<bool> g_stop{false};
-dswebui::WebUiServer* g_server = nullptr;
+volatile sig_atomic_t g_sig_stop = 0;
+int g_sig_pipe[2] = {-1, -1};
 
+// Strictly POSIX async-signal-safe: never acquire mutexes or join threads inside a signal handler.
 void on_signal(int) {
-    g_stop.store(true, std::memory_order_release);
-    if (g_server) g_server->stop();
+    g_sig_stop = 1;
+    if (g_sig_pipe[1] >= 0) {
+        const char b = 'q';
+        ssize_t ignored = ::write(g_sig_pipe[1], &b, 1);
+        (void)ignored;
+    }
 }
 
 void print_usage(const char* prog) {
@@ -35,6 +44,7 @@ void print_usage(const char* prog) {
         "  --upstream URL       Upstream OpenAI/metrics URL (e.g. http://127.0.0.1:8888)\n"
         "  --upstream-key FILE  API key file for upstream /v1/chat/completions bench\n"
         "  --pd-policy FILE     Live P/D scheduler policy file (default: <upstream-key-dir>/pd-policy.conf)\n"
+        "  --totals-file FILE   Persistent cumulative totals JSON (default: <upstream-key-dir>/telemetry-totals.json)\n"
         "  --key-file FILE      API key file protecting this Web UI (chmod 600)\n"
         "  --rank-log FILE      Optional rank.0.log path to tail in sidecar mode\n"
         "  --front-log FILE     Optional front.log path to tail in sidecar mode\n"
@@ -55,7 +65,7 @@ int main(int argc, char** argv) {
 
     dswebui::ClusterInfo info;
     dswebui::WebUiConfig cfg;
-    std::string key_file, up_key_file, pd_policy_file, rank_log, front_log, fleet_file;
+    std::string key_file, up_key_file, pd_policy_file, totals_file, rank_log, front_log, fleet_file;
     bool no_fleet = false;
     bool demo = false;
 
@@ -89,6 +99,8 @@ int main(int argc, char** argv) {
             up_key_file = need("--upstream-key");
         } else if (a == "--pd-policy" || a == "--pd-policy-file") {
             pd_policy_file = need("--pd-policy");
+        } else if (a == "--totals-file") {
+            totals_file = need("--totals-file");
         } else if (a == "--key-file") {
             key_file = need("--key-file");
         } else if (a == "--rank-log") {
@@ -149,9 +161,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (totals_file.empty()) {
+        if (const char* env_t = std::getenv("DSGB10_TOTALS_FILE"); env_t && *env_t) {
+            totals_file = env_t;
+        } else if (!up_key_file.empty()) {
+            std::error_code ec;
+            auto pdir = std::filesystem::path(up_key_file).parent_path();
+            if (!pdir.empty() && std::filesystem::is_directory(pdir, ec)) {
+                totals_file = (pdir / "telemetry-totals.json").string();
+            }
+        } else if (!demo) {
+            if (const char* home = std::getenv("HOME"); home && *home) {
+                std::error_code ec;
+                std::filesystem::path ddir = std::filesystem::path(home) / "dsgb10";
+                if (std::filesystem::is_directory(ddir, ec)) {
+                    totals_file = (ddir / "telemetry-totals.json").string();
+                }
+            }
+        }
+    }
+
     info.api_key_enabled = !cfg.api_key.empty();
     info.weights_bytes_per_rank = 74ULL << 30;  // ~74 GiB per rank for DeepSeek-V4.1-Flash TP=4
     dswebui::TelemetryHub hub(info);
+    if (!demo && !totals_file.empty()) {
+        hub.set_totals_path(totals_file);
+    }
     if (!rank_log.empty() || !front_log.empty()) {
         hub.set_log_tail_paths(rank_log, front_log);
     }
@@ -175,7 +210,33 @@ int main(int argc, char** argv) {
     }
 
     dswebui::WebUiServer server(hub, cfg);
-    g_server = &server;
+
+    // Self-pipe signal watcher: invokes server.stop() safely from a normal thread context.
+    std::thread sig_watcher;
+    if (::pipe(g_sig_pipe) == 0) {
+        for (int idx = 0; idx < 2; ++idx) {
+            int fl = ::fcntl(g_sig_pipe[idx], F_GETFD, 0);
+            if (fl >= 0) ::fcntl(g_sig_pipe[idx], F_SETFD, fl | FD_CLOEXEC);
+        }
+        int wfl = ::fcntl(g_sig_pipe[1], F_GETFL, 0);
+        if (wfl >= 0) ::fcntl(g_sig_pipe[1], F_SETFL, wfl | O_NONBLOCK);
+        sig_watcher = std::thread([&server]() {
+            char ch = 0;
+            while (true) {
+                ssize_t n = ::read(g_sig_pipe[0], &ch, 1);
+                if (n > 0) {
+                    if (ch == 'q' || g_sig_stop) {
+                        g_stop.store(true, std::memory_order_release);
+                        server.request_stop();
+                    }
+                    break;
+                }
+                if (n == 0) break;
+                if (errno == EINTR) continue;
+                break;
+            }
+        });
+    }
 
     std::thread demo_thread;
     if (demo) {
@@ -263,7 +324,14 @@ int main(int argc, char** argv) {
 
     int rc = server.run();
     g_stop.store(true, std::memory_order_release);
+    if (g_sig_pipe[1] >= 0) {
+        const char b = 'e';
+        ssize_t ignored = ::write(g_sig_pipe[1], &b, 1);
+        (void)ignored;
+    }
+    if (sig_watcher.joinable()) sig_watcher.join();
+    if (g_sig_pipe[0] >= 0) { ::close(g_sig_pipe[0]); g_sig_pipe[0] = -1; }
+    if (g_sig_pipe[1] >= 0) { ::close(g_sig_pipe[1]); g_sig_pipe[1] = -1; }
     if (demo_thread.joinable()) demo_thread.join();
-    g_server = nullptr;
     return rc;
 }

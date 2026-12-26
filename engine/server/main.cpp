@@ -106,6 +106,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <csignal>
+#include <execinfo.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -281,13 +284,14 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
-  bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
   uint32_t seed = 1;
   std::string socket = "/tmp/dsgb10-engine.sock";
-  double session_gib = 12, session_margin_gib = 2;
+  double session_gib = 12, store_ram_gib = 4, session_margin_gib = 6.5, store_min_avail_gib = 6.0;
+  size_t store_max_hist_mib = 256;
+  bool session_gib_set = false, store_ram_gib_set = false, session_margin_set = false, store_min_avail_set = false;
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -310,12 +314,6 @@ struct Args {
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};
   int spec_gate = model::ops::kGateThresh;
   float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
-  int web_port = 0;
-  std::string web_addr = "127.0.0.1";
-  std::string web_dir = "web";
-  std::string web_upstream = "http://127.0.0.1:8888";
-  std::string web_key_file;
-  std::string web_upstream_key_file;
 };
 
 Args parse(int argc, char** argv) {
@@ -355,7 +353,6 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
-    else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -384,8 +381,11 @@ Args parse(int argc, char** argv) {
     else if (s == "--top-p") a.top_p = std::atof(val().c_str());
     else if (s == "--top-k") a.top_k = std::atoi(val().c_str());
     else if (s == "--socket") a.socket = val();
-    else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
-    else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str());
+    else if (s == "--session-gib") a.session_gib = std::atof(val().c_str()), a.session_gib_set = true;
+    else if (s == "--store-ram-gib") a.store_ram_gib = std::atof(val().c_str()), a.store_ram_gib_set = true;
+    else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str()), a.session_margin_set = true;
+    else if (s == "--store-min-avail-gib") a.store_min_avail_gib = std::atof(val().c_str()), a.store_min_avail_set = true;
+    else if (s == "--store-max-hist-mib") a.store_max_hist_mib = (size_t)std::strtoull(val().c_str(), nullptr, 10);
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -420,12 +420,6 @@ Args parse(int argc, char** argv) {
     else if (s == "--chain-every") a.chain_every = std::atoi(val().c_str());
     else if (s == "--head-raw") a.head_raw = true;
     else if (s == "--no-l2pf") a.no_l2pf = true;
-    else if (s == "--web-port") a.web_port = std::atoi(val().c_str());
-    else if (s == "--web-addr") a.web_addr = val();
-    else if (s == "--web-dir") a.web_dir = val();
-    else if (s == "--web-upstream") a.web_upstream = val();
-    else if (s == "--web-key-file") a.web_key_file = val();
-    else if (s == "--web-upstream-key-file") a.web_upstream_key_file = val();
     else if (s == "--setenv") {
       const std::string v = val();
       const size_t eq = v.find('=');
@@ -449,15 +443,35 @@ Args parse(int argc, char** argv) {
     else if (s == "--spec-row-ms") {
       const std::string v = val();
       float* r = a.spec_row_ms;
-      if (std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f", &r[0], &r[1], &r[2], &r[3], &r[4], &r[5]) != 6)
-        die("--spec-row-ms takes the ms of a step verifying 0..5 drafts, six of them");
+      int cnt = std::sscanf(v.c_str(), "%f,%f,%f,%f,%f,%f,%f,%f",
+                            &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7]);
+      if (cnt == 6) {
+        const float d = r[5] - r[4];
+        r[6] = r[5] + d;
+        r[7] = r[6] + d;
+      } else if (cnt != 8) {
+        die("--spec-row-ms takes 6 (0..5 drafts) or 8 (0..7 drafts) comma-separated ms values");
+      }
     }
     else die("unknown argument %s", s.c_str());
   }
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
+  if (!a.store_ram_gib_set)
+    if (const char* e = std::getenv("DSGB10_STORE_RAM_GIB"); e && *e)
+      a.store_ram_gib = std::atof(e), a.store_ram_gib_set = true;
+  if (!a.session_margin_set)
+    if (const char* e = std::getenv("DSGB10_SESSION_MARGIN_GIB"); e && *e)
+      a.session_margin_gib = std::atof(e), a.session_margin_set = true;
+  if (!a.store_min_avail_set)
+    if (const char* e = std::getenv("DSGB10_STORE_MIN_AVAIL_GIB"); e && *e)
+      a.store_min_avail_gib = std::atof(e), a.store_min_avail_set = true;
+  if (const char* e = std::getenv("DSGB10_STORE_MAX_HIST_MIB"); e && *e)
+    a.store_max_hist_mib = (size_t)std::strtoull(e, nullptr, 10);
   if (a.keep_gib < 0 || !(a.keep_days > 0)) die("--keep-gib must be >= 0 and --keep-days > 0");
+  if (a.store_ram_gib < 0 || a.session_gib < 0 || a.session_margin_gib < 0 || a.store_min_avail_gib < 0)
+    die("--store-ram-gib, --session-gib, --session-margin-gib and --store-min-avail-gib must be >= 0");
   if (a.slice < 0) die("--slice must be >= 0");
   // this box's rank and files: the fleet file's, unless given
   const comm::Fleet& fl = comm::fleet(a.fleet);
@@ -579,88 +593,54 @@ void mem_report(int rank, const char* when) {
               when, dfree / 1073741824.0, mem_available() / 1073741824.0, resident() / 1073741824.0);
 }
 
-bool no_affinity_requested() {
-  const char* e = std::getenv("DSGB10_NO_AFFINITY");
-  return e && *e && std::strcmp(e, "0") != 0;
+}  // namespace
+
+static void crash_handler(int sig) {
+  void* bt[48];
+  int n = backtrace(bt, 48);
+  const char msg[] = "\n=== FATAL SIGNAL BACKTRACE ===\n";
+  (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  backtrace_symbols_fd(bt, n, STDERR_FILENO);
+  _exit(128 + sig);
 }
 
-int env_cpu(const char* name, int def) {
-  if (no_affinity_requested()) return -1;
-  const char* e = std::getenv(name);
-  if (!e || !*e) return def;
-  const int c = std::atoi(e);
-  return (c >= 0 && c < CPU_SETSIZE) ? c : -1;
-}
-
-// NVIDIA GB10 Grace-Blackwell 20-core heterogeneous ARMv9.2 CPU layout:
-//   CPUs 0-4, 10-14  (10x Cortex-A725 @ 2.81 GHz): OS, mlx5/nvme/NIC IRQs, frontend socket Io (core 12)
-//   CPUs 5-8, 16-18  ( 7x Cortex-X925 @ 3.90 GHz): default process worker pool (CUDA driver threads, SpillFile, Watchdog)
-//   CPU  9           ( 1x Cortex-X925 @ 3.90 GHz): isolated Engram io_uring worker (DSGB10_ENGRAM_CPU)
-//   CPU  15          ( 1x Cortex-X925 @ 3.90 GHz): isolated main CUDA launch & dispatch thread (DSGB10_MAIN_CPU)
-//   CPU  19          ( 1x Cortex-X925 @ 3.90 GHz): isolated RDMA Ring proxy thread (DSGB10_PROXY_CPU)
-bool init_gb10_worker_affinity() {
-#ifdef __linux__
-  if (no_affinity_requested()) return false;
-  if (sysconf(_SC_NPROCESSORS_ONLN) < 20) return false;
-  cpu_set_t orig, worker;
-  CPU_ZERO(&orig);
-  if (sched_getaffinity(0, sizeof(orig), &orig) != 0) return false;
-  CPU_ZERO(&worker);
-  constexpr int kX925Workers[] = {5, 6, 7, 8, 16, 17, 18};
-  int count = 0;
-  for (int c : kX925Workers) {
-    if (c < CPU_SETSIZE && CPU_ISSET(c, &orig)) {
-      CPU_SET(c, &worker);
-      ++count;
-    }
+#include <sys/syscall.h>
+namespace {
+struct SchedAttrUclamp {
+  uint32_t size, sched_policy;
+  uint64_t sched_flags;
+  int32_t sched_nice;
+  uint32_t sched_priority;
+  uint64_t sched_runtime, sched_deadline, sched_period;
+  uint32_t sched_util_min, sched_util_max;
+};
+void apply_uclamp_min() {
+  const char* e = std::getenv("DSGB10_UCLAMP_MIN");
+  uint32_t umin = (e && *e) ? (uint32_t)std::max(0, std::min(1024, std::atoi(e))) : 1024u;
+  if (umin == 0) return;
+  SchedAttrUclamp sa{};
+  sa.size = sizeof(sa);
+  if (syscall(SYS_sched_getattr, 0, &sa, sizeof(sa), 0u) == 0) {
+    sa.size = sizeof(sa);
+    sa.sched_flags |= 0x20ull;  // SCHED_FLAG_UTIL_CLAMP_MIN
+    sa.sched_util_min = umin;
+    syscall(SYS_sched_setattr, 0, &sa, 0u);
   }
-  return count > 0 && sched_setaffinity(0, sizeof(worker), &worker) == 0;
-#else
-  return false;
-#endif
 }
-
-bool nvme_apst_disabled() {
-  std::error_code ec;
-  if (!std::filesystem::is_directory("/sys/class/nvme", ec)) return false;
-  int seen = 0;
-  for (const auto& ent : std::filesystem::directory_iterator("/sys/class/nvme", ec)) {
-    const std::filesystem::path p = ent.path() / "power" / "pm_qos_latency_tolerance_us";
-    FILE* fp = std::fopen(p.c_str(), "r");
-    if (!fp) continue;
-    char buf[64] = {};
-    const bool got = std::fgets(buf, sizeof(buf), fp) != nullptr;
-    std::fclose(fp);
-    if (!got) return false;
-    ++seen;
-    char* end = nullptr;
-    const long val = std::strtol(buf, &end, 10);
-    const bool is_zero = (end != buf && val == 0) || std::strncmp(buf, "off", 3) == 0;
-    if (!is_zero) return false;
-  }
-  return seen > 0;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
+  apply_uclamp_min();
+  signal(SIGSEGV, crash_handler);
+  signal(SIGBUS, crash_handler);
+  signal(SIGABRT, crash_handler);
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
-  // Pin default process mask to Cortex-X925 worker pool (5-8,16-18) BEFORE cudaSetDevice or any thread creation
-  // so CUDA driver internal threads, weight loaders, SpillFile::writer, and Watchdog never wander onto 2.81 GHz
-  // A725 cores or preempt isolated X925 cores (9, 15, 19).
-  const bool x925_pool = init_gb10_worker_affinity();
-  const int proxy_cpu = env_cpu("DSGB10_PROXY_CPU", 19);
-  const int engram_cpu = env_cpu("DSGB10_ENGRAM_CPU", 9);
-  const int main_cpu = env_cpu("DSGB10_MAIN_CPU", 15);
   const double t0 = now_s();
   std::printf("rank %d (%s): the fleet file %s; weights %s", a.rank, comm::fleet(a.fleet).rank[a.rank].name.c_str(),
               comm::fleet(a.fleet).file.c_str(), a.weights.c_str());
   if (!a.no_engram) std::printf("; Engram reads in batches of %d", a.engram_read_batch);
   std::printf("\n");
-  if (a.rank == 0 && x925_pool)
-    std::printf("cpu topology: X925 worker pool 5-8,16-18; isolated main=%d proxy=%d engram=%d io=12\n",
-                main_cpu, proxy_cpu, engram_cpu);
   // 1. CUDA, and every allocation but the weights' arena, before any file is read (docs/findings.md)
   CUDA_CHECK(cudaSetDevice(0));
   CUDA_CHECK(cudaFree(nullptr));
@@ -684,13 +664,12 @@ int main(int argc, char** argv) {
   comm::Options ro;
   ro.fleet = a.fleet;
   ro.rank = a.rank;
-  ro.proxy_cpu = proxy_cpu;
   if (a.ring_cap) ro.cap = a.ring_cap;
   comm::Ring ring(ro);
   std::unique_ptr<comm::Ring> ring2;
   if (a.wave_probe) {
     comm::Options r2 = ro;
-    r2.port = ro.port + 1, r2.proxy_cpu = no_affinity_requested() ? -1 : 6;
+    r2.port = ro.port + 1, r2.proxy_cpu = 6;
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
@@ -739,16 +718,12 @@ int main(int argc, char** argv) {
     sc.rank = a.rank;
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
-    sc.cpu = engram_cpu;
+    sc.cpu = 9;
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
-    sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
-    if (const char* eka = std::getenv("DSGB10_ENGRAM_KEEPALIVE_MS"); eka && *eka) {
-      sc.keepalive_ms = std::max(0, std::atoi(eka));
-    } else if (nvme_apst_disabled()) {
-      // NVMe locked in PS0 (pm_qos_latency_tolerance_us=0): 0 us wakeup without 5 ms dummy reads,
-      // allowing Samsung PM9E1 background Intelligent TurboWrite SLC->TLC cache flushing while idle.
-      sc.keepalive_ms = 0;
+    if (const char* eqd = std::getenv("DSGB10_ENGRAM_QD"); eqd && *eqd) {
+      int v = std::atoi(eqd);
+      if (v >= 32 && v <= 1024) sc.queue_depth = v;
     }
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
@@ -820,59 +795,33 @@ int main(int argc, char** argv) {
       std::filesystem::remove(disk_base + ".index", ec);
       std::filesystem::remove(disk_base + ".index.new", ec);
     }
+    const double ram_cap_gib = a.store_ram_gib_set
+                                   ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
+                                   : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
-    // a prefaulted cache is already committed, so it is already missing from MemAvailable
-    const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
+    const bool engram_s3fifo = std::getenv("DSGB10_ENGRAM_S3FIFO") && std::atoi(std::getenv("DSGB10_ENGRAM_S3FIFO")) != 0;
+    const size_t cache = (a.no_engram || engram_s3fifo) ? 0 : (size_t)a.engram_cache_mib << 20;
     const uint64_t mine[3] = {dfree, avail,
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
-    auto sys_for = [&](uint64_t m_bytes) {
-      uint64_t sm = UINT64_MAX;
-      for (const auto& r : all) {
-        const uint64_t d = r[0] > m_bytes ? r[0] - m_bytes : 0;
-        const uint64_t h = r[1] > m_bytes + cache ? r[1] - m_bytes - cache : 0;
-        sm = std::min(sm, std::min(d, h));
-      }
-      return sm;
-    };
-    uint64_t eff_margin = margin;
-    uint64_t sys_min = sys_for(eff_margin);
-    const uint64_t floor_margin = (uint64_t)(2.0 * gib);
-    const uint64_t want_pool = (uint64_t)(1.0 * gib);
-    if (sys_min < want_pool && eff_margin > floor_margin) {
-      const uint64_t deficit = want_pool - sys_min;
-      eff_margin -= std::min(deficit, eff_margin - floor_margin);
-      sys_min = sys_for(eff_margin);
-      if (a.rank == 0)
-        std::printf("session store: relaxed margin from %.1f to %.1f GiB to keep headroom for the session store\n",
-                    margin / gib, eff_margin / gib);
-    }
-    const uint64_t pool = std::min((uint64_t)(a.session_gib * gib), sys_min);
+    uint64_t pool = (uint64_t)(ram_cap_gib * gib);
+    for (const auto& r : all) pool = std::min(pool, r[2]);
     m.state_reserve(pool);
     if (a.rank == 0) {
-      std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
-                  "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
+      std::printf("session store: %.2f GiB on every rank (cap %.1f; free device / available host memory before "
+                  "it, ranks 0-3:", m.state_capacity() / gib, ram_cap_gib);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      if (a.engram_prefault)
-        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", eff_margin / gib,
-                    cache_total / gib);
-      else
-        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", eff_margin / gib, cache / gib);
-      if (m.state_capacity() == 0)
-        std::fprintf(stderr,
-                     "WARN: session store is 0.00 GiB — KV snapshots/reuse will be skipped "
-                     "(drop clean page cache on all 4 nodes before start, or pass --session-margin-gib 2)\n");
+      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
   }
   ring.barrier();
-  Watchdog wd(a.step_timeout_s, ring);
-  if (main_cpu >= 0) pin_self(main_cpu);
+  pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
 
+  Watchdog wd(a.step_timeout_s, ring);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");
@@ -888,7 +837,12 @@ int main(int argc, char** argv) {
     so.snap_every = a.snap_every;
     so.slice = a.slice;
     so.snap_thin = !a.snap_all;
-    so.budget = (size_t)(a.session_gib * 1073741824.0);
+    const double serve_cap_gib = a.store_ram_gib_set
+                                     ? (a.session_gib_set ? std::min(a.session_gib, a.store_ram_gib) : a.store_ram_gib)
+                                     : (a.session_gib_set ? a.session_gib : std::min(a.session_gib, a.store_ram_gib));
+    so.budget = (size_t)(serve_cap_gib * 1073741824.0);
+    so.min_avail_bytes = (size_t)(a.store_min_avail_gib * 1073741824.0);
+    so.max_hist_bytes = a.store_max_hist_mib << 20;
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
@@ -900,12 +854,6 @@ int main(int argc, char** argv) {
     so.spec_gate = a.spec_gate;
     so.profile_from_req = a.profile_from_req;
     std::copy(a.spec_row_ms, a.spec_row_ms + model::ops::kDrafts + 1, so.spec_row_ms);
-    so.web_port = a.web_port;
-    so.web_addr = a.web_addr;
-    so.web_dir = a.web_dir;
-    so.web_upstream = a.web_upstream;
-    so.web_key_file = a.web_key_file;
-    so.web_upstream_key_file = a.web_upstream_key_file;
     const int rc = serve(m, ring, wd, so);
     mem_report(a.rank, "stopped");
     return rc;
@@ -1025,7 +973,14 @@ int main(int argc, char** argv) {
       k.pos0 = q;
       k.rows = std::min(a.prefill_rows, p0 + n - q);
       k.next = std::min(a.prefill_rows, p0 + n - q - k.rows);
-      k.flags = (q + k.rows == p0 + n ? kPfSample : 0) | (ced_now && n >= 128 ? kPfCed : 0);
+      static const int ced_min_len = [] {
+        const char* ep = std::getenv("DSGB10_CED_PYRAMID");
+        const int rep = (ep && std::atoi(ep) != 0) ? 512 : 128;
+        const char* em = std::getenv("DSGB10_CED_MIN_SKIP");
+        const int ms = (em && em[0]) ? std::max(0, std::atoi(em)) : 0;
+        return std::max(rep, ms);
+      }();
+      k.flags = (q + k.rows == p0 + n ? kPfSample : 0) | (ced_now && n >= ced_min_len ? kPfCed : 0);
       k.sp.temperature = a.temp;
       k.sp.seed = a.seed;
       k.sp.n_top = model::ops::kTopLogprobs;

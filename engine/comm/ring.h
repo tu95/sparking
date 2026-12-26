@@ -40,10 +40,10 @@ enum Op : uint32_t { kOpAllExchange = 0, kOpReduceScatter = 1 };
 
 // The flags a rank waits on before reading a collective's contributions: both halves of each
 // neighbour's direct write (they may travel on different PCI domains) and the two relayed halves.
-enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0a, kWaitOpp0b, kWaitOpp1a, kWaitOpp1b, kNumWait };
+enum WaitFlag { kWaitPrevA, kWaitPrevB, kWaitNextA, kWaitNextB, kWaitOpp0, kWaitOpp1, kNumWait };
 
 // Buffer sets: collective s uses set s % kSlots.
-constexpr int kSlots = 4;
+constexpr int kSlots = 3;
 
 // What a kernel needs to take part in collectives. Plain data, passed by value.
 struct DevChannel {
@@ -64,14 +64,14 @@ struct Options {
   size_t cap = 1 << 20;                // max bytes of one rank's contribution (region: 4 * kSlots * cap)
   int port = 18620;                    // TCP bootstrap port on the ring-link addresses
   int bootstrap_timeout_s = 600;       // give up if a neighbour has not connected by then
-  // Pin the proxy thread to an isolated Cortex-X925 big core (19 by default on GB10, overridable via
-  // DSGB10_PROXY_CPU; 9: Engram worker, 15: main thread, 5-8,16-18: X925 worker pool). Inside the
-  // proxy thread startup, best-effort nice -20 and SCHED_FIFO (priority 50) are requested. -1: no pin.
-  int proxy_cpu = 19;
-  // After this long without traffic the proxy polls every idle_poll_us instead of spinning, so an
-  // idle engine does not burn a core; the first collective after that pays ~0.5 ms. 0 (or
-  // DSGB10_PROXY_SPIN=1 / DSGB10_PROXY_BACKOFF_MS=0): pure user-space spin (`yield`) with zero wakeup jitter.
-  int idle_backoff_ms = 1000;
+  // Pin the proxy thread. X925 cores 5-8 are for comm proxies (9: Engram worker, 15: the engine's
+  // main thread); a sleeping core takes up to 433 us to wake, so the proxy spins. -1: no pin.
+  int proxy_cpu = 5;
+  // After this long without traffic the proxy backs off progressively instead of spinning, so an
+  // idle engine does not burn a core: Tier 1 [backoff, 2s) polls every idle_poll_us (50 us),
+  // Tier 2 [2s, 10s) sleeps 250 us, Tier 3 (>= 10s) sleeps 1000 us (20x fewer wakeups).
+  // -1: read DSGB10_RING_IDLE_MS (default 250 ms). 0: always spin.
+  int idle_backoff_ms = -1;
   int idle_poll_us = 50;
   bool verbose = false;
   // Single-box diagnostics, no network: kLoopProxy - the proxy answers each post by setting the
@@ -105,26 +105,6 @@ struct Options {
   // Proxy-side statistics per (op, size class), printed to stderr every stats_s seconds while there is traffic
   // (diagnostics: every data chain is then signalled). -1: from the environment (DSGB10_COMM_STATS), 0 = off.
   int stats_s = -1;
-  // Cut-through relay + dual-domain balanced all-exchange: when a relayed segment A is at least this many bytes
-  // (and split across domains), split A into 4 pipelined slices so the neighbour relays slice 0 while slices 1..3
-  // are still in flight, and alternate all-exchange relay slices across both PCI domains (0.75n / 0.75n).
-  // -1: from DSGB10_RING_CUT (default 8192); 0 = off.
-  int cut_from = -1;
-  // Env-gated RDMA fast-path controls (-1: read env / DSGB10_RING_FAST umbrella, default 0 = off):
-  //   DSGB10_RING_RQP=0|1|2        dedicated relay QP per (peer, domain): 0=off, 1=both ax+rs, 2=ax-only (keeps rs on main qp)
-  //   DSGB10_RING_RO=0|1|2         PCIe Relaxed Ordering (1: local DMA read lkey RO; 2: local+remote data RO, strict flag MR)
-  //   DSGB10_RING_NSLICE=N         default cut-through relay slices for both ax & rs (default 4)
-  //   DSGB10_RING_NSLICE_AX=N      cut-through slices for op=ax (1=off, or 2|4|8|16|32; overrides NSLICE)
-  //   DSGB10_RING_NSLICE_RS=N      cut-through slices for op=rs (1=off, or 2..32; overrides NSLICE)
-  //   DSGB10_RING_RSLACK=1|2       relay completion slack (2 safe with kSlots=4, removes inter-op relay stall)
-  //   DSGB10_RING_PIPE=1           depth-2 in-flight pipelining in collectives.cu (allgather/reduce_scatter/alltoall)
-  //   DSGB10_RING_FAST=1|2         umbrella: 1=(RQP=1,RO=1,NSLICE=8,RSLACK=2,PIPE=1), 2=(RQP=1,RO=2,NSLICE=16,RSLACK=2,PIPE=1)
-  int rqp = -1;
-  int ro = -1;
-  int nslices = -1;
-  int nslices_ax = -1;
-  int nslices_rs = -1;
-  int rslack = -1;
 };
 
 // Proxy-side timeline of one collective, CLOCK_MONOTONIC_RAW ns on this box (0: not seen).
@@ -161,12 +141,25 @@ class Ring {
   void allgather_host(const void* mine, void* all, size_t n);  // all = 4 × n bytes, rank order
   // 2-hop pipelined broadcast from rank 0 over the bootstrap sockets (0 -> {1->2, 3}); zero extra copies.
   void bcast_host(void* data, size_t nbytes);
-  void bcast_host_send(const void* data, size_t nbytes);  // rank 0 const-buffer overload
+  void bcast_host_send(const void* data, size_t nbytes);       // rank 0 const-buffer overload
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Resolve effective proxy idle backoff in ms: explicit >= 0 wins; < 0 reads DSGB10_RING_IDLE_MS (default 250).
+int resolve_idle_backoff_ms(int opt_ms);
+
+// 3-tier progressive proxy idle sleep (us): 0 during active burst (< backoff_ns),
+// idle_poll_us in [backoff_ns, 2s), 250 us in [2s, 10s), 1000 us at >= 10s.
+// Returns 0 when backoff_ns == 0 (always spin).
+inline int ring_idle_sleep_us(uint64_t idle_ns, uint64_t backoff_ns, int idle_poll_us) {
+  if (backoff_ns == 0 || idle_ns < backoff_ns) return 0;
+  if (idle_ns >= 10000000000ull) return 1000;
+  if (idle_ns >= 2000000000ull) return 250;
+  return idle_poll_us > 0 ? idle_poll_us : 50;
+}
 
 int rank_from_hostname(const std::string& fleet_file = "");  // -1 if this box is not in the fleet
 

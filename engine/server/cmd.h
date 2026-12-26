@@ -21,7 +21,17 @@ void pin_self(int cpu);
 struct Watchdog {
   std::atomic<double> started{0};
   std::atomic<bool> stop{false};
+  std::atomic<const char*> stage{"idle"};
+  std::atomic<int> arg1{0}, arg2{0};
+  std::atomic<const model::Model*> mod{nullptr};
   std::thread th;
+  void arm(const char* stg, int a = 0, int b = 0, const model::Model* m = nullptr) {
+    stage.store(stg, std::memory_order_relaxed);
+    arg1.store(a, std::memory_order_relaxed);
+    arg2.store(b, std::memory_order_relaxed);
+    if (m) mod.store(m, std::memory_order_relaxed);
+    started.store(now_s(), std::memory_order_release);
+  }
   Watchdog(int timeout_s, comm::Ring& ring);
   ~Watchdog();
 };
@@ -41,6 +51,7 @@ enum : int32_t {
   kStSpill,        // state_spill(h)
   kStUnspill,      // state_unspill(h)
   kStKeep,         // state_keep(gen): a planned stop's kept sessions (gen = a | b << 32)
+  kStDropCache,    // state_disk_drop_cache(): POSIX_FADV_DONTNEED on the spill file on every rank
 };
 struct StateOp {
   int32_t op = 0, h = -1, a = 0, b = 0;
@@ -68,9 +79,12 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
-  kCmdBatchPrefill = 22,  // continuous batched wave prefill of c.n short cold prompts simultaneously
+  kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
+  kCmdMemCheck = 23,      // Wave 3C: all-rank MemAvailable headroom probe + spill page-cache drop
+  kCmdJumpForward = 24,   // Wave 5 Phase H: broadcast validated fe::kJumpForward span (tokens[0..n-1]) to all ranks
+  kCmdTokenMask = 25,     // Wave 5 Track N: broadcast 4040-word vocab grammar bitset (0x06) to all TP ranks
 };
-enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfPromptLp = 4 };  // kPfCed: CED chunk; kPfPromptLp: prompt logprobs
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position
@@ -102,16 +116,11 @@ struct Cmd {
   float spec_thresh = -1.f;  // verify d_j while survival[j - 1] >= this; < 0: lambda * dC (SpecRate)
   float spec_cost[3] = {19.4f, 3.6f, 3.3f};  // ms: a step of one row, each further row (dC), a draft pass
   int32_t spec_force = -1;   // kCmdRows: draft from this token, not the sampled one (teacher-forced checks)
-  int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                                             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
+  int32_t spec_probe[model::ops::kDrafts] = {-1, -1, -1, -1, -1, -1, -1};  // kCmdRows, EXPERIMENT: SpecCfg::probe
   // the gate (model::ops kGate*): kGateThresh uses spec_thresh / spec_cost, the others spec_row_ms, the
   // ms of a step verifying 0..5 drafts with its draft pass (measured at 1k of context, docs/engine.md)
   int32_t spec_gate = model::ops::kGateThresh;
-  float spec_row_ms[model::ops::kDrafts + 1] = {
-      21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f,
-      47.20f, 49.70f, 52.20f, 54.70f, 57.20f, 59.70f, 62.20f, 64.70f,
-      67.70f, 70.70f, 73.70f, 76.70f, 79.70f, 82.70f, 85.70f, 88.70f,
-      91.70f, 94.70f, 97.70f, 100.70f, 103.70f};
+  float spec_row_ms[model::ops::kDrafts + 1] = {21.10f, 25.38f, 29.26f, 32.76f, 35.61f, 38.70f, 41.70f, 44.70f};
   // kCmdDecode: the drafts' rate (SpecRate) to start from: a request decoded in slices goes on with the
   // last slice's (DecodeEnd::spec_tok, spec_ms)
   double spec_tok = 1, spec_ms = 0;
@@ -122,10 +131,22 @@ struct Cmd {
   // being the prompt's; hist_hash: copy_hist_hash of the pos0 tokens below them (a rank that holds others dies)
   int32_t delta = 0;
   uint64_t hist_hash = 0;
+  // Wave 5 Phase H (DSGB10_ECOSPEC=1): free shadow slot for isolated solo sibling verification (-1 = off)
+  int32_t eco_shadow_slot = -1;
+  // kPfPromptLp: total prompt token count (so chunk rows with gpos + 1 < total_prompt score their next token)
+  int32_t total_prompt = 0;
 };
 
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
 void set_prediction(int slot, const int32_t* t, int n);
+
+// Wave 5 Phase H: per-slot hot jump-forward forced-span draft queue (fe::kJumpForward = 0x05).
+bool push_jump_forward(int slot, const int32_t* t, int n, int32_t anchor_pos = -1, uint32_t flags = 1u);
+void clear_jump_forward(int slot);
+bool has_jump_forward(int slot, int32_t cur_pos = -1);
+int jump_forward_size(int slot);
+int peek_jump_forward(int slot, int32_t* out, int max_draft, int32_t cur_pos = -1);
+bool consume_jump_forward(int slot, int32_t emitted_tok, int32_t new_pos = -1);
 
 Cmd bcast(comm::Ring& ring, const Cmd& mine);
 // c's state operations, on every rank before c's own work, with the sessions c uses pinned in the
@@ -133,11 +154,13 @@ Cmd bcast(comm::Ring& ring, const Cmd& mine);
 void apply_ops(model::Model& m, const Cmd& c);
 // rank 0's payload of nbytes, to every rank (in pieces of 64 KiB, the bootstrap sockets' limit)
 void bcast_payload(comm::Ring& ring, void* data, size_t nbytes, int rank);
+// Rank-0 zero-copy send overload (const-correct; avoids cloning large prompt/image buffers).
+void bcast_payload_send(comm::Ring& ring, const void* data, size_t nbytes);
 model::Ctl to_ctl(const Cmd& c);
 
 // A prefill chunk on this rank (every rank alike): positions [pos0, pos0 + rows) of the tokens set
 // before; with kPfSample the last row is sampled (the step's number), else ~0.
-uint64_t run_prefill(model::Model& m, const Cmd& c);
+uint64_t run_prefill(model::Model& m, const Cmd& c, comm::Ring* ring = nullptr, std::vector<float>* prompt_lp = nullptr);
 // kCmdRows on this rank: the step's number (wait() for it); the snapshots are queued behind it.
 uint64_t run_rows(model::Model& m, const Cmd& c);
 
@@ -159,9 +182,9 @@ struct DecodeEnd {
   uint32_t why = kEndStop;
   int written = 0;     // positions [fed, written) past them were written too (the queued step, rejected
                        // drafts; the draft module's windows hold its block keys up to 5 past the anchor)
-  // DSpark (+ Consensus PLD): verify steps, drafts verified and accepted, and steps verifying 0..15 drafts
+  // DSpark: verify steps, the drafts they verified and accepted, and how many verified 0..5
   int vsteps = 0, verified = 0, accepted = 0;
-  int rows_hist[model::kDecodeRows] = {};
+  int rows_hist[model::ops::kDrafts + 1] = {};
   double gpu_ms[model::kMaxRows + 1] = {};  // spec steps' GPU time (rows, draft pass) by rows, summed
   int gpu_n[model::kMaxRows + 1] = {};
   // the verify-length gate: the threshold each spec step was given (lambda * dC, or --spec-thresh)
@@ -170,9 +193,8 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
-  bool pe_snapped = false;  // true if prompt-end window snapshot (BatchEntry::pe_snap) was taken on pf_last
-  int next_pos0 = 0, next_rows = 0;  // hot continuation drafts from final paused step
-  int32_t next_tok[model::ops::kPfChunkTok] = {};
+  int eco_steps = 0, eco_rescues = 0;               // Wave 5 Phase H: live EcoSpec sibling steps and rescues
+  int jf_steps = 0, jf_drafts = 0, jf_acc = 0;      // Wave 5 Phase H: Jump-Forward verify steps, injected & accepted drafts
   void gate(float t) {
     gate_min = gate_n ? std::min(gate_min, t) : t, gate_max = gate_n ? std::max(gate_max, t) : t;
     gate_sum += t, ++gate_n;
@@ -210,14 +232,16 @@ struct BatchEntry {
   int32_t stop[kMaxStop] = {};
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
-  int32_t pf_end = 0;   // > pos0: teacher-forced prefill positions [pos0, pf_end) inside spec_batch_loop before decode
-  int32_t pe_snap = 0;  // > 0: take prompt-end window snapshot at pe_snap once pf_end is reached
-  int32_t init_rows = 0;  // > 1: hot speculative continuation rows [0..init_rows-1] verified on Step 0 (kSpecGiven)
-  int32_t init_tok[model::ops::kPfChunkTok] = {};
 };
-constexpr uint32_t kCtlPause = 1u << 31;
-enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
-constexpr uint32_t kDecVerifyFirst = 1u << 8;  // kCmdDecode: sp.ss[0] already primed by preceding kCmdRows
+constexpr uint64_t kCtlPauseHi = 1ull << 63;
+inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi | o.ctl2 | o.ctl3) != 0; }
+inline bool ctl_slot(const model::SampleOut& o, int slot) {
+  if (slot < 0 || slot >= 255) return false;
+  const uint64_t w = slot < 64 ? o.ctl : slot < 128 ? o.ctl_hi : slot < 192 ? o.ctl2 : o.ctl3;
+  return (w & (1ull << (slot & 63))) != 0;
+}
+inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl3 & kCtlPauseHi) != 0; }
+enum : uint32_t { kBatchSolo = 1, kCmdLoop = 1u << 16 };  // kCmdBatch / kCmdLoop flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
   int fed = 0;      // positions pos0 .. pos0 + fed - 1 hold the KV of tok_0 .. tok_{fed-1} now
@@ -237,6 +261,8 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                                  const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on,
                                  model::Sink* sink = nullptr);
+void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
+                          const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on);
 // kCmdBatchTf's payloads after bcast: the entries (c.n of them), then every entry's e[k].max_new tokens in entry
 // order; rank 0 sends them, the others receive them.
 void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::vector<std::vector<int32_t>>& tokens,
@@ -265,27 +291,20 @@ struct SpecBatchStats {
 // the speculative loop (any bit: kEndCancel), and after `solo` steps without a copy the entry ends with kEndSwitch;
 // ext: its copy state, kept by the caller.
 struct CopySrc;
-// Early verified token streaming callback (DSGB10_VERIFIED_PUBLISH=2): returns true if tokens [row0, row0+count) were sent.
-using OnBatchEarly = std::function<bool(uint64_t step_id, int k, const model::SampleOut& o, int row0, int count)>;
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st = nullptr, CopySrc* ext = nullptr,
-                                       int solo = 0, const OnBatchEarly& on_early = nullptr);
+                                       int solo = 0);
 
 // Host timeline of the last decode loop (diagnostics): per step, when its sample arrived, when the
 // next step's Engram lookups were submitted, and when the step after was launched.
 extern std::vector<double> g_t_wait, g_t_late, g_t_launch;
 
-struct BatchPrefillEntry {
-  int32_t slot = 0;
-  int32_t handle = -1;
-  int32_t pos0 = 0;     // 0: cold prompt; > 0: warm exact continuation from restart point q
-  int32_t n = 0;        // prompt end position (rows prefilled: n - pos0)
-  int32_t snap_every = 0;
-  int32_t pe_snap = 0;  // > 0: take prompt-end window snapshot at pe_snap once final row runs
-  model::Sampling sp{};
-};
-void run_batch_prefill(model::Model& m, const Cmd& c, const std::vector<BatchPrefillEntry>& e, Watchdog& wd,
-                       const OnBatch& on_first);
+// Host /proc/meminfo MemAvailable in bytes (0 on read failure).
+uint64_t host_mem_available();
+// Collective reply to kCmdMemCheck: if force_drop or MemAvailable < threshold_bytes, drops spill
+// page cache and trims glibc heap, then allgathers every rank's MemAvailable into out_avail[4].
+void cluster_mem_reply(model::Model& m, comm::Ring& ring, uint64_t threshold_bytes, bool force_drop,
+                       uint64_t out_avail[4]);
 
 // Ranks 1-3: run rank 0's commands until kCmdStop.
 void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank);

@@ -6,10 +6,30 @@ Pure C++20 / CUDA 13.5 (`sm_121a`) native inference engine, Rust HTTP/SSE tokeni
 
 ---
 
-## Unreleased
+## v0.4.0 (2026-12-26) — Zero-Loss `sm_121a` PTX Roofline Engine (W73/WS128/FP8H/BF16X) · Highest-Security C++20 Hardening · Persistent Backend Token Totals · Mobile & 4-Node Visualized `:8000` Console
 
-- The benchmark panel and README now show four decode workloads at the same settings. The panel no longer offers a thinking level. Chat and API support are unchanged.
-- The console and monitor follow browser language preferences until you select a language. Both pages remember that choice.
+Major performance, security, and usability release on 4× NVIDIA DGX Spark (`GB10`, `sm_121a`, switchless 200G ConnectX-7 ring), keeping **100% strict zero-loss target execution** (`ENABLE_OEA=0`, `CED_MIN_SKIP=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`).
+
+### Highlights
+- **Zero-Loss `sm_121a` PTX Kernels & Networking**:
+  - Native W73 in-place `16U4_ALIGN16B` MoE packing (`0` extra VRAM) + pipelined W73 decode kernels (`k_moe_up/down/r16/rg`).
+  - Branchless PTX `FP8H-P2144` split-plane entropy codec (`k_fp8h_1xwk<4/8>` always-`DBUF`, `STACK:0 LOCAL:0`, 90 matrices `915.0→779.8 MiB`, `cert.h8` `157.8→133.1 MiB`, `0` bit errors, up to `314 eff GB/s`) + lossless `BF16X` router gate (`40` matrices `150.0→115.9 MiB`, `0` bit errors, `280.5 eff GB/s`).
+  - `WS128` TMA prefill (`DSGB10_PF_FP8_WS128=1`, `DSGB10_PF_FP8_AG_OVERLAP=2`), `1214` confidence MLP (`tools/stack4/cfmlp_1214_w58_b15.bin`), S3-FIFO Engram prefetch, dynamic RoCEv2 GID auto-probe, and PCIe Relaxed-Ordering RDMA MR (`DSGB10_RING_RO=2`).
+- **Highest-Tier C++20 Security & Memory Hardening (`dsgb10_webui`, `engine/`, `dsfront`, `vision_encoder.py`)**:
+  - OpenSSF highest-tier C++20 compile/link hardening (`-Wall -Wextra -Wpedantic -Wformat=2 -Wformat-security -Wshadow -Wconversion -Wsign-conversion -Wnull-dereference -Wundef -Wimplicit-fallthrough -Wcast-qual -Wwrite-strings -Werror`, `-fstack-protector-strong`, `-fstack-clash-protection`, `-ftrivial-auto-var-init=zero`, `-fno-delete-null-pointer-checks`, `-fno-strict-overflow`, `-mbranch-protection=standard` PAC+BTI, `-D_GLIBCXX_ASSERTIONS`, `-D_FORTIFY_SOURCE=3`, PIE, Full RELRO, NX). GCC `-fanalyzer` 0 defects; macOS & Linux ARM64 Release + ASan/UBSan/LSan `480/480` (`0` leaks).
+  - Eliminated detached proxy worker UAF, concurrent `stop()` double-`join` hang (`SIGTERM` shutdown `90 s → 43 ms`), SSE client-disconnect deadlock, and non-SSE `>8 MiB` response deadlock; added `256 MiB` aggregate proxy body cap, OS CSPRNG, `O_NOFOLLOW` bounded file reads, and async-signal-safe self-pipe shutdown.
+  - Hardened Rust `dsfront` (`57/57` tests, includes PR #1 isolated-number tokenizer fast path, `256 MiB` session table cap, `spawn_blocking` heavy tokenization, checked arithmetic) and Python `vision_encoder.py` (Slowloris wall-clock deadline, CRLF/NUL validation, zero-copy chunked sends).
+- **Atomic Backend Cumulative Token Persistence (`telemetry-totals.json`)**:
+  - Automatically persists cumulative requests, prompt/written/decoded/reused tokens, latency, and pricing in `0600` atomic JSON (`--totals-file` / `DSGB10_TOTALS_FILE`, defaulting to `<upstream-key-dir>/telemetry-totals.json`) with `rank_log_inode`/`rank_log_offset` anti-double-counting across restarts.
+- **Mobile-Fixed & 4-Node Visualized `:8000` Console**:
+  - Single-root mobile scrolling, zero horizontal overflow across `375px` / `390px` viewports, `16px` non-zooming inputs, and scroll-stable inline Request Inspector while keeping the one-screen `1440×860` desktop layout untouched.
+  - Upgraded 4-node GPU cluster cards (both Overview hero and Hardware tab) with Rank 0–3 color-coded accent bars/badges, thermal-coded temperature pills, high-contrast load/power/VRAM telemetry, and bottom fill bars.
+  - Follows browser language preferences (`navigator.languages`) until manually switched; thinking toggle removed from benchmark controls.
+
+### v0.4.0 benchmark summary (`16×1M`, `ENABLE_OEA=0`, `CED_MIN_SKIP=0`)
+- **Peak 16× Decode (`256 tok, T=0`)**: Counting **`1,441.7 tok/s`** (`+14.1%` vs v0.2.1), JSON **`922.1 tok/s`**, Python **`527.6 tok/s`** (`+14.3%`), Prose **`384.1 tok/s`**.
+- **Cold Prefill (`cached=0`)**: `4K 12,846.7` · `8K 15,952.3` · `16K 17,779.8` · `32K 19,043.6` · `64K 19,522.5` · **`128K 19,546.0 tok/s (6.706 s)`** · `256K 19,259.4 (13.61 s)` · `512K 18,724.9 (28.00 s)` · **`960K (983,051 tok) 17,842.3 tok/s (55.10 s)`**.
+- **Four-Turn Coding Agents (`/v1/messages`, `auto`)**: `1× 95.9 tok/s (178.1 ms warm P50)` · `8× 148.2 tok/s (535.5 ms warm P50)` · `16× 156.8 tok/s (761.5 ms warm P50, 6,233.5 tok/s combined P+D, 100% tool-wait hidden)`.
 
 ## v0.2.1 (2026-12-20) — Claude Code & Multi-Agent Dynamic Mixed `P+D` Saturation · Honest `:8000` Benchmark Statistics · Zero-Penalty Hot Draft Continuation (`given_verify_mask`) · `[0..16K]` Permanent Subagent Prefix Snapshots · 1-Pass `wide16_512` `ced_replay` (`72 ms`) · Zero-Restart Live-Tunable P/D Policy
 

@@ -255,13 +255,20 @@ impl SessionTable {
     fn load_file(&mut self, path: &Path, tok: &Tokenizer, max_age_s: u64) -> Result<usize, String> {
         private_dir(path.parent().unwrap_or(Path::new(".")))?;
         let me = std::fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-        let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let m = file.metadata().map_err(|e| e.to_string())?;
+        const MAX_SESSION_FILE_BYTES: u64 = 256 << 20;
         if !m.is_file() || m.uid() != me || m.mode() & 0o777 != 0o600 {
             return Err(format!("{} is not a file of ours of mode 0600", path.display()));
         }
+        if m.len() > MAX_SESSION_FILE_BYTES {
+            return Err(format!("{} exceeds 256 MiB session table limit", path.display()));
+        }
         let mut f = Vec::new();
-        file.read_to_end(&mut f).map_err(|e| e.to_string())?;
+        file.take(MAX_SESSION_FILE_BYTES + 1).read_to_end(&mut f).map_err(|e| e.to_string())?;
+        if f.len() as u64 > MAX_SESSION_FILE_BYTES {
+            return Err(format!("{} exceeds 256 MiB session table limit", path.display()));
+        }
         if f.len() < 56 || &f[..8] != TABLE_MAGIC {
             return Err("not a saved table".into());
         }

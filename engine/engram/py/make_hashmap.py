@@ -67,7 +67,7 @@ def main():
     # a low-entropy stream: a few tokens repeated, special tokens 0..2 included
     cases.append((rng.choice(np.array([0, 1, 2, 3, 100, 5000, 128000]), 500).astype(np.int64), None))
     # real text
-    for path in ("/work/ref/inference/engram.py", "/work/README.md"):
+    for path in ("/work/ref/inference/engram.py", "/work/DESIGN.md"):
         ids = tok.encode(open(path).read(), add_special_tokens=False)
         cases.append((np.array(ids[:6000], dtype=np.int64), None))
     # a masked (DEAD) span in the middle, as image spans are

@@ -318,10 +318,11 @@ def render_claude_pd(cfg, out):
         for x0 in (left, right):
             center(d, bottom + 11 * k, label, fit(label, group - 3 * k, 12, True), WHITE, (x0 + mid) * 2)
 
+    ver = cfg.get("version", "v0.4.0")
     for x, color, label in (
         (80, baseline, tr("Turn 1", "首轮")),
         (264, GOLD, tr("Turns 2–4", "第 2 至 4 轮")),
-        (516, EMERALD, tr("v0.2.1 Auto  ·  Generation only", "v0.2.1 自动调度  ·  仅计生成 token")),
+        (516, EMERALD, tr(f"{ver} Auto  ·  Generation only", f"{ver} 自动调度  ·  仅计生成 token")),
     ):
         d.rectangle([x * k, 438 * k, (x + 12) * k, 450 * k], fill=color)
         d.text(((x + 19) * k, 436 * k), label, font=fm(12, False, k, label), fill=LIGHT)

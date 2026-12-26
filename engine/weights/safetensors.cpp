@@ -192,19 +192,7 @@ Checkpoint Checkpoint::open(const std::string& dir) {
   std::sort(ck.shards.begin(), ck.shards.end());
   if (ck.shards.empty()) die("no .safetensors files in %s", dir.c_str());
 
-  // When model.safetensors.index.json is present, honor its weight_map so an overlay shard
-  // (e.g. abliterated wo_b) cleanly overrides base shard tensors without duplicate-key aborts.
-  std::unordered_map<std::string, std::string> idx_map;
-  std::string idx_path = dir + "/model.safetensors.index.json";
-  if (::access(idx_path.c_str(), R_OK) == 0) {
-    Json idx = Json::parse(read_text(idx_path));
-    const Json* wm = idx.get("weight_map");
-    if (!wm) die("%s has no weight_map", idx_path.c_str());
-    for (auto& [k, v] : wm->obj) idx_map.emplace(k, v.s);
-  }
-
   for (int si = 0; si < (int)ck.shards.size(); si++) {
-    std::string shard_base = ck.shards[si].substr(ck.shards[si].rfind('/') + 1);
     int fd = open_or_die(ck.shards[si], O_RDONLY);
     uint64_t fsz = file_size_of(fd);
     uint64_t hlen = 0;
@@ -219,10 +207,6 @@ Checkpoint Checkpoint::open(const std::string& dir) {
     uint64_t base = 8 + hlen;
     for (auto& [name, v] : h.obj) {
       if (name == "__metadata__") continue;
-      if (!idx_map.empty()) {
-        auto it = idx_map.find(name);
-        if (it == idx_map.end() || it->second != shard_base) continue;
-      }
       const Json* dt = v.get("dtype");
       const Json* sh = v.get("shape");
       const Json* off = v.get("data_offsets");
@@ -240,11 +224,17 @@ Checkpoint Checkpoint::open(const std::string& dir) {
       t.bytes = (uint64_t)(off->arr[1].i - off->arr[0].i);
       if (t.bytes != n * st_dtype_bytes(t.dtype)) die("%s: size mismatch for %s", ck.shards[si].c_str(), name.c_str());
       if (t.offset + t.bytes > fsz) die("%s: %s runs past the end of the file", ck.shards[si].c_str(), name.c_str());
-      if (!ck.tensors.emplace(name, std::move(t)).second) die("tensor %s appears twice", name.c_str());
+      {
+      auto found = ck.tensors.find(name);
+      if (found == ck.tensors.end()) ck.tensors.emplace(name, std::move(t));
+      else if (ck.shards[si].find("wo_b_l10_35") != std::string::npos) found->second = std::move(t);
+      else die("tensor %s appears twice", name.c_str());
+    }
     }
   }
 
   // the index, when present, must name exactly the tensors found and put each in its shard
+  std::string idx_path = dir + "/model.safetensors.index.json";
   if (::access(idx_path.c_str(), R_OK) == 0) {
     Json idx = Json::parse(read_text(idx_path));
     const Json* wm = idx.get("weight_map");

@@ -30,8 +30,10 @@
     if (!ok) {
       const ta = document.createElement("textarea");
       ta.value = val;
-      ta.style.cssText = "position:fixed;top:-9999px;opacity:0";
+      ta.readOnly = true;
+      ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
       document.body.appendChild(ta);
+      try { ta.focus({ preventScroll: true }); } catch (_) {}
       ta.select();
       try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
       ta.remove();
@@ -61,21 +63,25 @@
     rotateTimer: null,
     msg: "",
     msgKind: "",
-    pdSupported: false,
-    pdEditable: false,
-    pdMode: "decode",
+    pdSupported: true,
+    pdEditable: true,
+    pdMode: "auto",
     pdPiggyMax: 48,
     pdMinSteps: 3,
     pdMaxPauseMs: 260,
     pdBurstSteps: 4,
     pdMsg: "",
     pdMsgKind: "",
+    pdPopOpen: false,
     openTabFn: null,
     paneEl: null,
 
     // Inline Request Inspector (#p-mon)
     monEl: null,
     monTimer: null,
+    monInFlight: false,
+    monAbort: null,
+    monLastHtml: "",
     monRecords: [],
     monSelId: null,
     monDetail: null,
@@ -118,40 +124,89 @@
     return t("pd.modePrefill");
   }
 
+  function pdIcon(m) {
+    if (m === "auto") return "⚖️";
+    if (m === "decode") return "🚀";
+    if (m === "custom") return "🎛️";
+    return "⚡";
+  }
+
+  function pdShortLabel(m) {
+    if (m === "auto") return t("pd.shortAuto");
+    if (m === "decode") return t("pd.shortDecode");
+    if (m === "custom") return t("pd.shortCustom");
+    return t("pd.shortPrefill");
+  }
+
   function renderStrip() {
-    const el = document.getElementById("api-strip");
-    if (!el) return;
-    const origin = baseOrigin();
-    const v1 = `${origin}/v1`;
-    const kDisp = maskedKey(st.apiKey);
-    el.innerHTML =
-      `<div class="as-item">` +
-        `<span class="as-bolt" aria-hidden="true">⚡</span>` +
-        `<span class="as-lbl">${esc(t("api.endpoint"))}</span>` +
-        `<code class="as-val" id="as-v1">${esc(v1)}</code>` +
-        `<button type="button" class="as-btn" data-act="copy-v1">${esc(t("api.copy"))}</button>` +
-      `</div>` +
-      `<span class="as-sep" aria-hidden="true">·</span>` +
-      `<div class="as-item">` +
-        `<span class="as-lbl">${esc(t("api.anthropicEndpoint"))}</span>` +
-        `<code class="as-val">${esc(origin)}</code>` +
-        `<button type="button" class="as-btn" data-act="copy-origin">${esc(t("api.copy"))}</button>` +
-      `</div>` +
-      `<span class="as-sep" aria-hidden="true">·</span>` +
-      `<div class="as-item">` +
-        `<span class="as-lbl">${esc(t("api.password"))}</span>` +
-        `<code class="as-val as-key${st.reveal ? " rev" : ""}">${esc(kDisp)}</code>` +
-        (st.apiKey ? `<button type="button" class="as-btn" data-act="toggle-key">${esc(st.reveal ? t("api.hide") : t("api.show"))}</button>` : "") +
-        (st.apiKey ? `<button type="button" class="as-btn" data-act="copy-key">${esc(t("api.copy"))}</button>` : "") +
-        `<button type="button" class="as-btn accent" data-act="open-api">${esc(t("api.manage"))}</button>` +
-      `</div>` +
-      (st.pdSupported ? (
-        `<span class="as-sep" aria-hidden="true">·</span>` +
-        `<div class="as-item">` +
-          `<span class="as-lbl">${esc(t("pd.stripLabel"))}</span>` +
-          `<button type="button" class="as-btn accent" data-act="open-api">${esc(pdBadgeLabel(st.pdMode))}</button>` +
-        `</div>`
-      ) : "");
+    const legacy = document.getElementById("api-strip");
+    if (legacy) {
+      legacy.hidden = true;
+      legacy.innerHTML = "";
+    }
+    const wrap = document.getElementById("top-pd");
+    if (!wrap) return;
+    wrap.hidden = !st.pdSupported;
+    if (!st.pdSupported) {
+      wrap.removeAttribute("data-open");
+      wrap.innerHTML = "";
+      return;
+    }
+    if (st.pdPopOpen) wrap.setAttribute("data-open", "");
+    else wrap.removeAttribute("data-open");
+
+    const piggyVal = wrap.querySelector("#pd-pop-piggy") ? wrap.querySelector("#pd-pop-piggy").value : st.pdPiggyMax;
+    const minVal = wrap.querySelector("#pd-pop-min") ? wrap.querySelector("#pd-pop-min").value : st.pdMinSteps;
+    const pauseVal = wrap.querySelector("#pd-pop-pause") ? wrap.querySelector("#pd-pop-pause").value : st.pdMaxPauseMs;
+    const burstVal = wrap.querySelector("#pd-pop-burst") ? wrap.querySelector("#pd-pop-burst").value : st.pdBurstSteps;
+
+    const modes = ["decode", "auto", "prefill", "custom"];
+    wrap.innerHTML =
+      `<button type="button" class="pd-trig" data-pd-toggle aria-haspopup="true" aria-expanded="${st.pdPopOpen}" title="${esc(pdBadgeLabel(st.pdMode))}">` +
+        `<span class="pd-trig-k">${esc(t("pd.stripLabel"))}</span>` +
+        `<b class="pd-trig-v">${pdIcon(st.pdMode)} ${esc(pdShortLabel(st.pdMode))}</b>` +
+      `</button>` +
+      `<div class="pd-pop" role="dialog" aria-label="${esc(t("pd.stripLabel"))}">` +
+        `<div class="pd-pop-hd"><span>${esc(t("pd.stripLabel"))}</span><small>${esc(t("pd.modeLabel"))}</small></div>` +
+        `<div class="pd-opts" role="radiogroup">` +
+          modes.map(m =>
+            `<button type="button" class="pd-opt${st.pdMode === m ? " on" : ""}" role="radio" aria-checked="${st.pdMode === m}" data-pdmode-pick="${m}"${st.pdEditable ? "" : " disabled"}>` +
+              `<span class="pd-opt-t">${esc(pdBadgeLabel(m))}</span>` +
+              `<i class="pd-chk" aria-hidden="true">${st.pdMode === m ? "✓" : ""}</i>` +
+            `</button>`
+          ).join("") +
+        `</div>` +
+        (st.pdMode === "custom" ? (
+          `<form class="pd-pop-form" id="pd-pop-form">` +
+            `<div class="pd-pop-grid">` +
+              `<label class="pd-pf"><span title="${esc(t("pd.piggyMax"))}">${esc(t("pd.piggyMax"))}</span><input id="pd-pop-piggy" type="number" min="0" max="512" value="${esc(piggyVal)}"${st.pdEditable ? "" : " disabled"}></label>` +
+              `<label class="pd-pf"><span title="${esc(t("pd.minSteps"))}">${esc(t("pd.minSteps"))}</span><input id="pd-pop-min" type="number" min="1" max="16" value="${esc(minVal)}"${st.pdEditable ? "" : " disabled"}></label>` +
+              `<label class="pd-pf"><span title="${esc(t("pd.maxPauseMs"))}">${esc(t("pd.maxPauseMs"))}</span><input id="pd-pop-pause" type="number" min="0" max="5000" value="${esc(pauseVal)}"${st.pdEditable ? "" : " disabled"}></label>` +
+              `<label class="pd-pf"><span title="${esc(t("pd.burstSteps"))}">${esc(t("pd.burstSteps"))}</span><input id="pd-pop-burst" type="number" min="1" max="16" value="${esc(burstVal)}"${st.pdEditable ? "" : " disabled"}></label>` +
+            `</div>` +
+            (st.pdEditable ? `<button type="submit" class="as-btn accent pd-pop-save">${esc(t("pd.apply"))}</button>` : "") +
+          `</form>`
+        ) : "") +
+        (st.pdMsg ? `<div class="ah-msg ${esc(st.pdMsgKind)}">${esc(st.pdMsg)}</div>` : "") +
+      `</div>`;
+
+    const popForm = wrap.querySelector("#pd-pop-form");
+    if (popForm) {
+      popForm.onsubmit = async e => {
+        e.preventDefault();
+        const piggy = parseInt(wrap.querySelector("#pd-pop-piggy")?.value ?? "64", 10);
+        const minS = parseInt(wrap.querySelector("#pd-pop-min")?.value ?? "1", 10);
+        const pauseMs = parseInt(wrap.querySelector("#pd-pop-pause")?.value ?? "650", 10);
+        const burstS = parseInt(wrap.querySelector("#pd-pop-burst")?.value ?? "2", 10);
+        await updatePdPolicy({
+          mode: "custom",
+          piggy_max: Number.isFinite(piggy) ? piggy : 64,
+          min_steps: Number.isFinite(minS) ? minS : 1,
+          max_pause_ms: Number.isFinite(pauseMs) ? pauseMs : 650,
+          burst_steps: Number.isFinite(burstS) ? burstS : 2,
+        });
+      };
+    }
   }
 
   function renderPane() {
@@ -191,7 +246,7 @@
           (st.editable ? (
             `<form class="ah-edit" id="ak-form">` +
               `<input id="ak-input" type="text" spellcheck="false" autocomplete="off" placeholder="${esc(t("api.customPlaceholder"))}" value="${esc(savedVal)}">` +
-              `<button type="submit" class="bn-run ah-save">${esc(t("api.save"))}</button>` +
+              `<button type="submit" class="as-btn accent ah-save">${esc(t("api.save"))}</button>` +
               `<button type="button" class="as-btn warn${st.rotateArmed ? " armed" : ""}" data-act="rotate-key">${esc(st.rotateArmed ? t("api.rotateConfirm") : t("api.rotate"))}</button>` +
             `</form>`
           ) : "") +
@@ -202,37 +257,42 @@
             `</div>` +
           `</div>` +
         `</div>` +
-        `<div class="ah-card">` +
-          `<div class="ah-head-row"><h3>${esc(t("api.snippetsTitle"))}</h3>` +
-            `<button type="button" class="as-btn accent" data-act="copy-snippet">${esc(t("api.copy"))}</button>` +
-          `</div>` +
-          `<div class="ah-stabs" role="tablist">` +
-            [["claude", "Claude Code"], ["codex", "Codex CLI"], ["cursor", "Cursor / OpenClaw"], ["curl", "cURL"]].map(([id, lbl]) =>
-              `<button type="button" class="ah-stab${st.agentTab === id ? " on" : ""}" data-agent="${id}">${esc(lbl)}</button>`
-            ).join("") +
-          `</div>` +
-          `<pre class="ah-code"><code>${esc(snippet)}</code></pre>` +
-        `</div>` +
-        (st.pdSupported ? (
-          `<div class="ah-card pd-card">` +
-            `<div class="ah-head"><h3>${esc(t("pd.title"))}</h3><p>${esc(t("pd.sub"))}</p></div>` +
-            `<div class="ah-stabs" role="group">` +
-              [["decode", t("pd.modeDecode")], ["auto", t("pd.modeAuto")], ["prefill", t("pd.modePrefill")], ["custom", t("pd.modeCustom")]].map(([m, lbl]) =>
-                `<button type="button" class="ah-stab${st.pdMode === m ? " on" : ""}" data-pdmode="${m}"${st.pdEditable ? "" : " disabled"}>${esc(lbl)}</button>`
+        `<div class="ah-col">` +
+          `<div class="ah-card">` +
+            `<div class="ah-head-row"><h3>${esc(t("api.snippetsTitle"))}</h3>` +
+              `<button type="button" class="as-btn accent" data-act="copy-snippet">${esc(t("api.copy"))}</button>` +
+            `</div>` +
+            `<div class="ah-stabs" role="tablist">` +
+              [["claude", "Claude Code"], ["codex", "Codex CLI"], ["cursor", "Cursor / OpenClaw"], ["curl", "cURL"]].map(([id, lbl]) =>
+                `<button type="button" class="ah-stab${st.agentTab === id ? " on" : ""}" data-agent="${id}">${esc(lbl)}</button>`
               ).join("") +
             `</div>` +
-            `<form class="ah-edit" id="pd-form">` +
-              `<div class="pd-grid" style="flex:1 1 100%">` +
-                `<div class="pd-fld"><label for="pd-piggy">${esc(t("pd.piggyMax"))}</label><input id="pd-piggy" type="number" min="0" max="512" value="${esc(st.pdPiggyMax)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
-                `<div class="pd-fld"><label for="pd-min">${esc(t("pd.minSteps"))}</label><input id="pd-min" type="number" min="1" max="16" value="${esc(st.pdMinSteps)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
-                `<div class="pd-fld"><label for="pd-pause">${esc(t("pd.maxPauseMs"))}</label><input id="pd-pause" type="number" min="0" max="5000" value="${esc(st.pdMaxPauseMs)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
-                `<div class="pd-fld"><label for="pd-burst">${esc(t("pd.burstSteps"))}</label><input id="pd-burst" type="number" min="1" max="16" value="${esc(st.pdBurstSteps)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
-              `</div>` +
-              (st.pdEditable && st.pdMode === "custom" ? `<button type="submit" class="bn-run ah-save">${esc(t("pd.apply"))}</button>` : "") +
-            `</form>` +
-            (st.pdMsg ? `<div class="ah-msg ${esc(st.pdMsgKind)}">${esc(st.pdMsg)}</div>` : "") +
-          `</div>`
-        ) : "") +
+            `<pre class="ah-code"><code>${esc(snippet)}</code></pre>` +
+          `</div>` +
+          (st.pdSupported ? (
+            `<div class="ah-card pd-card">` +
+              `<div class="ah-head"><h3>${esc(t("pd.title"))}</h3><p>${esc(t("pd.sub"))}</p></div>` +
+              `<label class="pd-mode-pick"><span>${esc(t("pd.modeLabel"))}</span>` +
+                `<select id="pd-mode-select" class="pd-select" data-pdmode-select${st.pdEditable ? "" : " disabled"} title="${esc(pdBadgeLabel(st.pdMode))}">` +
+                  [["decode", "pd.shortDecode"], ["auto", "pd.shortAuto"], ["prefill", "pd.shortPrefill"], ["custom", "pd.shortCustom"]].map(([m, key]) =>
+                    `<option value="${m}"${st.pdMode === m ? " selected" : ""}>${esc(t(key))}</option>`
+                  ).join("") +
+                `</select>` +
+                `<small>${esc(pdBadgeLabel(st.pdMode))}</small>` +
+              `</label>` +
+              `<form class="ah-edit" id="pd-form">` +
+                `<div class="pd-grid" style="flex:1 1 100%">` +
+                  `<div class="pd-fld"><label for="pd-piggy" title="${esc(t("pd.piggyMax"))}">${esc(t("pd.piggyMax"))}</label><input id="pd-piggy" type="number" min="0" max="512" value="${esc(st.pdPiggyMax)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
+                  `<div class="pd-fld"><label for="pd-min" title="${esc(t("pd.minSteps"))}">${esc(t("pd.minSteps"))}</label><input id="pd-min" type="number" min="1" max="16" value="${esc(st.pdMinSteps)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
+                  `<div class="pd-fld"><label for="pd-pause" title="${esc(t("pd.maxPauseMs"))}">${esc(t("pd.maxPauseMs"))}</label><input id="pd-pause" type="number" min="0" max="5000" value="${esc(st.pdMaxPauseMs)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
+                  `<div class="pd-fld"><label for="pd-burst" title="${esc(t("pd.burstSteps"))}">${esc(t("pd.burstSteps"))}</label><input id="pd-burst" type="number" min="1" max="16" value="${esc(st.pdBurstSteps)}"${(!st.pdEditable || st.pdMode !== "custom") ? " disabled" : ""}></div>` +
+                `</div>` +
+                (st.pdEditable && st.pdMode === "custom" ? `<button type="submit" class="as-btn accent ah-save">${esc(t("pd.apply"))}</button>` : "") +
+              `</form>` +
+              (st.pdMsg ? `<div class="ah-msg ${esc(st.pdMsgKind)}">${esc(st.pdMsg)}</div>` : "") +
+            `</div>`
+          ) : "") +
+        `</div>` +
       `</div>`;
 
     const form = root.querySelector("#ak-form");
@@ -274,6 +334,8 @@
       st.editable = !!d.editable;
       if (d.pd_policy && d.pd_policy.supported) {
         applyPdState(d.pd_policy);
+      } else if (d.pd_policy && d.pd_policy.supported === false) {
+        st.pdSupported = false;
       }
       renderStrip();
       if (st.paneEl && !st.paneEl.hidden) renderPane();
@@ -302,18 +364,22 @@
       if (!r.ok) {
         st.pdMsg = (d.error && d.error.message) || `HTTP ${r.status}`;
         st.pdMsgKind = "err";
-        renderPane();
-        return;
+        renderStrip();
+        if (st.paneEl && !st.paneEl.hidden) renderPane();
+        return false;
       }
       applyPdState(d);
       st.pdMsg = t("pd.savedOk");
       st.pdMsgKind = "ok";
       renderStrip();
-      renderPane();
+      if (st.paneEl && !st.paneEl.hidden) renderPane();
+      return true;
     } catch (e) {
       st.pdMsg = e.message || "Request failed";
       st.pdMsgKind = "err";
-      renderPane();
+      renderStrip();
+      if (st.paneEl && !st.paneEl.hidden) renderPane();
+      return false;
     }
   }
 
@@ -349,17 +415,6 @@
   }
 
   function handleAction(e) {
-    const pmb = e.target.closest("[data-pdmode]");
-    if (pmb && st.pdEditable) {
-      const nextMode = pmb.dataset.pdmode;
-      if (nextMode === "custom") {
-        st.pdMode = "custom";
-        renderPane();
-      } else {
-        updatePdPolicy({ mode: nextMode });
-      }
-      return;
-    }
     const ab = e.target.closest("[data-agent]");
     if (ab) {
       st.agentTab = ab.dataset.agent;
@@ -385,7 +440,7 @@
       if (!st.rotateArmed) {
         st.rotateArmed = true;
         clearTimeout(st.rotateTimer);
-        st.rotateTimer = setTimeout(() => { st.rotateArmed = false; renderPane(); }, 4000);
+        st.rotateTimer = setTimeout(() => { st.rotateArmed = false; if (st.paneEl && !st.paneEl.hidden) renderPane(); }, 4000);
         renderPane();
       } else {
         clearTimeout(st.rotateTimer);
@@ -396,26 +451,41 @@
   }
 
   // ---- Inline Single-Page Request Inspector (#p-mon) ----
-  async function refreshInlineMonitor() {
-    if (!st.monEl || st.monEl.hidden) return;
+  async function refreshInlineMonitor(force) {
+    if (!st.monEl || st.monEl.hidden || document.hidden) return;
+    if (st.monInFlight && !force) return;
+    if (st.monAbort) { try { st.monAbort.abort(); } catch (_) {} }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    st.monAbort = ctrl;
+    st.monInFlight = true;
     try {
       const k = getUiAuthKey();
       const hdrs = k ? { Authorization: `Bearer ${k}` } : {};
-      const r = await fetch("api/monitor", { cache: "no-store", headers: hdrs });
+      const opts = ctrl ? { cache: "no-store", headers: hdrs, signal: ctrl.signal } : { cache: "no-store", headers: hdrs };
+      const r = await fetch("api/monitor", opts);
       if (!r.ok) return;
       const d = await r.json();
       st.monRecords = d.records || [];
+      if (st.monSelId && !st.monRecords.some(x => x.id === st.monSelId)) {
+        st.monSelId = null;
+        st.monDetail = null;
+      }
       if (!st.monSelId && st.monRecords.length) {
         st.monSelId = st.monRecords[0].id;
       }
       if (st.monSelId) {
-        const rd = await fetch(`api/monitor?id=${encodeURIComponent(st.monSelId)}`, { cache: "no-store", headers: hdrs });
+        const rd = await fetch(`api/monitor?id=${encodeURIComponent(st.monSelId)}`, opts);
         if (rd.ok) st.monDetail = await rd.json();
       } else {
         st.monDetail = null;
       }
-      drawInlineMonitor();
-    } catch (_) {}
+      if (st.monEl && !st.monEl.hidden) drawInlineMonitor();
+    } catch (_) {} finally {
+      if (st.monAbort === ctrl) {
+        st.monAbort = null;
+        st.monInFlight = false;
+      }
+    }
   }
 
   function drawInlineMonitor() {
@@ -472,7 +542,7 @@
         `<pre class="ah-code im-pre"><code>${esc(bodyTxt)}</code></pre>`;
     }
 
-    el.innerHTML =
+    const nextHtml =
       `<div class="im-wrap">` +
         `<div class="im-left">` +
           `<div class="ah-stabs">` +
@@ -484,16 +554,77 @@
         `</div>` +
         `<div class="im-right">${detHtml}</div>` +
       `</div>`;
+    if (nextHtml === st.monLastHtml) return;
+    const prevList = el.querySelector(".im-list");
+    const prevPre = el.querySelector(".im-pre");
+    const listTop = prevList ? prevList.scrollTop : 0;
+    const preTop = prevPre ? prevPre.scrollTop : 0;
+    const preLeft = prevPre ? prevPre.scrollLeft : 0;
+    st.monLastHtml = nextHtml;
+    el.innerHTML = nextHtml;
+    const nextList = el.querySelector(".im-list");
+    const nextPre = el.querySelector(".im-pre");
+    if (nextList && listTop) nextList.scrollTop = listTop;
+    if (nextPre) {
+      if (preTop) nextPre.scrollTop = preTop;
+      if (preLeft) nextPre.scrollLeft = preLeft;
+    }
   }
 
   document.addEventListener("click", async e => {
+    const topPd = e.target.closest("#top-pd");
+    if (topPd) {
+      const tog = e.target.closest("[data-pd-toggle]");
+      if (tog) {
+        st.pdPopOpen = !st.pdPopOpen;
+        if (!st.pdPopOpen) st.pdMsg = "";
+        renderStrip();
+        return;
+      }
+      const pick = e.target.closest("[data-pdmode-pick]");
+      if (pick) {
+        if (!st.pdEditable) return;
+        const nextMode = pick.dataset.pdmodePick;
+        if (nextMode === st.pdMode) {
+          if (nextMode !== "custom") {
+            st.pdPopOpen = false;
+            renderStrip();
+          }
+          return;
+        }
+        const confirmed = window.confirm(t("pd.confirmMode", { mode: pdBadgeLabel(nextMode) }));
+        if (!confirmed) return;
+        if (nextMode === "custom") {
+          st.pdMode = "custom";
+          st.pdMsg = "";
+          st.pdPopOpen = true;
+          renderStrip();
+          if (st.paneEl && !st.paneEl.hidden) renderPane();
+          document.getElementById("pd-pop-piggy")?.focus();
+        } else {
+          const ok = await updatePdPolicy({ mode: nextMode });
+          if (ok) {
+            st.pdPopOpen = false;
+            st.pdMsg = "";
+            renderStrip();
+          }
+        }
+        return;
+      }
+      return;
+    }
+    if (st.pdPopOpen) {
+      st.pdPopOpen = false;
+      st.pdMsg = "";
+      renderStrip();
+    }
     if (e.target.closest("#api-strip") || e.target.closest("#p-api")) {
       handleAction(e);
       return;
     }
     if (e.target.closest("#p-mon")) {
       const rb = e.target.closest("[data-mid]");
-      if (rb) { st.monSelId = rb.dataset.mid; refreshInlineMonitor(); return; }
+      if (rb) { st.monSelId = rb.dataset.mid; refreshInlineMonitor(true); return; }
       const vb = e.target.closest("[data-mview]");
       if (vb) { st.monView = vb.dataset.mview; drawInlineMonitor(); return; }
       const fb = e.target.closest("[data-mflt]");
@@ -514,6 +645,36 @@
           drawInlineMonitor();
         }
       }
+    }
+  });
+
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && st.pdPopOpen) {
+      st.pdPopOpen = false;
+      st.pdMsg = "";
+      renderStrip();
+      document.querySelector("#top-pd [data-pd-toggle]")?.focus();
+    }
+  });
+
+  document.addEventListener("change", e => {
+    const sel = e.target.closest("[data-pdmode-select]");
+    if (!sel || !st.pdEditable) return;
+    const nextMode = sel.value;
+    if (nextMode === st.pdMode) return;
+    const confirmed = window.confirm(t("pd.confirmMode", { mode: pdBadgeLabel(nextMode) }));
+    if (!confirmed) {
+      renderStrip();
+      if (st.paneEl && !st.paneEl.hidden) renderPane();
+      return;
+    }
+    if (nextMode === "custom") {
+      st.pdMode = "custom";
+      st.pdMsg = "";
+      renderStrip();
+      if (st.paneEl && !st.paneEl.hidden) renderPane();
+    } else {
+      updatePdPolicy({ mode: nextMode });
     }
   });
 
@@ -539,10 +700,17 @@
     mountMonitor(el, active) {
       st.monEl = el;
       clearInterval(st.monTimer);
+      st.monTimer = null;
+      if (!active && st.monAbort) {
+        try { st.monAbort.abort(); } catch (_) {}
+        st.monAbort = null;
+        st.monInFlight = false;
+      }
       if (active) {
+        st.monLastHtml = "";
         drawInlineMonitor();
-        refreshInlineMonitor();
-        st.monTimer = setInterval(refreshInlineMonitor, 1500);
+        refreshInlineMonitor(true);
+        st.monTimer = setInterval(() => refreshInlineMonitor(false), 1500);
       }
     },
   };

@@ -81,14 +81,16 @@ impl Submit {
     pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
         let Some(part) = &self.images else { return Ok(Vec::new()) };
         let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
-        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+        let table_end = n.checked_mul(16).and_then(|x| x.checked_add(4)).ok_or("image part too short")?;
+        let table = part.get(4..table_end).ok_or("image part too short")?;
         let mut spans = Vec::with_capacity(n);
         let mut end = 0usize;
         for t in table.chunks_exact(16) {
             let start = u32::from_le_bytes(t[..4].try_into().unwrap());
             let rows = u32::from_le_bytes(t[4..8].try_into().unwrap());
             let hash = u64::from_le_bytes(t[8..].try_into().unwrap());
-            let (a, b) = (start as usize, start as usize + rows as usize);
+            let a = start as usize;
+            let b = a.checked_add(rows as usize).ok_or("image span overflow")?;
             if a < end || b > self.prompt.len() || self.prompt[a..b].iter().any(|&id| id != crate::vision::IMAGE_TOKEN_ID) {
                 return Err(format!("image span {start}+{rows} is not on image placeholders of the prompt"));
             }
@@ -339,7 +341,8 @@ impl Frame {
                 let logprobs = if flags & TOK_LOGPROBS != 0 { Some((0..n).map(|_| r.f32()).collect::<Result<Vec<_>, _>>()?) } else { None };
                 let top = if flags & TOK_TOP != 0 {
                     let k = n_top(req_id) as usize;
-                    Some((0..n * k).map(|_| Ok((r.u32()?, r.f32()?))).collect::<Result<Vec<_>, String>>()?)
+                    let total_top = n.checked_mul(k).ok_or_else(|| "top logprobs count overflow".to_string())?;
+                    Some((0..total_top).map(|_| Ok((r.u32()?, r.f32()?))).collect::<Result<Vec<_>, String>>()?)
                 } else {
                     None
                 };

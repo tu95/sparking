@@ -47,6 +47,7 @@ public:
     // Non-blocking start (supports port=0 for ephemeral port in tests).
     // Returns bound port (>0) on success, or -1 on bind error.
     int start_async();
+    void request_stop();
     void stop();
 
     int bound_port() const { return bound_port_.load(std::memory_order_acquire); }

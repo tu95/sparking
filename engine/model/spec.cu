@@ -15,10 +15,9 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <mutex>
+#include <unordered_map>
 
-#include "comm/ring_dev.cuh"
-#include "model/batch_cost.h"
-#include "model/ddtree.cuh"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
@@ -48,23 +47,11 @@ bool spec_copy_env() {
   }();
   return on;
 }
-// Phase 4A: unlock multi-user (S >= 2) copy drafts in bgraphs when DSGB10_COPY_SHARED > 0 AND !has_oea (100% lossless).
-// Default (unset or 0, or when DSGB10_OEA is set): preserves exact legacy behavior bit-for-bit.
-bool spec_copy_shared_unlock() {
+bool spec_copy_shared_env() {
   static const bool on = [] {
-    const char* cs = getenv("DSGB10_COPY_SHARED");
-    const bool shared_pos = cs && *cs && atoi(cs) > 0;
-    const char* oea = getenv("DSGB10_OEA");
-    const bool has_oea = oea && *oea;
-    return shared_pos && !has_oea;
-  }();
-  return on;
-}
-// Phase 4A: DSGB10_COPY_TAILFILL=1 (default 0): retain 4..7-token copies and fill remaining DSpark tail when compatible.
-bool spec_copy_tailfill_env() {
-  static const bool on = [] {
-    const char* e = getenv("DSGB10_COPY_TAILFILL");
-    return e && *e && atoi(e) > 0;
+    if (!spec_copy_env()) return false;
+    const char* e = getenv("DSGB10_COPY_SHARED");
+    return !e || !*e || atoi(e) != 0;
   }();
   return on;
 }
@@ -84,63 +71,9 @@ constexpr int kSegs = dspark::kMaxGatherSegs;
 struct GatherArgs {
   dspark::GatherSeg s[kSegs];
   uint32_t off[kSegs];  // the segment's bytes in a rank's block
-  uint32_t used_words;  // exact 4-byte words before 16-byte tail alignment
   uint32_t total;       // a rank's block, rounded up to 16 bytes
   int n;
 };
-
-// Single-launch fused all-gather for DSpark's small segments (eliminates pack/allgather/unpack launch & global roundtrip;
-// bit-identical to the 3-kernel path), tailored for switchless ring_dev.cuh.
-__global__ void __launch_bounds__(256, 2) k_spec_allgather(comm::DevChannel ch, GatherArgs a) {
-  const uint64_t s = comm::next_seq(ch);
-  uint8_t* sb_bytes = comm::send_buf(ch, s);
-  uint32_t* sb = reinterpret_cast<uint32_t*>(sb_bytes);
-  for (int i = 0; i < a.n; ++i) {
-    const dspark::GatherSeg& g = a.s[i];
-    const bool align16 = ((g.width | a.off[i] | g.src_ld) & 15u) == 0 && (((uintptr_t)g.src) & 15u) == 0;
-    if (align16) {
-      const int vecs = (int)(g.width / 16);
-      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < g.rows * vecs; t += gridDim.x * blockDim.x) {
-        const int r = t / vecs, k = t % vecs;
-        reinterpret_cast<uint4*>(sb_bytes + a.off[i] + r * g.width)[k] =
-            reinterpret_cast<const uint4*>(static_cast<const char*>(g.src) + r * g.src_ld)[k];
-      }
-    } else {
-      const int words = (int)(g.width / 4);
-      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < g.rows * words; t += gridDim.x * blockDim.x) {
-        const int r = t / words, k = t % words;
-        sb[(a.off[i] + r * g.width) / 4 + k] =
-            reinterpret_cast<const uint32_t*>(static_cast<const char*>(g.src) + r * g.src_ld)[k];
-      }
-    }
-  }
-  if (blockIdx.x == 0 && threadIdx.x < 4 && a.used_words + threadIdx.x < a.total / 4)
-    sb[a.used_words + threadIdx.x] = 0u;
-  comm::post_grid(ch, s, a.total);
-  comm::wait_all(ch, s);
-  for (int i = 0; i < a.n; ++i) {
-    const dspark::GatherSeg& g = a.s[i];
-    const bool align16 = ((g.width | a.off[i] | g.dst_ld) & 15u) == 0 && (((uintptr_t)g.dst) & 15u) == 0;
-    if (align16) {
-      const int vecs = (int)(g.width / 16), per = g.rows * vecs;
-      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < kRanks * per; t += gridDim.x * blockDim.x) {
-        const int q = t / per, r = t % per / vecs, k = t % vecs;
-        const uint32_t byte_off = (a.off[i] + r * (uint32_t)g.width) + (uint32_t)k * 16u;
-        const uint8_t* sp = comm::src(ch, s, q) + byte_off;
-        reinterpret_cast<uint4*>(static_cast<char*>(g.dst) + r * g.dst_ld + q * g.width)[k] = comm::ld_cv16(sp);
-      }
-    } else {
-      const int words = (int)(g.width / 4), per = g.rows * words;
-      for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < kRanks * per; t += gridDim.x * blockDim.x) {
-        const int q = t / per, r = t % per / words, k = t % words;
-        const uint32_t byte_off = (a.off[i] + r * (uint32_t)g.width) + (uint32_t)k * 4u;
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(comm::src(ch, s, q) + byte_off);
-        reinterpret_cast<uint32_t*>(static_cast<char*>(g.dst) + r * g.dst_ld + q * g.width)[k] = __ldcv(sp);
-      }
-    }
-  }
-  comm::finish_grid(ch, s);
-}
 
 // this rank's rows of each segment into its block (4-byte words)
 __global__ void k_gather_pack(GatherArgs a, uint32_t* send) {
@@ -175,50 +108,149 @@ ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temper
 
 // The step's input (as ops::step_in), a verify step's rows, tokens and positions from the spec state;
 // then the switch's value, the row count - 1.
-// stack4 / Phase 3C: cert_bodies > 0: h_body selects the shared 40-layer body (0..plain_bodies-1), while
-// h_head selects plain head (0..plain_bodies-1) or certified head (plain_bodies..plain_bodies+cert_bodies-1).
+// stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
+// greedy and asks no top logprobs (the sampler then needs the argmax alone).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h_body, int has_hhead, cudaGraphConditionalHandle h_head,
-                          int plain_bodies, int cert_bodies, int cert_sampled, int cert_mode2,
-                          uint32_t* cert_active, uint32_t* cert_fb_flag, uint8_t* skip_ix_d,
-                          uint32_t* tetris_valid_taps) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
+                          cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled,
+                          const ops::EcoStepPlan* eco_next, ops::EcoStepPlan* eco_cur, const int* eco_shadow_u,
+                          Spec::JfSoloOverride* jf_ov) {
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
-  for (int i = threadIdx.x; i < n; i += blockDim.x)
-    reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
+  const ops::StepIn* src = ring + slot;
+  // Wave 3B: solo spec only ever uses [0..kMaxSessRows) and samp[0] (~260 B vs 29 KB)
+  if (threadIdx.x < kMaxSessRows) {
+    d->tokens[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->tokens)[threadIdx.x];
+    d->pos[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->pos)[threadIdx.x];
+    d->slot[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->slot)[threadIdx.x];
+    d->sess[threadIdx.x] = reinterpret_cast<const volatile int32_t*>(src->sess)[threadIdx.x];
+  }
+  constexpr int w_beg = (int)(offsetof(ops::StepIn, e_wait) / 4);
+  constexpr int w_end = (int)((offsetof(ops::StepIn, samp) + sizeof(ops::StepSamp)) / 4);
+  const volatile uint32_t* sp = reinterpret_cast<const volatile uint32_t*>(src);
+  uint32_t* dp = reinterpret_cast<uint32_t*>(d);
+  for (int i = w_beg + threadIdx.x; i < w_end; i += blockDim.x) dp[i] = sp[i];
   __syncthreads();
   if (threadIdx.x == 0) {
+    d->sbatch = 0;
+    const int base_u = d->slot[0];
+    const int sh_u = eco_shadow_u ? *eco_shadow_u : -1;
     if (d->spec == ops::kSpecVerify) {
-      const int R = ss->next_rows;
-      d->rows = R;
-      for (int r = 0; r < kMaxRows; ++r) {
-        d->tokens[r] = r < R ? ss->next_tok[r] : 0;
-        d->pos[r] = ss->next_pos0 + min(r, R - 1);
+      bool jf_used = false;
+      if (jf_ov && *reinterpret_cast<const volatile int32_t*>(&jf_ov->active) != 0) {
+        const int32_t jf_p0 = *reinterpret_cast<const volatile int32_t*>(&jf_ov->pos0);
+        const int32_t jf_at = *reinterpret_cast<const volatile int32_t*>(&jf_ov->anchor_tok);
+        const int32_t jf_nd = *reinterpret_cast<const volatile int32_t*>(&jf_ov->n_drafts);
+        if (jf_p0 == ss->next_pos0 && jf_at == ss->next_tok[0] && jf_nd >= 1) {
+          const int max_nd = min(ops::kDrafts, d->pos_end - 1 - ss->next_pos0);
+          const int nd = min(jf_nd, max_nd);
+          if (nd >= 1) {
+            const int R = 1 + nd;
+            d->rows = R;
+            d->tokens[0] = ss->next_tok[0];
+            for (int r = 1; r < kMaxSessRows; ++r)
+              d->tokens[r] = r <= nd ? reinterpret_cast<const volatile int32_t*>(jf_ov->drafts)[r - 1] : 0;
+            for (int r = 0; r < kMaxSessRows; ++r) {
+              d->pos[r] = ss->next_pos0 + min(r, R - 1);
+              d->slot[r] = base_u;
+              d->sess[r] = 0;
+            }
+            jf_used = true;
+          }
+        }
+        *reinterpret_cast<volatile int32_t*>(&jf_ov->active) = 0;
       }
+      if (jf_used) {
+        if (eco_cur) {
+          eco_cur->active = 0;
+          eco_cur->primary_rows = d->rows;
+          eco_cur->total_rows = d->rows;
+          eco_cur->sib_root_row = -1;
+          eco_cur->sib_row = -1;
+          eco_cur->pos0 = ss->next_pos0;
+          eco_cur->primary_u = base_u;
+          eco_cur->shadow_u = sh_u;
+          eco_cur->rescued = 0;
+        }
+      } else if (eco_next && eco_cur && eco_next->active && eco_next->primary_rows >= 2 &&
+                 eco_next->primary_rows == ss->next_rows &&
+                 eco_next->sib_root_row == eco_next->primary_rows &&
+                 eco_next->sib_row == eco_next->primary_rows + 1 &&
+                 eco_next->total_rows == eco_next->primary_rows + 2 && eco_next->total_rows <= ops::kLowRows &&
+                 eco_next->shadow_u >= 0 && eco_next->shadow_u != base_u && eco_next->pos0 == ss->next_pos0 &&
+                 eco_next->sib_tok >= 0 && eco_next->sib_tok < kVocab) {
+        // Wave 5 Phase H: Pack isolated depth-0 sibling branch into trailing free rows [pr, pr+1] on shadow_u!
+        *eco_cur = *eco_next;
+        eco_cur->primary_u = base_u;
+        eco_cur->rescued = 0;
+        const int pr = eco_cur->primary_rows;
+        const int R = eco_cur->total_rows;
+        d->rows = R;
+        for (int r = 0; r < pr; ++r) {
+          d->tokens[r] = ss->next_tok[r];
+          d->pos[r] = ss->next_pos0 + r;
+          d->slot[r] = base_u;
+          d->sess[r] = 0;
+        }
+        d->tokens[pr] = ss->next_tok[0];
+        d->pos[pr] = ss->next_pos0;
+        d->slot[pr] = eco_cur->shadow_u;
+        d->sess[pr] = 0;
+        d->tokens[pr + 1] = eco_cur->sib_tok;
+        d->pos[pr + 1] = ss->next_pos0 + 1;
+        d->slot[pr + 1] = eco_cur->shadow_u;
+        d->sess[pr + 1] = 0;
+        for (int r = R; r < kMaxSessRows; ++r) {
+          d->tokens[r] = 0;
+          d->pos[r] = ss->next_pos0 + pr - 1;
+          d->slot[r] = base_u;
+          d->sess[r] = 0;
+        }
+      } else {
+        const int R = ss->next_rows;
+        d->rows = R;
+        for (int r = 0; r < kMaxSessRows; ++r) {
+          d->tokens[r] = r < R ? ss->next_tok[r] : 0;
+          d->pos[r] = ss->next_pos0 + min(r, R - 1);
+          d->slot[r] = base_u;
+          d->sess[r] = 0;
+        }
+        if (eco_cur) {
+          eco_cur->active = 0;
+          eco_cur->primary_rows = R;
+          eco_cur->total_rows = R;
+          eco_cur->sib_root_row = -1;
+          eco_cur->sib_row = -1;
+          eco_cur->pos0 = ss->next_pos0;
+          eco_cur->primary_u = base_u;
+          eco_cur->shadow_u = sh_u;
+          eco_cur->rescued = 0;
+        }
+      }
+    } else if (eco_cur) {
+      eco_cur->active = 0;
+      eco_cur->primary_rows = d->rows;
+      eco_cur->total_rows = d->rows;
+      eco_cur->sib_root_row = -1;
+      eco_cur->sib_row = -1;
+      eco_cur->pos0 = d->pos[0];
+      eco_cur->primary_u = base_u;
+      eco_cur->shadow_u = sh_u;
+      eco_cur->rescued = 0;
     }
-    ddtree::spec_in_apply(d, ss);
     *counter += 1;
-    bool ok = false;
+    int cv = 0;
     if (cert_bodies > 0) {
-      ok = d->rows >= 1 && d->rows <= cert_bodies;
+      bool ok = d->rows >= 1 && d->rows <= cert_bodies;
       for (int r = 0; ok && r < d->rows; ++r) {
         const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        ok = ops::cert_row_ok(sp, cert_sampled != 0, cert_mode2 != 0);
+        const int tk = sp.top_k > 0 ? (sp.top_k & (ops::kSampExact - 1)) : 0;
+        const bool greedy = !(sp.temperature > 0.f);
+        const bool gum_ok = cert_sampled && sp.temperature > 0.f && sp.top_p >= 1.f && tk == 0;
+        ok = (greedy || gum_ok) && sp.n_top <= 0;
       }
+      if (ok) cv = cert_bodies;
     }
-    if (cert_active) *cert_active = ok ? 1u : 0u;
-    if (cert_fb_flag) *cert_fb_flag = 0u;
-    if (skip_ix_d) {
-      int mp = 0;
-      for (int r = 0; r < d->rows; ++r) mp = max(mp, d->pos[r]);
-      skip_ix_d[0] = (uint8_t)(!d->tree.on && mp <= 511);   // ratio=1: (mp+1)/1 <= 512 (kIdxTopk)
-      skip_ix_d[1] = (uint8_t)(!d->tree.on && mp <= 1024);  // ratio=2: (mp+1)/2 <= 512 (kIdxTopk)
-    }
-    if (tetris_valid_taps) *tetris_valid_taps = 0u;
-    const unsigned body = (unsigned)(d->rows - 1);
-    cudaGraphSetConditional(h_body, body);
-    if (has_hhead) cudaGraphSetConditional(h_head, body + (ok ? (unsigned)plain_bodies : 0u));
+    cudaGraphSetConditional(h, (unsigned)(d->rows - 1 + cv));
   }
 }
 
@@ -238,1164 +270,425 @@ __global__ void k_spec_dyn(const ops::SpecState* ss, cudaGraphConditionalHandle 
   if (threadIdx.x == 0) cudaGraphSetConditional(h, ss->count - 1 >= L ? 1u : 0u);
 }
 
-// ---- Drafter MXFP4 & Consensus PLD (100% target-lossless speculative drafting) ----
-// DSGB10_DRAFT_FP4: 0=off, 1=wq_b+wo_b FP4 + gate FP8, 2=wo_b FP4 + gate FP8, 3=1+main_proj FP4, 4=2+main_proj FP4.
-int spec_draft_fp4() {
-  static const int m = [] {
-    const char* e = getenv("DSGB10_DRAFT_FP4");
-    return (e && *e) ? atoi(e) : 0;
-  }();
-  return m;
-}
-int spec_pld_mode() {
-  static const int m = [] {
-    const char* e = getenv("DSGB10_PLD");
-    return (e && *e) ? atoi(e) : 0;
-  }();
-  return m;
-}
-// Phase 4A: unlock sampled (T > 0) PLD when DSGB10_PLD >= 13 or DSGB10_PLD_SAMP=1.
-bool spec_pld_samp_on() {
-  static const bool on = [] {
-    if (spec_pld_mode() >= 13) return true;
-    const char* e = getenv("DSGB10_PLD_SAMP");
-    return e && *e && atoi(e) != 0;
-  }();
-  return on;
-}
-// Phase 4A: DSGB10_PLD_BATCH=1 (default 0): multi-session GPU PLD in spec_batch_graph (zero CPU-GPU sync).
-bool spec_pld_batch_on() {
-  static const bool on = [] {
-    const char* e = getenv("DSGB10_PLD_BATCH");
-    return e && *e && atoi(e) > 0;
-  }();
-  return on;
-}
-int spec_pld_cap() {
-  static const int cap = [] {
-    const char* e = getenv("DSGB10_PLD_CAP");
-    const int v = (e && *e) ? atoi(e) : (kDecodeRows - 1);
-    return std::max(dspark::draft_rows(), std::min(kDecodeRows - 1, v));
-  }();
-  return cap;
-}
-float spec_pld_thresh() {
-  static const float th = [] {
-    const char* e = getenv("DSGB10_PLD_THRESH");
-    return (e && *e) ? (float)atof(e) : 0.15f;
-  }();
-  return th;
-}
-float spec_pld_accept() {
-  static const float th = [] {
-    const char* e = getenv("DSGB10_PLD_ACCEPT");
-    return (e && *e) ? (float)atof(e) : -1.f;
-  }();
-  return th;
-}
-struct StepMs16 {
-  int mode;  // 0: off (use in->gate), 1: full 0..15 ratio, 2: hybrid (thresh for 0..base_k, ratio for base_k..15)
-  float ms[kDecodeRows];
-};
-StepMs16 spec_step_ms16() {
-  static const StepMs16 cfg = [] {
-    StepMs16 c{};
-    const char* re = getenv("DSGB10_PLD_RATIO");
-    c.mode = (re && *re) ? atoi(re) : 0;
-    const float def[kDecodeRows] = {
-        21.1f, 25.4f, 29.3f, 32.8f, 35.6f, 38.7f, 41.7f, 44.7f,
-        47.0f, 49.2f, 51.3f, 53.4f, 55.5f, 57.6f, 59.7f, 61.8f};
-    for (int i = 0; i < kDecodeRows; ++i) c.ms[i] = def[i];
-    if (const char* e = getenv("DSGB10_STEP_MS16")) {
-      char* p = const_cast<char*>(e);
-      for (int i = 0; i < kDecodeRows && *p; ++i) {
-        char* end = nullptr;
-        const float v = strtof(p, &end);
-        if (end == p) break;
-        if (v > 0.f) c.ms[i] = v;
-        p = (*end == ',' || *end == ' ') ? end + 1 : end;
-      }
+// Warp-level cosine similarity of two BF16 embedding rows embed[tok1], embed[tok2] (kDim = 5120).
+// 32 lanes x 20 uint4 loads = 160 bf16s/lane, 0 LOCAL, <0.5 us.
+__device__ __forceinline__ float eco_embed_cos_warp(const uint16_t* __restrict__ embed, int tok1, int tok2, int lane) {
+  const uint4* e1 = reinterpret_cast<const uint4*>(embed + (size_t)tok1 * kDim);
+  const uint4* e2 = reinterpret_cast<const uint4*>(embed + (size_t)tok2 * kDim);
+  float dot = 0.f, n1 = 0.f, n2 = 0.f;
+  constexpr int kVec = kDim / 8;  // 640 uint4s = 20 per lane
+  for (int i = lane; i < kVec; i += 32) {
+    const uint4 a = e1[i];
+    const uint4 b = e2[i];
+    const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+    const uint32_t bw[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float a0 = __uint_as_float(aw[j] << 16);
+      const float a1 = __uint_as_float(aw[j] & 0xffff0000u);
+      const float b0 = __uint_as_float(bw[j] << 16);
+      const float b1 = __uint_as_float(bw[j] & 0xffff0000u);
+      dot = fmaf(a0, b0, dot);
+      dot = fmaf(a1, b1, dot);
+      n1 = fmaf(a0, a0, n1);
+      n1 = fmaf(a1, a1, n1);
+      n2 = fmaf(b0, b0, n2);
+      n2 = fmaf(b1, b1, n2);
     }
-    return c;
-  }();
-  return cfg;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    n1 += __shfl_xor_sync(0xffffffffu, n1, o);
+    n2 += __shfl_xor_sync(0xffffffffu, n2, o);
+  }
+  return (n1 > 1e-20f && n2 > 1e-20f) ? (dot * rsqrtf(n1 * n2)) : 0.f;
 }
 
-__global__ void k_spec_acc_split(const ops::SpecState* ss, int* c1, int* p1, int* c2, int* p2,
-                                 cudaGraphConditionalHandle hacc2) {
-  if (threadIdx.x != 0) return;
-  const int n = ss->count;
-  const int p0 = ss->pos0;
-  *c1 = min(n, dspark::kMaxAcc);
-  *p1 = p0;
-  if (n > dspark::kMaxAcc) {
-    *c2 = n - dspark::kMaxAcc;
-    *p2 = p0 + dspark::kMaxAcc;
-    cudaGraphSetConditional(hacc2, 1u);
-  } else {
-    *c2 = 1;
-    *p2 = p0;
-    cudaGraphSetConditional(hacc2, 0u);
-  }
+__global__ void __launch_bounds__(32, 1) k_eco_embed_cos_single(const uint16_t* __restrict__ embed, int tok1, int tok2,
+                                                                 float* __restrict__ out) {
+  const float c = eco_embed_cos_warp(embed, tok1, tok2, threadIdx.x & 31);
+  if (threadIdx.x == 0) *out = c;
 }
 
-__global__ void k_pld_record(const ops::StepIn* in, const ops::SpecState* ss, int* pld_hist, int* pld_lo,
-                             const int* unit_to_slot, int nslots, int pld_mode) {
-  const int raw_u = in->slot[0];
-  int sl = 0;
-  if (unit_to_slot && raw_u >= 0 && raw_u < kMaxUnits) sl = unit_to_slot[raw_u];
-  if (sl < 0 || sl >= nslots) sl = 0;
-  int* hist = pld_hist + (size_t)sl * kPldHistCap;
-  int* lo_p = pld_lo + sl;
-  const int mask = (pld_mode >= 13) ? kPldHistMask13 : kPldHistMask12;
-  const int win = (pld_mode >= 13) ? kPldHistMask13 : 4096;
-  const int cnt = ss->count;
-  const int p0 = ss->pos0;
-  for (int t = threadIdx.x; t < cnt; t += blockDim.x) hist[(p0 + t) & mask] = in->tokens[t];
-  if (threadIdx.x == 0) {
-    const int P = p0 + cnt;
-    hist[P & mask] = ss->bonus;
-    int lo = *lo_p;
-    if (in->spec == ops::kSpecGiven && p0 < lo) lo = p0;
-    if (P - lo > win) lo = P - win;
-    *lo_p = lo;
-  }
-}
-
-// Phase 4A: per-session GPU history ring recorder for batch spec steps (gridDim.x = sp.bents, blockDim.x = 32).
-__global__ void k_pld_record_batch(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* pld_hist,
-                                   int* pld_lo, const int* unit_to_slot, int nslots) {
-  const int k = blockIdx.x;
-  if (k >= ops::kMaxSess || k >= in->nsess || !in->sess_on[k]) return;
-  const int raw_u = in->sess_slot[k];
-  int sl = k;
-  if (unit_to_slot && raw_u >= 0 && raw_u < kMaxUnits) sl = unit_to_slot[raw_u];
-  if (sl < 0 || sl >= nslots) return;
-  int* hist = pld_hist + (size_t)sl * kPldHistCap;
-  int* lo_p = pld_lo + sl;
-  const int r0 = row0[k];
-  const int cnt = ss[k].count;
-  const int p0 = ss[k].pos0;
-  for (int t = threadIdx.x; t < cnt; t += blockDim.x) {
-    const int r = r0 + t;
-    if (r >= 0 && r < kMaxRows) hist[(p0 + t) & kPldHistMask13] = in->tokens[r];
-  }
-  if (threadIdx.x == 0) {
-    const int P = p0 + cnt;
-    hist[P & kPldHistMask13] = ss[k].bonus;
-    int lo = *lo_p;
-    if (in->spec == ops::kSpecGiven && p0 < lo) lo = p0;
-    if (P - lo > kPldHistMask13) lo = P - kPldHistMask13;
-    *lo_p = lo;
-  }
-}
-
-// Compact shared-memory scratch for PLD v13 (232 B; guarantees LOCAL=0 / STACK=0).
-struct PldSmem {
-  unsigned long long b1[8];
-  unsigned long long b2[8];
-  int pat[8];
-  int ctx[16];
-  int emitted;
-  int d0_stop;
-};
-
-// Phase 4A: GPU Hybrid Copy+DSpark PLD v13 block engine (1 CTA of 256 threads per session).
-// - Dual-window 20K lookback: pld_prefix[0..plen) (4K system prompt + JSON tool schemas) + pld_hist[lo..P] (16K ring).
-// - Sampled (T > 0) unlock with temperature-scaled survival decay: greedy ? 0.96f : max(0.80f, 0.94f - 0.12f * temp).
-// - Depth-0 Agentic Copy Splice + DSpark Tail-Fill + Post-base_k dual-window consensus / skip-gram / 2-gram / trim-back.
-// 100% target-lossless: every proposed token is strictly verified by the full-precision target model.
-__device__ void pld_ext_v13_block(PldSmem& sm, const int* drafts, const float* surv, int base_k, int cap, int P,
-                                  int pos_end, float temp, int allow_samp, float pld_thresh, const int* hist,
-                                  int hist_lo, const int* prefix, int pref_len, int* ctok, float* csurv,
-                                  float empty_surv, int buf_cap = kDecodeRows) {
-  constexpr int kTrainedK = dspark::kDraftModel;  // 5
+// Wave 5 Phase H: Zero-spill (0 LOCAL) live EcoSpec solo traversal resolution + main_hidden copy on sibling rescue.
+// Runs after ops::sample and BEFORE draft->accept/draft:
+//   - Restores in->slot[0..kMaxSessRows-1] = primary_u so DSpark draft sees primary_u on every row.
+//   - Clamps primary verdict strictly to [0..primary_rows-1] (never advances into shadow rows).
+//   - On primary depth-0 reject AND target sample fb[0] == sib_tok: rescues sibling pre-verified continuation fb[sib_row],
+//     copies o.row/top_*[sib_row] -> [1], fb[sib_row] -> fb[1], and sp.mh[sib_row] -> sp.mh[1] across 256 threads!
+__global__ void __launch_bounds__(256, 2) k_eco_resolve(ops::StepIn* __restrict__ in, ops::SpecState* __restrict__ ss,
+                                                        ops::EcoStepPlan* __restrict__ eco_cur,
+                                                        int32_t* __restrict__ fb, ops::SampleOut* __restrict__ outs,
+                                                        uint16_t* __restrict__ mh, int32_t* __restrict__ dsml_state,
+                                                        ops::EcoStepPlan* __restrict__ eco_res_h,
+                                                        uint64_t* __restrict__ eco_stats) {
+  __shared__ int s_rescued, s_sib_row;
   const int tid = threadIdx.x;
-  const int init_k = min(max(0, base_k), max(0, cap));
-  if (tid < buf_cap) {
-    if (tid < init_k) {
-      ctok[tid] = drafts[tid];
-      csurv[tid] = surv[tid];
-    } else {
-      ctok[tid] = 0;
-      csurv[tid] = empty_surv;
-    }
-  }
+  const int primary_u = eco_cur->primary_u;
+  if (tid < kMaxSessRows) in->slot[tid] = primary_u;
   if (tid == 0) {
-    sm.emitted = 0;
-    sm.d0_stop = 0;
-  }
-  __syncthreads();
-
-  const bool greedy = !(temp > 0.f);
-  const bool pld_allowed = greedy || (allow_samp != 0);
-  const int max_tot = min(min(max(0, cap), buf_cap - 1), pos_end - 1 - P);
-  if (!pld_allowed || max_tot <= 0 || P <= 0) return;
-
-  // Non-aliasing 16K ring lower bound and 4K prefix length clamped to P.
-  const int lo = max(0, max(hist_lo, P - kPldHistMask13));
-  const int plen = (prefix && pref_len > 0) ? min(pref_len, min(kPldPrefixCap, P)) : 0;
-  const bool contiguous = (lo <= plen);  // true => [0, P] is covered without any gap
-
-  // Smooth temperature-scaled survival decay.
-  const float decay_hi = greedy ? 0.96f : fmaxf(0.80f, 0.94f - 0.12f * temp);
-  auto scale_decay = [&](float d_greedy) -> float {
-    return greedy ? d_greedy : fmaxf(0.76f, d_greedy * (decay_hi / 0.96f));
-  };
-
-  auto valid_pos = [&](int pos) -> bool { return (pos >= lo && pos <= P) || (pos >= 0 && pos < plen); };
-  auto read_tok = [&](int pos) -> int { return (pos >= lo) ? hist[pos & kPldHistMask13] : prefix[pos]; };
-  auto cont_end = [&](int bj) -> int { return (bj >= lo || contiguous) ? P : (plen - 1); };
-
-  auto ins2 = [](unsigned long long& b1, unsigned long long& b2, unsigned long long sc) {
-    if (sc == 0ull) return;
-    const int sj = (int)(sc & 0xFFFFFFFFu);
-    const int j1 = (int)(b1 & 0xFFFFFFFFu);
-    const int d1 = sj > j1 ? (sj - j1) : (j1 - sj);
-    if (sc > b1) {
-      if (b1 > 0ull && d1 >= 2) b2 = b1;
-      b1 = sc;
-    } else if (sc > b2 && d1 >= 2) {
-      b2 = sc;
-    }
-  };
-
-  auto reduce_top2 = [&](unsigned long long my_b1, unsigned long long my_b2, unsigned long long& out1,
-                         unsigned long long& out2) {
-    for (int o = 16; o > 0; o >>= 1) {
-      const unsigned long long o1 = __shfl_xor_sync(0xffffffffu, my_b1, o);
-      const unsigned long long o2 = __shfl_xor_sync(0xffffffffu, my_b2, o);
-      ins2(my_b1, my_b2, o1);
-      ins2(my_b1, my_b2, o2);
-    }
-    if ((tid & 31) == 0) {
-      sm.b1[tid >> 5] = my_b1;
-      sm.b2[tid >> 5] = my_b2;
-    }
-    __syncthreads();
-    out1 = 0ull;
-    out2 = 0ull;
-    if (tid == 0) {
-      const int nw = min(8, (int)((blockDim.x + 31) >> 5));
-      for (int w = 0; w < nw; ++w) {
-        ins2(out1, out2, sm.b1[w]);
-        ins2(out1, out2, sm.b2[w]);
+    s_rescued = 0;
+    s_sib_row = -1;
+    ops::SampleOut& o = outs[in->step % ops::kOutSlots];
+    if (in->spec == ops::kSpecVerify && eco_cur->active) {
+      const int pr = min(max(eco_cur->primary_rows, 1), kMaxSessRows);
+      const int sr = eco_cur->sib_row;
+      const volatile int32_t* vfb = fb;
+      int acc_cnt = 1;
+      int32_t bonus_tok = vfb[0];
+      bool rescued = false;
+      if (pr >= 2 && vfb[0] == in->tokens[1]) {
+        int n = 1;
+        while (n < pr - 1 && vfb[n] == in->tokens[n + 1]) ++n;
+        acc_cnt = n + 1;
+        bonus_tok = vfb[n];
+      } else if (sr >= pr && sr < kMaxSessRows && vfb[0] == eco_cur->sib_tok) {
+        acc_cnt = 2;
+        bonus_tok = vfb[sr];
+        rescued = true;
       }
-    }
-  };
-
-  // Upper bound of prefix-only scan: when !contiguous, exclude j == plen - 1 since it has 0 continuation tokens.
-  const int pref_hi = contiguous ? min(plen, lo) : max(0, min(plen - 1, lo));
-
-  // Unified dual-window top-2 suffix search across pld_prefix[0..pref_hi) and pld_hist[lo..P).
-  // end_k == 0: matches committed tokens ending at P; end_k > 0: matches ctok[end_k-1..0] + committed tokens.
-  auto search_dual_top2 = [&](int end_k, int req_ng, unsigned long long& out1, unsigned long long& out2) {
-    if (tid == 0) {
-      int k = 0;
-      for (int i = 0; i < end_k && k < 8; ++i) {
-        const int tok = ctok[end_k - 1 - i];
-        if (tok < 0) break;
-        sm.pat[k++] = tok;
-      }
-      if (k == end_k || k == 8) {
-        for (int d = 0; k < 8; ++d) {
-          const int pos = P - d;
-          if (!valid_pos(pos)) break;
-          const int tok = read_tok(pos);
-          if (tok < 0) break;
-          sm.pat[k++] = tok;
+      if (rescued) {
+        o.row[1] = o.row[sr];
+        fb[1] = vfb[sr];
+        const int nt = min(max(o.n_top, 0), ops::kTopLogprobs);
+        for (int i = 0; i < nt; ++i) {
+          o.top_id[1][i] = o.top_id[sr][i];
+          o.top_lp[1][i] = o.top_lp[sr][i];
         }
-      }
-      for (; k < 8; ++k) sm.pat[k] = -1;
-    }
-    __syncthreads();
-    int max_m = 0;
-    while (max_m < 8 && sm.pat[max_m] >= 0) ++max_m;
-    unsigned long long my_b1 = 0ull, my_b2 = 0ull;
-    if (max_m >= req_ng) {
-      const int p0 = sm.pat[0];
-      const int p1 = sm.pat[1];
-      if (pref_hi >= req_ng) {
-        for (int j = req_ng - 1 + tid; j < pref_hi; j += blockDim.x) {
-          if (prefix[j] != p0) continue;
-          if (prefix[j - 1] != p1) continue;
-          int ng = 2;
-          while (ng < max_m && j - ng >= 0 && prefix[j - ng] == sm.pat[ng]) ++ng;
-          if (ng >= req_ng) {
-            const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
-            ins2(my_b1, my_b2, sc);
+        if (dsml_state) {
+          const int u = min(max(primary_u, 0), kMaxUnits - 1);
+          const int p0 = eco_cur->pos0;
+          const int t0 = in->tokens[0], t1 = eco_cur->sib_tok, tout = vfb[sr];
+          const bool was = (dsml_state[u] >= 0 && dsml_state[u] == p0 && dsml_state[kMaxUnits + u] == t0);
+          const bool saw_dsml = (t0 == 128825 || t1 == 128825 || tout == 128825);
+          const bool saw_eos = (t1 == 1 || tout == 1);
+          if ((was || saw_dsml) && !saw_eos) {
+            dsml_state[u] = p0 + 2;
+            dsml_state[kMaxUnits + u] = tout;
+          } else if (was || saw_eos) {
+            dsml_state[u] = -1;
           }
-        }
-      }
-      const int hist_start = contiguous ? max(lo, req_ng - 1) : (lo + req_ng - 1);
-      const int hist_min = contiguous ? 0 : lo;
-      for (int j = hist_start + tid; j < P; j += blockDim.x) {
-        if (hist[j & kPldHistMask13] != p0) continue;
-        if (read_tok(j - 1) != p1) continue;
-        int ng = 2;
-        while (ng < max_m && j - ng >= hist_min && read_tok(j - ng) == sm.pat[ng]) ++ng;
-        if (ng >= req_ng) {
-          const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
-          ins2(my_b1, my_b2, sc);
-        }
-      }
-    }
-    reduce_top2(my_b1, my_b2, out1, out2);
-  };
-
-  // ---- Stage A: Depth-0 Agentic Copy Splice + DSpark Tail-Fill ----
-  {
-    unsigned long long d1 = 0ull, d2 = 0ull;
-    search_dual_top2(0, 4, d1, d2);
-    if (tid == 0 && d1 > 0ull) {
-      const int ng1 = (int)(d1 >> 32);
-      const int bj1 = (int)(d1 & 0xFFFFFFFFu);
-      const int lim1 = min(max_tot, cont_end(bj1) - bj1);
-      int m = 0;
-      float base_conf = 0.f;
-      float decay = decay_hi;
-      const int ng2 = (d2 > 0ull) ? (int)(d2 >> 32) : 0;
-      const bool valid_pair = (d2 > 0ull) && (ng2 >= min(ng1, 4));
-      if (lim1 >= 1) {
-        if (valid_pair) {
-          const int bj2 = (int)(d2 & 0xFFFFFFFFu);
-          const int lim_p = min(lim1, cont_end(bj2) - bj2);
-          int agree = 0;
-          while (agree < lim_p) {
-            const int t1 = read_tok(bj1 + 1 + agree);
-            const int t2 = read_tok(bj2 + 1 + agree);
-            if (t1 < 0 || t1 != t2) break;
-            ++agree;
+          bool th = (dsml_state[2 * kMaxUnits + u] >= 0 && dsml_state[2 * kMaxUnits + u] == p0 &&
+                     dsml_state[3 * kMaxUnits + u] == t0);
+          const int seq[3] = {t0, t1, tout};
+#pragma unroll
+          for (int q = 0; q < 3; ++q) {
+            if (seq[q] == 128821) th = true;
+            else if (seq[q] == 128822 || seq[q] == 1) th = false;
           }
-          if (agree >= 2) {
-            m = agree;
-            base_conf = (ng1 >= 6) ? 0.94f : ((ng1 >= 5) ? 0.90f : 0.84f);
-            decay = decay_hi;
-          } else if (ng1 >= 6 && ng1 >= ng2 + 2) {
-            // Best hit is a strictly longer unique suffix than the second hit.
-            const int cap_m = min(lim1, max_tot);
-            while (m < cap_m && read_tok(bj1 + 1 + m) >= 0) ++m;
-            base_conf = (ng1 >= 7) ? 0.90f : 0.86f;
-            decay = scale_decay(0.93f);
-          }
-        } else if (ng1 >= 5) {
-          const int cap_m = min(lim1, (ng1 >= 6) ? max_tot : min(max_tot, 10));
-          while (m < cap_m && read_tok(bj1 + 1 + m) >= 0) ++m;
-          base_conf = (ng1 >= 6) ? 0.90f : 0.80f;
-          decay = scale_decay((ng1 >= 6) ? 0.94f : 0.88f);
-        } else if (ng1 == 4 && (init_k == 0 || csurv[0] < 0.55f)) {
-          const int cap_m = min(lim1, 5);
-          while (m < cap_m && read_tok(bj1 + 1 + m) >= 0) ++m;
-          base_conf = 0.76f;
-          decay = scale_decay(0.86f);
-        }
-      }
-      if (m >= 1) {
-        // Walk while copy aligns with DSpark; at first divergence j < init_k, take copy only if
-        // csurv_copy(j) = base_conf * pow(decay, j) > surv[j] (never degrade strong DSpark predictions).
-        int div_j = -1;
-        float sc_j = base_conf;
-        for (int j = 0; j < m && j < init_k; ++j) {
-          if (read_tok(bj1 + 1 + j) != drafts[j]) {
-            div_j = j;
-            break;
-          }
-          sc_j *= decay;
-        }
-        const bool copy_wins = (div_j < 0) || (sc_j > surv[div_j]);
-        if (copy_wins) {
-          float p = base_conf;
-          for (int j = 0; j < m; ++j) {
-            const int cj = read_tok(bj1 + 1 + j);
-            ctok[j] = cj;
-            csurv[j] = (j < init_k && cj == drafts[j]) ? fmaxf(surv[j], p) : p;
-            p *= decay;
-          }
-          if (m < init_k) {
-            // Tail-Fill: if copy ends at m < init_k AND aligns with DSpark (c[m-1] == drafts[m-1]),
-            // keep DSpark's tail tokens m..init_k-1 (monotone survival); otherwise clear incompatible tail.
-            if (ctok[m - 1] == drafts[m - 1]) {
-              float prev_s = csurv[m - 1];
-              for (int j = m; j < init_k; ++j) {
-                ctok[j] = drafts[j];
-                const float sj = fminf(surv[j], prev_s);
-                csurv[j] = sj;
-                prev_s = sj;
-              }
-              for (int j = init_k; j < buf_cap; ++j) ctok[j] = 0, csurv[j] = empty_surv;
-            } else {
-              for (int j = m; j < buf_cap; ++j) ctok[j] = 0, csurv[j] = empty_surv;
-              sm.emitted = m;
-              sm.d0_stop = 1;
-            }
+          if (th) {
+            dsml_state[2 * kMaxUnits + u] = p0 + 2;
+            dsml_state[3 * kMaxUnits + u] = tout;
           } else {
-            for (int j = m; j < buf_cap; ++j) ctok[j] = 0, csurv[j] = empty_surv;
-            if (m > init_k) {
-              sm.emitted = m - init_k;
-              sm.d0_stop = 1;
-            }
+            dsml_state[2 * kMaxUnits + u] = -1;
           }
+        }
+        s_rescued = 1;
+        s_sib_row = sr;
+      }
+      // If k_sample walked past pr - 1 into shadow root row pr (when vfb[pr-1] == bonus == in->tokens[pr]),
+      // clamp dsml_state positions back to pos0 + acc_cnt with the committed token vfb[acc_cnt - 1].
+      if (!rescued && dsml_state && o.rows > pr) {
+        const int u = min(max(primary_u, 0), kMaxUnits - 1);
+        const int p_end = eco_cur->pos0 + acc_cnt;
+        const int t_end = vfb[acc_cnt - 1];
+        if (dsml_state[u] > p_end) {
+          dsml_state[u] = p_end;
+          dsml_state[kMaxUnits + u] = t_end;
+        }
+        if (dsml_state[2 * kMaxUnits + u] > p_end) {
+          dsml_state[2 * kMaxUnits + u] = p_end;
+          dsml_state[3 * kMaxUnits + u] = t_end;
         }
       }
-    }
-    __syncthreads();
-  }
-
-  // ---- Stage B: Post-base_k Dual-Window 20K Extension ----
-  if (sm.d0_stop != 0 || init_k < 2 || max_tot <= init_k) return;
-
-  const int max_ext_lim = max_tot - init_k;
-  const float last_s = csurv[init_k - 1];
-  const float trained_s = (init_k > kTrainedK) ? csurv[kTrainedK - 1] : 0.f;
-
-  if (last_s >= pld_thresh) {
-    unsigned long long b1 = 0ull, b2 = 0ull;
-    search_dual_top2(init_k, 3, b1, b2);
-    if (tid == 0 && b1 > 0ull) {
-      const int ng1 = (int)(b1 >> 32);
-      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
-      const int lim1 = min(max_ext_lim, cont_end(bj1) - bj1);
-      int avail = 0;
-      float decay = decay_hi;
-      const int ng2 = (b2 > 0ull) ? (int)(b2 >> 32) : 0;
-      const bool valid_pair = (b2 > 0ull) && (ng2 >= min(ng1, 4));
-      if (lim1 >= 1) {
-        if (valid_pair) {
-          const int bj2 = (int)(b2 & 0xFFFFFFFFu);
-          const int lim_p = min(lim1, cont_end(bj2) - bj2);
-          int agree = 0;
-          while (agree < lim_p) {
-            const int t1 = read_tok(bj1 + 1 + agree);
-            const int t2 = read_tok(bj2 + 1 + agree);
-            if (t1 < 0 || t1 != t2) break;
-            ++agree;
-          }
-          if (agree >= 2) {
-            avail = agree;
-            decay = decay_hi;
-          } else if (ng1 >= 4 && ng1 > ng2) {
-            const int cap_a = min((ng1 >= 6) ? max_ext_lim : 10, lim1);
-            while (avail < cap_a && read_tok(bj1 + 1 + avail) >= 0) ++avail;
-            decay = scale_decay((ng1 >= 6) ? 0.94f : 0.90f);
-          }
-        } else if (ng1 >= 4) {
-          const int cap_a = min((ng1 >= 6) ? max_ext_lim : ((ng1 == 5) ? 12 : 6), lim1);
-          while (avail < cap_a && read_tok(bj1 + 1 + avail) >= 0) ++avail;
-          decay = scale_decay((ng1 >= 6) ? 0.94f : ((ng1 == 5) ? 0.92f : 0.89f));
-        }
+      o.rows = acc_cnt;
+      o.step_rows = eco_cur->total_rows;
+      ss->count = acc_cnt;
+      ss->pos0 = eco_cur->pos0;
+      ss->bonus = in->force >= 0 ? in->force : bonus_tok;
+      eco_cur->rescued = rescued ? 1 : 0;
+      if (eco_stats) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&eco_stats[0]), 1ull);
+        if (rescued) atomicAdd(reinterpret_cast<unsigned long long*>(&eco_stats[1]), 1ull);
+        else if (acc_cnt >= 2) atomicAdd(reinterpret_cast<unsigned long long*>(&eco_stats[2]), 1ull);
+        else atomicAdd(reinterpret_cast<unsigned long long*>(&eco_stats[3]), 1ull);
       }
-      if (avail >= 3 || (avail == 2 && last_s >= 0.34f)) {
-        float p = fmaxf(last_s, 0.25f);
-        for (int q = 0; q < avail; ++q) {
-          p *= decay;
-          ctok[init_k + q] = read_tok(bj1 + 1 + q);
-          csurv[init_k + q] = p;
-        }
-        sm.emitted = avail;
-      }
-    }
-    __syncthreads();
-    // 1-gap skip-gram consensus across dual window.
-    if (sm.emitted == 0) {
-      if (tid == 0) {
-        const int take_k = min(init_k, 16);
-        const int nh = 16 - take_k;
-        for (int i = 0; i < nh; ++i) {
-          const int pos = P - (nh - 1) + i;
-          sm.ctx[i] = valid_pos(pos) ? read_tok(pos) : -1;
-        }
-        for (int i = 0; i < take_k; ++i) sm.ctx[nh + i] = ctok[init_k - take_k + i];
-      }
-      __syncthreads();
-      const int tail0 = sm.ctx[15], tail1 = sm.ctx[14];
-      unsigned long long sg1 = 0ull, sg2 = 0ull;
-      if (tail0 >= 0) {
-        for (int j = 12 + tid; j < pref_hi; j += blockDim.x) {
-          if (prefix[j] != tail0) continue;
-          const int tlen = (tail1 >= 0 && prefix[j - 1] == tail1) ? 2 : 1;
-          int best_sc = 0;
-          for (int c = 1; c <= 9 && (15 - tlen - c - 2) >= 0; ++c) {
-            const int a0 = sm.ctx[15 - tlen - c];
-            const int a1 = sm.ctx[15 - tlen - c - 1];
-            const int a2 = sm.ctx[15 - tlen - c - 2];
-            if ((a0 | a1 | a2) < 0) continue;
-            for (int g = 1; g <= 12 && (j - tlen - g - 2) >= 0; ++g) {
-              if (prefix[j - tlen - g] == a0 && prefix[j - tlen - g - 1] == a1 && prefix[j - tlen - g - 2] == a2) {
-                best_sc = 6 + tlen;
-                break;
-              }
-            }
-            if (best_sc > 0) break;
-          }
-          if (best_sc > 0) {
-            const unsigned long long sc = ((unsigned long long)best_sc << 32) | (unsigned int)j;
-            ins2(sg1, sg2, sc);
-          }
-        }
-        const int sg_min = contiguous ? 0 : lo;
-        const int sg_start = contiguous ? max(lo, 12) : (lo + 12);
-        for (int j = sg_start + tid; j < P; j += blockDim.x) {
-          if (hist[j & kPldHistMask13] != tail0) continue;
-          const int tlen = (tail1 >= 0 && read_tok(j - 1) == tail1) ? 2 : 1;
-          int best_sc = 0;
-          for (int c = 1; c <= 9 && (15 - tlen - c - 2) >= 0; ++c) {
-            const int a0 = sm.ctx[15 - tlen - c];
-            const int a1 = sm.ctx[15 - tlen - c - 1];
-            const int a2 = sm.ctx[15 - tlen - c - 2];
-            if ((a0 | a1 | a2) < 0) continue;
-            for (int g = 1; g <= 12 && (j - tlen - g - 2) >= sg_min; ++g) {
-              if (read_tok(j - tlen - g) == a0 && read_tok(j - tlen - g - 1) == a1 &&
-                  read_tok(j - tlen - g - 2) == a2) {
-                best_sc = 6 + tlen;
-                break;
-              }
-            }
-            if (best_sc > 0) break;
-          }
-          if (best_sc > 0) {
-            const unsigned long long sc = ((unsigned long long)best_sc << 32) | (unsigned int)j;
-            ins2(sg1, sg2, sc);
-          }
-        }
-      }
-      unsigned long long o1 = 0ull, o2 = 0ull;
-      reduce_top2(sg1, sg2, o1, o2);
-      if (tid == 0 && o1 > 0ull && o2 > 0ull) {
-        const int bj1 = (int)(o1 & 0xFFFFFFFFu);
-        const int bj2 = (int)(o2 & 0xFFFFFFFFu);
-        const int lim = min(max_ext_lim, min(cont_end(bj1) - bj1, cont_end(bj2) - bj2));
-        int agree = 0;
-        while (agree < lim) {
-          const int t1 = read_tok(bj1 + 1 + agree);
-          const int t2 = read_tok(bj2 + 1 + agree);
-          if (t1 < 0 || t1 != t2) break;
-          ++agree;
-        }
-        if (agree >= 3 || (agree == 2 && last_s >= 0.45f)) {
-          const float decay = scale_decay(0.94f);
-          float p = fmaxf(last_s, 0.25f);
-          for (int q = 0; q < agree; ++q) {
-            p *= decay;
-            ctok[init_k + q] = read_tok(bj1 + 1 + q);
-            csurv[init_k + q] = p;
-          }
-          sm.emitted = agree;
-        }
-      }
-    }
-    __syncthreads();
-    // 2-gram consensus across dual window.
-    if (sm.emitted == 0) {
-      unsigned long long n1 = 0ull, n2 = 0ull;
-      search_dual_top2(init_k, 2, n1, n2);
-      if (tid == 0 && n1 > 0ull && n2 > 0ull) {
-        const int bj1 = (int)(n1 & 0xFFFFFFFFu);
-        const int bj2 = (int)(n2 & 0xFFFFFFFFu);
-        const int lim = min(max_ext_lim, min(cont_end(bj1) - bj1, cont_end(bj2) - bj2));
-        int agree = 0;
-        while (agree < lim) {
-          const int t1 = read_tok(bj1 + 1 + agree);
-          const int t2 = read_tok(bj2 + 1 + agree);
-          if (t1 < 0 || t1 != t2) break;
-          ++agree;
-        }
-        if (agree >= 3) {
-          const float decay = scale_decay(0.92f);
-          float p = fmaxf(last_s, 0.25f);
-          for (int q = 0; q < agree; ++q) {
-            p *= decay;
-            ctok[init_k + q] = read_tok(bj1 + 1 + q);
-            csurv[init_k + q] = p;
-          }
-          sm.emitted = agree;
-        }
-      }
-    }
-    __syncthreads();
-    // Trim-back consensus when init_k > kTrainedK (e.g. 7 -> 6 or 5).
-    if (sm.emitted == 0 && init_k > kTrainedK && trained_s >= 0.35f && last_s < 0.75f) {
-      unsigned long long r1 = 0ull, r2 = 0ull;
-      const int ek6 = init_k - 1;
-      search_dual_top2(ek6, 3, r1, r2);
-      if (tid == 0 && r1 > 0ull && r2 > 0ull) {
-        const int ng1 = (int)(r1 >> 32), ng2 = (int)(r2 >> 32);
-        if (ng2 >= min(ng1, 4)) {
-          const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
-          const int lim = min(max_tot - ek6, min(cont_end(bj1) - bj1, cont_end(bj2) - bj2));
-          int agree = 0;
-          while (agree < lim) {
-            const int t1 = read_tok(bj1 + 1 + agree);
-            const int t2 = read_tok(bj2 + 1 + agree);
-            if (t1 < 0 || t1 != t2) break;
-            ++agree;
-          }
-          if (agree >= 4) {
-            float p = fmaxf(csurv[ek6 - 1], 0.30f);
-            for (int q = 0; q < agree; ++q) {
-              p *= decay_hi;
-              ctok[ek6 + q] = read_tok(bj1 + 1 + q);
-              csurv[ek6 + q] = p;
-            }
-            for (int q = ek6 + agree; q < buf_cap; ++q) ctok[q] = 0, csurv[q] = empty_surv;
-            sm.emitted = agree;
-          }
-        }
-      }
-      __syncthreads();
-      if (sm.emitted == 0) {
-        unsigned long long k1 = 0ull, k2 = 0ull;
-        search_dual_top2(kTrainedK, 3, k1, k2);
-        if (tid == 0 && k1 > 0ull && k2 > 0ull) {
-          const int ng1 = (int)(k1 >> 32), ng2 = (int)(k2 >> 32);
-          if (ng2 >= min(ng1, 4)) {
-            const int bj1 = (int)(k1 & 0xFFFFFFFFu), bj2 = (int)(k2 & 0xFFFFFFFFu);
-            const int lim = min(max_tot - kTrainedK, min(cont_end(bj1) - bj1, cont_end(bj2) - bj2));
-            int agree = 0;
-            while (agree < lim) {
-              const int t1 = read_tok(bj1 + 1 + agree);
-              const int t2 = read_tok(bj2 + 1 + agree);
-              if (t1 < 0 || t1 != t2) break;
-              ++agree;
-            }
-            if (agree >= 5) {
-              float p = fmaxf(trained_s, 0.30f);
-              for (int q = 0; q < agree; ++q) {
-                p *= decay_hi;
-                ctok[kTrainedK + q] = read_tok(bj1 + 1 + q);
-                csurv[kTrainedK + q] = p;
-              }
-              for (int q = kTrainedK + agree; q < buf_cap; ++q) ctok[q] = 0, csurv[q] = empty_surv;
-              sm.emitted = agree;
-            }
-          }
-        }
-      }
-    }
-  } else if (init_k > kTrainedK && trained_s >= 0.45f && last_s < 0.25f) {
-    unsigned long long b1 = 0ull, b2 = 0ull;
-    search_dual_top2(kTrainedK, 4, b1, b2);
-    if (tid == 0 && b1 > 0ull) {
-      const int ng1 = (int)(b1 >> 32);
-      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
-      const int lim1 = min(max_tot - kTrainedK, cont_end(bj1) - bj1);
-      int avail = 0;
-      if (lim1 >= 1) {
-        if (b2 > 0ull) {
-          const int bj2 = (int)(b2 & 0xFFFFFFFFu);
-          const int lim_p = min(lim1, cont_end(bj2) - bj2);
-          while (avail < lim_p) {
-            const int t1 = read_tok(bj1 + 1 + avail);
-            const int t2 = read_tok(bj2 + 1 + avail);
-            if (t1 < 0 || t1 != t2) break;
-            ++avail;
-          }
-        } else if (ng1 >= 5) {
-          const int cap_a = min(max_tot - kTrainedK, lim1);
-          while (avail < cap_a && read_tok(bj1 + 1 + avail) >= 0) ++avail;
-        }
-      }
-      if (avail >= 2) {
-        const float decay = scale_decay((ng1 >= 5) ? 0.94f : 0.88f);
-        float p = trained_s;
-        for (int q = 0; q < avail; ++q) {
-          p *= decay;
-          ctok[kTrainedK + q] = read_tok(bj1 + 1 + q);
-          csurv[kTrainedK + q] = p;
-        }
-        for (int q = kTrainedK + avail; q < buf_cap; ++q) ctok[q] = 0, csurv[q] = empty_surv;
-        sm.emitted = avail;
-      }
-    }
-  }
-}
-
-// Consensus PLD extension (~0.005 ms on GPU): extends DSpark's base_k drafts (5 or 7) up to cap <= 15.
-// pld_mode <= 12 (with allow_samp=0): preserves exact legacy greedy v12 behavior bit-for-bit.
-// pld_mode >= 13: dispatches to Hybrid Copy+DSpark PLD v13 (20K dual-window, sampled T>0 unlock, depth-0 splice + tail-fill).
-// Every extended draft is strictly verified by the exact target model: zero target quality change.
-__global__ void __launch_bounds__(256, 2)
-k_spec_pld_ext(const ops::StepIn* in, const ops::SpecState* ss, const int* drafts, const float* surv, int draft_rows,
-               int dynL, int* ctok, float* csurv, int cap, const int* pld_hist_all, const int* pld_lo_all,
-               const int* pld_prefix_all, const int* pld_prefix_len_all, const int* unit_to_slot, int nslots,
-               int pld_mode, float pld_thresh, int allow_samp) {
-  constexpr int kMask = kPldHistMask12;
-  constexpr int kTrainedK = dspark::kDraftModel;  // 5
-  __shared__ PldSmem sm;
-  const int raw_u = in->slot[0];
-  int sl = 0;
-  if (unit_to_slot && raw_u >= 0 && raw_u < kMaxUnits) sl = unit_to_slot[raw_u];
-  if (sl < 0 || sl >= nslots) sl = 0;
-  const int* pld_hist = pld_hist_all + (size_t)sl * kPldHistCap;
-  const int* pld_lo = pld_lo_all + sl;
-  const int dr = (dynL > 0 && draft_rows > kTrainedK && ss->count - 1 < dynL) ? kTrainedK : draft_rows;
-  const int base_k = min(dr, max(0, in->max_drafts));
-  if (pld_mode >= 13) {
-    const int eff_cap = (in->max_drafts > 0) ? cap : 0;
-    const int* pref = pld_prefix_all ? (pld_prefix_all + (size_t)sl * kPldPrefixCap) : nullptr;
-    const int plen = pld_prefix_len_all ? pld_prefix_len_all[sl] : 0;
-    pld_ext_v13_block(sm, drafts, surv, base_k, eff_cap, ss->pos0 + ss->count, in->pos_end, in->samp[0].temperature,
-                      allow_samp, pld_thresh, pld_hist, *pld_lo, pref, plen, ctok, csurv, 0.f);
-    return;
-  }
-  const int tid = threadIdx.x;
-  if (tid < kDecodeRows) {
-    if (tid < base_k) {
-      ctok[tid] = drafts[tid];
-      csurv[tid] = surv[tid];
     } else {
-      ctok[tid] = 0;
-      csurv[tid] = 0.f;
+      eco_cur->rescued = 0;
     }
+    if (eco_res_h) eco_res_h[in->step % ops::kOutSlots] = *eco_cur;
   }
-  if (tid == 0) sm.emitted = 0;
   __syncthreads();
-  const float temp = in->samp[0].temperature;
-  const bool greedy = !(temp > 0.f);
-  const bool pld_allowed = greedy || (allow_samp != 0);
-  const float decay_hi = greedy ? 0.96f : fmaxf(0.80f, 0.94f - 0.12f * temp);
-  auto scale_d = [&](float d_greedy) -> float {
-    return greedy ? d_greedy : fmaxf(0.76f, d_greedy * (decay_hi / 0.96f));
-  };
-  const int P = ss->pos0 + ss->count;
-  const bool adaptive = (pld_mode == 7);
-  const bool consensus = (pld_mode >= 8 && pld_mode <= 12);
-  const bool use_sg = (pld_mode >= 9 && pld_mode <= 12);
-  const bool use_ng2 = (pld_mode >= 10 && pld_mode <= 12);
-  const bool use_v11 = (pld_mode == 11);
-  const bool use_v12 = (pld_mode == 12);
-  const int min_ng = (adaptive || consensus) ? 3 : pld_mode;
-  const bool can_ext = pld_allowed && pld_mode >= 4 && in->max_drafts > 0 && base_k >= 2 && cap > base_k &&
-                       (P + base_k + 1 < in->pos_end);
-  if (!can_ext) return;
+  if (s_rescued && mh) {
+    // Copy sp.mh[sib_row] -> sp.mh[1] (15360 bf16 = 30720 B = 1920 uint4s) for DSpark accept()
+    uint4* dst = reinterpret_cast<uint4*>(mh + (size_t)1 * dspark::kMainK);
+    const uint4* src = reinterpret_cast<const uint4*>(mh + (size_t)s_sib_row * dspark::kMainK);
+    constexpr int kU4 = (dspark::kMainK * 2) / 16;
+    for (int i = tid; i < kU4; i += blockDim.x) dst[i] = src[i];
+  }
+}
 
-  auto ins2 = [](unsigned long long& b1, unsigned long long& b2, unsigned long long sc) {
-    if (sc == 0ull) return;
-    const int sj = (int)(sc & 0xFFFFFFFFu);
-    const int j1 = (int)(b1 & 0xFFFFFFFFu);
-    const int d1 = sj > j1 ? (sj - j1) : (j1 - sj);
-    if (sc > b1) {
-      if (b1 > 0ull && d1 >= 2) b2 = b1;
-      b1 = sc;
-    } else if (sc > b2 && d1 >= 2) {
-      b2 = sc;
-    }
-  };
-
-  auto reduce_top2 = [&](unsigned long long my_b1, unsigned long long my_b2, unsigned long long& out1,
-                         unsigned long long& out2) {
-    for (int o = 16; o > 0; o >>= 1) {
-      const unsigned long long o1 = __shfl_xor_sync(0xffffffffu, my_b1, o);
-      const unsigned long long o2 = __shfl_xor_sync(0xffffffffu, my_b2, o);
-      ins2(my_b1, my_b2, o1);
-      ins2(my_b1, my_b2, o2);
-    }
-    if ((tid & 31) == 0) {
-      sm.b1[tid >> 5] = my_b1;
-      sm.b2[tid >> 5] = my_b2;
-    }
-    __syncthreads();
-    out1 = 0ull;
-    out2 = 0ull;
-    if (tid == 0) {
-      for (int w = 0; w < 8; ++w) {
-        ins2(out1, out2, sm.b1[w]);
-        ins2(out1, out2, sm.b2[w]);
+// Wave 5 Phase H: Incremental O(count) bidirectional KV synchronization between primary_u and shadow_u (0 LOCAL).
+//   - If sibling rescued: commits exact tok2 KV at pos0 + 1 from shadow_u -> primary_u (0 primary d1 residue!).
+//   - Otherwise: syncs newly committed [pos0 .. pos0 + count - 1] from primary_u -> shadow_u (0 sibling residue!).
+__global__ void __launch_bounds__(128, 2) k_eco_kv_sync(const Spec::EcoKvPtrs* __restrict__ kv,
+                                                        const ops::EcoStepPlan* __restrict__ eco_cur,
+                                                        const ops::SpecState* __restrict__ ss) {
+  const int pu = eco_cur->primary_u;
+  const int su = eco_cur->shadow_u;
+  if (su < 0 || su == pu) return;
+  const bool rescued = eco_cur->rescued != 0;
+  const int src_u = rescued ? su : pu;
+  const int dst_u = rescued ? pu : su;
+  const int p_beg = rescued ? (ss->pos0 + 1) : ss->pos0;
+  const int p_cnt = rescued ? 1 : ss->count;
+  if (p_cnt <= 0 || p_beg < 0) return;
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  if (b < kLayers) {
+    const uint8_t* s_kv = kv->ring_kv[b] + (size_t)src_u * kRingKvBytes;
+    uint8_t* d_kv = kv->ring_kv[b] + (size_t)dst_u * kRingKvBytes;
+    const uint8_t* s_sc = kv->ring_sc[b] + (size_t)src_u * kRingScBytes;
+    uint8_t* d_sc = kv->ring_sc[b] + (size_t)dst_u * kRingScBytes;
+    for (int j = 0; j < p_cnt; ++j) {
+      const int rslot = (p_beg + j) & (attn::kRing - 1);
+      if (tid < 32) {
+        reinterpret_cast<uint4*>(d_kv + (size_t)rslot * kHead)[tid] =
+            reinterpret_cast<const uint4*>(s_kv + (size_t)rslot * kHead)[tid];
       }
+      if (tid < 16) d_sc[(size_t)rslot * 16 + tid] = s_sc[(size_t)rslot * 16 + tid];
     }
-  };
-
-  auto search_suffix_top2 = [&](int end_k, int req_ng, unsigned long long& out1, unsigned long long& out2) {
-    unsigned long long my_b1 = 0ull, my_b2 = 0ull;
-    const int max_m = min(end_k + 1, 8);
-    int pat[8];
-    for (int i = 0; i < end_k && i < 8; ++i) pat[i] = ctok[end_k - 1 - i];
-    if (end_k < 8) pat[end_k] = pld_hist[P & kMask];
-    const int lo = max(*pld_lo, P - 4096);
-    for (int j = lo + req_ng - 1 + tid; j < P; j += blockDim.x) {
-      if (pld_hist[j & kMask] != pat[0]) continue;
-      if (pld_hist[(j - 1) & kMask] != pat[1]) continue;
-      int ng = 2;
-      while (ng < max_m && pld_hist[(j - ng) & kMask] == pat[ng]) ++ng;
-      if (ng >= req_ng) {
-        const unsigned long long sc = ((unsigned long long)ng << 32) | (unsigned int)j;
-        ins2(my_b1, my_b2, sc);
-      }
-    }
-    reduce_top2(my_b1, my_b2, out1, out2);
-  };
-
-  if (csurv[base_k - 1] >= pld_thresh) {
-    unsigned long long b1 = 0ull, b2 = 0ull;
-    search_suffix_top2(base_k, min_ng, b1, b2);
-    if (tid == 0 && b1 > 0ull) {
-      const int ng1 = (int)(b1 >> 32);
-      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
-      const int max_lim = min(min(cap - base_k, P - bj1), in->pos_end - 1 - (P + base_k));
-      if (consensus) {
-        int avail = 0;
-        float decay = scale_d(0.96f);
-        const int ng2 = (b2 > 0ull) ? (int)(b2 >> 32) : 0;
-        const bool valid_pair = (b2 > 0ull) && (ng2 >= min(ng1, 4));
-        if (valid_pair) {
-          const int bj2 = (int)(b2 & 0xFFFFFFFFu);
-          const int lim = min(max_lim, P - bj2);
-          int agree = 0;
-          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-          if (agree >= 2) {
-            avail = agree;
-            decay = scale_d(0.96f);
-          } else if (ng1 >= 6 && ng2 < 5) {
-            avail = min(5, max_lim);
-            decay = scale_d(0.92f);
+  } else {
+    const int k = b - kLayers;
+    if (k >= kKvSlots) return;
+    const float* s_ck = kv->carry_kv[k] + (size_t)src_u * KvSrc::kCarryStride;
+    float* d_ck = kv->carry_kv[k] + (size_t)dst_u * KvSrc::kCarryStride;
+    const float* s_cs = kv->carry_sc[k] + (size_t)src_u * KvSrc::kCarryStride;
+    float* d_cs = kv->carry_sc[k] + (size_t)dst_u * KvSrc::kCarryStride;
+    const int ratio = kv->ratio[k];
+    const int max_cap = kv->max_cap[k];
+    for (int j = 0; j < p_cnt; ++j) {
+      const int p = p_beg + j;
+      const int cslot = p & 15;
+      // carry: kHead = 512 floats = 128 float4s -> 1 float4 per thread!
+      reinterpret_cast<float4*>(d_ck + (size_t)cslot * kHead)[tid] =
+          reinterpret_cast<const float4*>(s_ck + (size_t)cslot * kHead)[tid];
+      reinterpret_cast<float4*>(d_cs + (size_t)cslot * kHead)[tid] =
+          reinterpret_cast<const float4*>(s_cs + (size_t)cslot * kHead)[tid];
+      if ((p + 1) % ratio == 0) {
+        const int cj = p / ratio;
+        if (cj >= 0 && cj < max_cap) {
+          if (tid < 16) {
+            reinterpret_cast<uint4*>(kv->ckv[k] + (size_t)dst_u * kv->ckv_stride[k] + (size_t)cj * 256)[tid] =
+                reinterpret_cast<const uint4*>(kv->ckv[k] + (size_t)src_u * kv->ckv_stride[k] + (size_t)cj * 256)[tid];
           }
-        } else if (ng1 >= 5) {
-          avail = min((ng1 >= 6) ? 6 : 4, max_lim);
-          decay = scale_d((ng1 >= 6) ? 0.94f : 0.90f);
-        } else if (use_v11 && b2 == 0ull && ng1 == 4 && csurv[base_k - 1] >= 0.45f) {
-          avail = min(4, max_lim);
-          decay = scale_d(0.88f);
-        }
-        if (avail >= 3 || (avail == 2 && csurv[base_k - 1] >= 0.40f)) {
-          float p = fmaxf(csurv[base_k - 1], 0.25f);
-          for (int q = 0; q < avail; ++q) {
-            p *= decay;
-            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
-            csurv[base_k + q] = p;
+          if (tid < 32) {
+            kv->csc[k][(size_t)dst_u * kv->csc_stride[k] + (size_t)cj * 32 + tid] =
+                kv->csc[k][(size_t)src_u * kv->csc_stride[k] + (size_t)cj * 32 + tid];
           }
-          sm.emitted = avail;
-        }
-      } else {
-        const bool ok_ng = !adaptive || ng1 >= 4 || (csurv[base_k - 1] >= fmaxf(pld_thresh, 0.40f));
-        if (ok_ng) {
-          int max_ext = cap - base_k;
-          if (adaptive) {
-            if (ng1 == 3) max_ext = min(max_ext, 4);
-            else if (ng1 == 4) max_ext = min(max_ext, 6);
+          if (tid < 4) {
+            reinterpret_cast<uint4*>(kv->ik[k] + (size_t)dst_u * kv->ik_stride[k] + (size_t)cj * 64)[tid] =
+                reinterpret_cast<const uint4*>(kv->ik[k] + (size_t)src_u * kv->ik_stride[k] + (size_t)cj * 64)[tid];
           }
-          const int avail = min(max_ext, max_lim);
-          if (avail >= 1) {
-            const float decay = scale_d((ng1 >= 6) ? 0.96f : ((ng1 == 5) ? 0.92f : ((ng1 == 4) ? 0.85f : 0.78f)));
-            float p = csurv[base_k - 1];
-            for (int q = 0; q < avail; ++q) {
-              p *= decay;
-              ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
-              csurv[base_k + q] = p;
-            }
-            sm.emitted = avail;
+          if (tid < 4) {
+            kv->iksc[k][(size_t)dst_u * kv->iksc_stride[k] + (size_t)cj * 4 + tid] =
+                kv->iksc[k][(size_t)src_u * kv->iksc_stride[k] + (size_t)cj * 4 + tid];
           }
         }
-      }
-    }
-    __syncthreads();
-    if (use_sg && sm.emitted == 0) {
-      int ctx[16];
-      const int nh = 16 - base_k;
-      for (int i = 0; i < nh; ++i) ctx[i] = pld_hist[(P - (nh - 1) + i) & kMask];
-      for (int i = 0; i < base_k; ++i) ctx[nh + i] = ctok[i];
-      const int tail0 = ctx[15], tail1 = ctx[14];
-      const int lo = max(*pld_lo, P - 4096);
-      unsigned long long sg1 = 0ull, sg2 = 0ull;
-      for (int j = lo + 12 + tid; j < P; j += blockDim.x) {
-        if (pld_hist[j & kMask] != tail0) continue;
-        const int tlen = (pld_hist[(j - 1) & kMask] == tail1) ? 2 : 1;
-        int best_sc = 0;
-        for (int c = 1; c <= 9 && (15 - tlen - c - 2) >= 0; ++c) {
-          const int a0 = ctx[15 - tlen - c];
-          const int a1 = ctx[15 - tlen - c - 1];
-          const int a2 = ctx[15 - tlen - c - 2];
-          for (int g = 1; g <= 12 && (j - tlen - g - 2) >= lo; ++g) {
-            if (pld_hist[(j - tlen - g) & kMask] == a0 && pld_hist[(j - tlen - g - 1) & kMask] == a1 &&
-                pld_hist[(j - tlen - g - 2) & kMask] == a2) {
-              best_sc = 6 + tlen;
-              break;
-            }
-          }
-          if (best_sc > 0) break;
-        }
-        if (best_sc > 0) {
-          const unsigned long long sc = ((unsigned long long)best_sc << 32) | (unsigned int)j;
-          ins2(sg1, sg2, sc);
-        }
-      }
-      unsigned long long o1 = 0ull, o2 = 0ull;
-      reduce_top2(sg1, sg2, o1, o2);
-      if (tid == 0 && o1 > 0ull && o2 > 0ull) {
-        const int bj1 = (int)(o1 & 0xFFFFFFFFu);
-        const int bj2 = (int)(o2 & 0xFFFFFFFFu);
-        const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-        if (agree >= 3 || (agree == 2 && csurv[base_k - 1] >= 0.45f)) {
-          const float decay = scale_d(0.94f);
-          float p = fmaxf(csurv[base_k - 1], 0.25f);
-          for (int q = 0; q < agree; ++q) {
-            p *= decay;
-            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
-            csurv[base_k + q] = p;
-          }
-          sm.emitted = agree;
-        }
-      }
-    }
-    __syncthreads();
-    if (use_ng2 && sm.emitted == 0) {
-      unsigned long long n1 = 0ull, n2 = 0ull;
-      search_suffix_top2(base_k, 2, n1, n2);
-      if (tid == 0 && n1 > 0ull && n2 > 0ull) {
-        const int bj1 = (int)(n1 & 0xFFFFFFFFu);
-        const int bj2 = (int)(n2 & 0xFFFFFFFFu);
-        const int lim = min(min(min(cap - base_k, P - bj1), P - bj2), in->pos_end - 1 - (P + base_k));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-        if (agree >= 3) {
-          const float decay = scale_d(0.92f);
-          float p = fmaxf(csurv[base_k - 1], 0.25f);
-          for (int q = 0; q < agree; ++q) {
-            p *= decay;
-            ctok[base_k + q] = pld_hist[(bj1 + 1 + q) & kMask];
-            csurv[base_k + q] = p;
-          }
-          sm.emitted = agree;
-        }
-      }
-    }
-    __syncthreads();
-    if (use_v12 && sm.emitted == 0 && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.35f &&
-        csurv[base_k - 1] < 0.75f) {
-      unsigned long long r1 = 0ull, r2 = 0ull;
-      const int ek6 = base_k - 1;
-      search_suffix_top2(ek6, 3, r1, r2);
-      if (tid == 0 && r1 > 0ull && r2 > 0ull) {
-        const int ng1 = (int)(r1 >> 32), ng2 = (int)(r2 >> 32);
-        if (ng2 >= min(ng1, 4)) {
-          const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
-          const int lim = min(min(min(cap - ek6, P - bj1), P - bj2), in->pos_end - 1 - (P + ek6));
-          int agree = 0;
-          while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-          if (agree >= 4) {
-            const float decay = scale_d(0.96f);
-            float p = fmaxf(csurv[ek6 - 1], 0.30f);
-            for (int q = 0; q < agree; ++q) {
-              p *= decay;
-              ctok[ek6 + q] = pld_hist[(bj1 + 1 + q) & kMask];
-              csurv[ek6 + q] = p;
-            }
-            for (int q = ek6 + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
-            sm.emitted = agree;
-          }
-        }
-      }
-      __syncthreads();
-      if (sm.emitted == 0) {
-        unsigned long long k1 = 0ull, k2 = 0ull;
-        search_suffix_top2(kTrainedK, 3, k1, k2);
-        if (tid == 0 && k1 > 0ull && k2 > 0ull) {
-          const int ng1 = (int)(k1 >> 32), ng2 = (int)(k2 >> 32);
-          if (ng2 >= min(ng1, 4)) {
-            const int bj1 = (int)(k1 & 0xFFFFFFFFu), bj2 = (int)(k2 & 0xFFFFFFFFu);
-            const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
-            int agree = 0;
-            while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-            if (agree >= 5) {
-              const float decay = scale_d(0.96f);
-              float p = fmaxf(csurv[kTrainedK - 1], 0.30f);
-              for (int q = 0; q < agree; ++q) {
-                p *= decay;
-                ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
-                csurv[kTrainedK + q] = p;
-              }
-              for (int q = kTrainedK + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
-              sm.emitted = agree;
-            }
-          }
-        }
-      }
-    }
-    __syncthreads();
-    if (use_v11 && sm.emitted == 0 && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.55f &&
-        csurv[base_k - 1] < 0.40f) {
-      unsigned long long r1 = 0ull, r2 = 0ull;
-      search_suffix_top2(kTrainedK, 4, r1, r2);
-      if (tid == 0 && r1 > 0ull && r2 > 0ull) {
-        const int bj1 = (int)(r1 & 0xFFFFFFFFu), bj2 = (int)(r2 & 0xFFFFFFFFu);
-        const int lim = min(min(min(cap - kTrainedK, P - bj1), P - bj2), in->pos_end - 1 - (P + kTrainedK));
-        int agree = 0;
-        while (agree < lim && pld_hist[(bj1 + 1 + agree) & kMask] == pld_hist[(bj2 + 1 + agree) & kMask]) ++agree;
-        if (agree >= 3) {
-          const float decay = scale_d(0.95f);
-          float p = csurv[kTrainedK - 1];
-          for (int q = 0; q < agree; ++q) {
-            p *= decay;
-            ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
-            csurv[kTrainedK + q] = p;
-          }
-          for (int q = kTrainedK + agree; q < kDecodeRows; ++q) csurv[q] = 0.f;
-          sm.emitted = agree;
-        }
-      }
-    }
-  } else if ((adaptive || consensus) && base_k > kTrainedK && csurv[kTrainedK - 1] >= 0.45f &&
-             csurv[base_k - 1] < 0.25f) {
-    unsigned long long b1 = 0ull, b2 = 0ull;
-    search_suffix_top2(kTrainedK, 4, b1, b2);
-    if (tid == 0 && b1 > 0ull) {
-      const int ng1 = (int)(b1 >> 32);
-      const int bj1 = (int)(b1 & 0xFFFFFFFFu);
-      const int max_lim = min(min(cap - kTrainedK, P - bj1), in->pos_end - 1 - (P + kTrainedK));
-      int avail = 0;
-      if (consensus && b2 > 0ull) {
-        const int bj2 = (int)(b2 & 0xFFFFFFFFu);
-        const int lim = min(max_lim, P - bj2);
-        while (avail < lim && pld_hist[(bj1 + 1 + avail) & kMask] == pld_hist[(bj2 + 1 + avail) & kMask]) ++avail;
-      } else if (!consensus || ng1 >= 5) {
-        const int max_ext = (ng1 >= 5) ? (cap - kTrainedK) : min(cap - kTrainedK, 6);
-        avail = min(max_ext, max_lim);
-      }
-      if (avail >= 2) {
-        const float decay = scale_d((ng1 >= 5) ? 0.94f : 0.88f);
-        float p = csurv[kTrainedK - 1];
-        for (int q = 0; q < avail; ++q) {
-          p *= decay;
-          ctok[kTrainedK + q] = pld_hist[(bj1 + 1 + q) & kMask];
-          csurv[kTrainedK + q] = p;
-        }
-        for (int q = kTrainedK + avail; q < kDecodeRows; ++q) csurv[q] = 0.f;
-        sm.emitted = avail;
       }
     }
   }
 }
 
-// Phase 4A: Multi-session GPU PLD v13 for batch spec steps (gridDim.x = sp.bents, blockDim.x = 256).
-// Each CTA k processes session k independently using ONLY its own slot's pld_prefix[sl] + pld_hist[sl],
-// respecting cap_k = min(ops::kDrafts, in->scap[k]) and in->spos_end[k], with zero CPU-GPU sync.
-__global__ void __launch_bounds__(256, 2)
-k_spec_pld_ext_batch(const ops::StepIn* in, const ops::SpecState* ss, const int* tok0, int tok_stride,
-                     const float* surv0, int surv_stride, int draft_rows_b, int* btok, float* bsurv,
-                     const int* pld_hist_all, const int* pld_lo_all, const int* pld_prefix_all,
-                     const int* pld_prefix_len_all, const int* unit_to_slot, int nslots, int pld_mode,
-                     float pld_thresh, int allow_samp, int out_stride = kDecodeRows) {
-  __shared__ PldSmem sm;
-  const int k = blockIdx.x;
-  if (k >= ops::kMaxSess || k >= in->nsess || !in->sess_on[k]) return;
-  const int raw_u = in->sess_slot[k];
-  int sl = k;
-  if (unit_to_slot && raw_u >= 0 && raw_u < kMaxUnits) sl = unit_to_slot[raw_u];
-  if (sl < 0 || sl >= nslots) sl = (nslots > 0) ? (k % nslots) : 0;
-  const int cap_k = min(out_stride - 1, max(0, in->scap[k]));
-  const int base_k = min(draft_rows_b, cap_k);
-  const int P = ss[k].pos0 + ss[k].count;
-  const int* hist = pld_hist_all + (size_t)sl * kPldHistCap;
-  const int lo = pld_lo_all[sl];
-  const int* pref = pld_prefix_all ? (pld_prefix_all + (size_t)sl * kPldPrefixCap) : nullptr;
-  const int plen = pld_prefix_len_all ? pld_prefix_len_all[sl] : 0;
-  (void)pld_mode;
-  pld_ext_v13_block(sm, tok0 + k * tok_stride, surv0 + k * surv_stride, base_k, cap_k, P, in->spos_end[k],
-                    in->samp[k].temperature, allow_samp, pld_thresh, hist, lo, pref, plen, btok + k * out_stride,
-                    bsurv + k * out_stride, -1.f, out_stride);
+// One-time committed prefix [0 .. pos0 - 1] clone from primary_u -> shadow_u at solo decode start (0 LOCAL).
+__global__ void __launch_bounds__(128, 2) k_eco_kv_clone_prefix(const Spec::EcoKvPtrs* __restrict__ kv, int src_u,
+                                                                int dst_u, int pos0) {
+  if (src_u < 0 || dst_u < 0 || src_u == dst_u || pos0 <= 0) return;
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  if (b < kLayers) {
+    const uint8_t* s_kv = kv->ring_kv[b] + (size_t)src_u * kRingKvBytes;
+    uint8_t* d_kv = kv->ring_kv[b] + (size_t)dst_u * kRingKvBytes;
+    const uint8_t* s_sc = kv->ring_sc[b] + (size_t)src_u * kRingScBytes;
+    uint8_t* d_sc = kv->ring_sc[b] + (size_t)dst_u * kRingScBytes;
+    const int n_ring = pos0 < attn::kRing ? pos0 : attn::kRing;
+    const int p0 = pos0 - n_ring;
+    for (int j = 0; j < n_ring; ++j) {
+      const int rslot = (p0 + j) & (attn::kRing - 1);
+      if (tid < 32) {
+        reinterpret_cast<uint4*>(d_kv + (size_t)rslot * kHead)[tid] =
+            reinterpret_cast<const uint4*>(s_kv + (size_t)rslot * kHead)[tid];
+      }
+      if (tid < 16) d_sc[(size_t)rslot * 16 + tid] = s_sc[(size_t)rslot * 16 + tid];
+    }
+  } else {
+    const int k = b - kLayers;
+    if (k >= kKvSlots) return;
+    const float* s_ck = kv->carry_kv[k] + (size_t)src_u * KvSrc::kCarryStride;
+    float* d_ck = kv->carry_kv[k] + (size_t)dst_u * KvSrc::kCarryStride;
+    const float* s_cs = kv->carry_sc[k] + (size_t)src_u * KvSrc::kCarryStride;
+    float* d_cs = kv->carry_sc[k] + (size_t)dst_u * KvSrc::kCarryStride;
+    for (int cslot = 0; cslot < 16; ++cslot) {
+      reinterpret_cast<float4*>(d_ck + (size_t)cslot * kHead)[tid] =
+          reinterpret_cast<const float4*>(s_ck + (size_t)cslot * kHead)[tid];
+      reinterpret_cast<float4*>(d_cs + (size_t)cslot * kHead)[tid] =
+          reinterpret_cast<const float4*>(s_cs + (size_t)cslot * kHead)[tid];
+    }
+    const int ratio = kv->ratio[k];
+    const int n_comp = min(pos0 / ratio, kv->max_cap[k]);
+    const uint8_t* s_ckv = kv->ckv[k] + (size_t)src_u * kv->ckv_stride[k];
+    uint8_t* d_ckv = kv->ckv[k] + (size_t)dst_u * kv->ckv_stride[k];
+    const uint8_t* s_csc = kv->csc[k] + (size_t)src_u * kv->csc_stride[k];
+    uint8_t* d_csc = kv->csc[k] + (size_t)dst_u * kv->csc_stride[k];
+    const uint8_t* s_ik = kv->ik[k] + (size_t)src_u * kv->ik_stride[k];
+    uint8_t* d_ik = kv->ik[k] + (size_t)dst_u * kv->ik_stride[k];
+    const uint8_t* s_iksc = kv->iksc[k] + (size_t)src_u * kv->iksc_stride[k];
+    uint8_t* d_iksc = kv->iksc[k] + (size_t)dst_u * kv->iksc_stride[k];
+    for (int cj = 0; cj < n_comp; ++cj) {
+      if (tid < 16) reinterpret_cast<uint4*>(d_ckv + (size_t)cj * 256)[tid] =
+          reinterpret_cast<const uint4*>(s_ckv + (size_t)cj * 256)[tid];
+      if (tid < 32) d_csc[(size_t)cj * 32 + tid] = s_csc[(size_t)cj * 32 + tid];
+      if (tid < 4) reinterpret_cast<uint4*>(d_ik + (size_t)cj * 64)[tid] =
+          reinterpret_cast<const uint4*>(s_ik + (size_t)cj * 64)[tid];
+      if (tid < 4) d_iksc[(size_t)cj * 4 + tid] = s_iksc[(size_t)cj * 4 + tid];
+    }
+  }
 }
 
-// After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts or ext_cap
-// for PLD, its rows below pos_end); then the step is published.
-__global__ void k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts, const float* surv,
-                            ops::SampleOut* outs, const float* cf, int ext_cap, float ext_thresh, StepMs16 ms16,
-                            int draft_rows, int dynL, int allow_samp = 0, int pld_v13 = 0, int defer_pub = 0) {
-  if (threadIdx.x != 0) return;
-  ops::SampleOut& o = outs[in->step % ops::kOutSlots];
-  const int P = ss->pos0 + ss->count;
-  const bool greedy = !(in->samp[0].temperature > 0.f);
-  const bool pld_ok = greedy || (allow_samp != 0);
-  const int dr = (dynL > 0 && draft_rows > dspark::kDraftModel && ss->count - 1 < dynL) ? dspark::kDraftModel : draft_rows;
-  const int base_k = min(dr, max(0, in->max_drafts));
-  const int raw_cap = (in->max_drafts > 0 && pld_ok && ext_cap > base_k) ? ext_cap : min(ops::kDrafts, in->max_drafts);
-  const int maxk = min(min(raw_cap, kDecodeRows - 1), in->pos_end - 1 - P);
-  int k = 0;
-  if (ext_cap > base_k && pld_ok && ms16.mode == 1) {
-    float e = 1.f, best = 1.f / ms16.ms[0];
-    for (int n = 1; n <= maxk; ++n) {
-      if (surv[n - 1] <= 0.f) break;
-      e += surv[n - 1];
-      const float r = e / ms16.ms[n];
-      if (r > best) best = r, k = n;
+// Standalone ring-sync kernel for unit testing zero-KV-pollution rollback & commit.
+__global__ void __launch_bounds__(128, 2) k_eco_kv_sync_ring_test(uint8_t* ring_kv_base, uint8_t* ring_sc_base,
+                                                                  int n_layers, size_t layer_kv_stride,
+                                                                  size_t layer_sc_stride, int src_u, int dst_u,
+                                                                  int pos0, int count) {
+  const int b = blockIdx.x;
+  const int tid = threadIdx.x;
+  if (b >= n_layers || src_u < 0 || dst_u < 0 || src_u == dst_u || count <= 0) return;
+  const uint8_t* s_kv = ring_kv_base + (size_t)b * layer_kv_stride + (size_t)src_u * kRingKvBytes;
+  uint8_t* d_kv = ring_kv_base + (size_t)b * layer_kv_stride + (size_t)dst_u * kRingKvBytes;
+  const uint8_t* s_sc = ring_sc_base + (size_t)b * layer_sc_stride + (size_t)src_u * kRingScBytes;
+  uint8_t* d_sc = ring_sc_base + (size_t)b * layer_sc_stride + (size_t)dst_u * kRingScBytes;
+  for (int j = 0; j < count; ++j) {
+    const int rslot = (pos0 + j) & (attn::kRing - 1);
+    if (tid < 32) {
+      reinterpret_cast<uint4*>(d_kv + (size_t)rslot * kHead)[tid] =
+          reinterpret_cast<const uint4*>(s_kv + (size_t)rslot * kHead)[tid];
     }
-  } else if (ext_cap > base_k && pld_ok && ms16.mode == 2) {
-    const int base_max = min(maxk, base_k);
-    while (k < base_max && surv[k] >= in->thresh && (!pld_v13 || surv[k] > 0.f)) ++k;
-    if (k == base_k && maxk > base_k && surv[base_k] > 0.f) {
-      float e = 1.f;
-      for (int j = 0; j < base_k; ++j) e += surv[j];
-      float best = e / ms16.ms[base_k];
-      for (int n = base_k + 1; n <= maxk; ++n) {
-        if (surv[n - 1] <= 0.f) break;
+    if (tid < 16) d_sc[(size_t)rslot * 16 + tid] = s_sc[(size_t)rslot * 16 + tid];
+  }
+}
+
+// After the draft pass: the drafts the next step verifies, by the gate (ops.h; at most max_drafts, its
+// rows below pos_end); then optional EcoSpec sibling admission (embed cosine filter); then publication.
+__global__ void __launch_bounds__(32, 1) k_spec_next(const ops::StepIn* in, ops::SpecState* ss, const int* drafts,
+                                                     const float* surv, ops::SampleOut* outs, const float* cf,
+                                                     const int32_t* dsml_state, float think_thresh,
+                                                     const dspark::EcoSibPair* eco_sib, const uint16_t* embed,
+                                                     const int* eco_shadow_u, ops::EcoStepPlan* eco_next,
+                                                     ops::EcoStepPlan* eco_out_h, float eco_max_ms, float eco_min_p,
+                                                     float eco_base_ms, float eco_exp_ms) {
+  const int lane = threadIdx.x & 31;
+  int k = 0;
+  int P = 0;
+  int prim_tok = -1;
+  int sib_tok = -1;
+  float prim_prob = 0.f;
+  float sib_prob = 0.f;
+  int primary_u = 0;
+  int shadow_u = -1;
+  int root_tok = 0;
+  if (lane == 0) {
+    ops::SampleOut& o = outs[in->step % ops::kOutSlots];
+    P = ss->pos0 + ss->count;
+    const int maxk = min(min(ops::kDrafts, in->max_drafts), in->pos_end - 1 - P);
+    float eff_thresh = in->thresh;
+    if (dsml_state && think_thresh > eff_thresh) {
+      const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
+      if (dsml_state[2 * kMaxUnits + u] == P && dsml_state[3 * kMaxUnits + u] == ss->bonus)
+        eff_thresh = think_thresh;
+    }
+    if (in->gate == ops::kGateRatio) {
+      // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
+      float e = 1.f, best = 1.f / in->step_ms[0];
+      for (int n = 1; n <= maxk; ++n) {
         e += surv[n - 1];
-        const float r = e / ms16.ms[n];
+        const float r = e / in->step_ms[n];
         if (r > best) best = r, k = n;
       }
+    } else if (in->gate == ops::kGateMarginal) {
+      while (k < maxk && surv[k] >= eff_thresh * (in->step_ms[k + 1] - in->step_ms[k])) ++k;
+    } else {
+      while (k < maxk && surv[k] >= eff_thresh) ++k;
     }
-  } else if (in->gate == ops::kGateRatio) {
-    // a step emits 1 + its accepted drafts, and d_1 .. d_n are all accepted with probability survival[n - 1]
-    const int base_max = min(maxk, base_k);
-    float e = 1.f, best = 1.f / in->step_ms[0];
-    for (int n = 1; n <= base_max; ++n) {
-      if (pld_v13 && !(surv[n - 1] > 0.f)) break;
-      e += surv[n - 1];
-      const float r = e / in->step_ms[n];
-      if (r > best) best = r, k = n;
-    }
-    if ((pld_v13 ? (k == base_max || k == base_k) : (k == base_k)) && maxk > k) {
-      const float th2 = ext_thresh >= 0.f ? ext_thresh : 0.15f;
-      while (k < maxk && surv[k] >= th2 && (!pld_v13 || surv[k] > 0.f)) ++k;
-    }
-  } else if (in->gate == ops::kGateMarginal) {
-    const int base_max = min(maxk, base_k);
-    while (k < base_max && surv[k] >= in->thresh * (in->step_ms[k + 1] - in->step_ms[k]) && (!pld_v13 || surv[k] > 0.f))
-      ++k;
-    if ((pld_v13 ? (k == base_max || k == base_k) : (k == base_k)) && maxk > k) {
-      const float th2 = ext_thresh >= 0.f ? ext_thresh : in->thresh * (in->step_ms[min(base_k, ops::kDrafts)] - in->step_ms[max(0, min(base_k, ops::kDrafts) - 1)]);
-      while (k < maxk && surv[k] >= th2 && (!pld_v13 || surv[k] > 0.f)) ++k;
-    }
-  } else if (in->gate == ops::kGateNet) {
-    const int base_max = min(maxk, base_k);
-    const float lam = in->thresh;
-    float e = 1.f;
-    float best_net = e - lam * in->step_ms[0];
-    float prev_v = 1.f;
-    for (int n = 1; n <= base_max; ++n) {
-      if (pld_v13 && !(surv[n - 1] > 0.f)) break;
-      float v = surv[n - 1];
-      if (!(v >= 0.f)) v = 0.f;
-      if (v > prev_v) v = prev_v;
-      prev_v = v;
-      e += v;
-      const float net = e - lam * in->step_ms[n];
-      if (net > best_net) best_net = net, k = n;
-    }
-    if ((pld_v13 ? (k == base_max || k == base_k) : (k == base_k)) && maxk > k) {
-      const float th2 = ext_thresh >= 0.f ? ext_thresh : 0.15f;
-      while (k < maxk && surv[k] >= th2 && (!pld_v13 || surv[k] > 0.f)) ++k;
-    }
-  } else {
-    while (k < maxk) {
-      if (pld_v13 && !(surv[k] > 0.f)) break;
-      const float th = (k >= base_k && ext_thresh >= 0.f) ? ext_thresh : in->thresh;
-      if (!(surv[k] >= th)) break;
-      ++k;
+    ss->next_rows = 1 + k;
+    ss->next_pos0 = P;
+    ss->next_tok[0] = ss->bonus;
+    for (int j = 1; j < ops::kSessTok; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
+    o.next_rows = 1 + k;
+    o.next_pos0 = P;
+    for (int j = 0; j < ops::kSessTok; ++j) o.next_tok[j] = ss->next_tok[j];
+    for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
+    if (cf)
+      for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
+    if (eco_next) {
+      primary_u = in->slot[0];
+      shadow_u = eco_shadow_u ? *eco_shadow_u : -1;
+      root_tok = ss->bonus;
+      prim_tok = k >= 1 ? drafts[0] : -1;
+      if (eco_sib) {
+        prim_prob = eco_sib->prob1;
+        sib_tok = eco_sib->tok2;
+        sib_prob = eco_sib->prob2;
+        if (sib_tok == prim_tok && eco_sib->tok1 != prim_tok) {
+          sib_tok = eco_sib->tok1;
+          sib_prob = eco_sib->prob1;
+        }
+      }
     }
   }
-  ss->next_rows = 1 + k;
-  ss->next_pos0 = P;
-  ss->next_tok[0] = ss->bonus;
-  for (int j = 1; j < kMaxRows; ++j) ss->next_tok[j] = j <= k ? drafts[j - 1] : 0;
-  ss->next_tree.on = 0;
-  o.next_rows = 1 + k;
-  o.next_pos0 = P;
-  o.tree_on = 0;
-  for (int j = 0; j < 8; ++j) o.tree_parent[j] = (int8_t)(j - 1);
-  for (int j = 0; j < kMaxRows; ++j) o.next_tok[j] = ss->next_tok[j];
-  for (int j = 0; j < ops::kDrafts; ++j) o.drafts[j] = drafts[j], o.survival[j] = surv[j];
-  if (cf)
-    for (int j = 0; j < 16; ++j) o.cf[j] = cf[j];
-  if (!defer_pub) {
+  if (eco_next) {
+    k = __shfl_sync(0xffffffffu, k, 0);
+    P = __shfl_sync(0xffffffffu, P, 0);
+    prim_tok = __shfl_sync(0xffffffffu, prim_tok, 0);
+    sib_tok = __shfl_sync(0xffffffffu, sib_tok, 0);
+    sib_prob = __shfl_sync(0xffffffffu, sib_prob, 0);
+    primary_u = __shfl_sync(0xffffffffu, primary_u, 0);
+    shadow_u = __shfl_sync(0xffffffffu, shadow_u, 0);
+    const bool cand_ok = (embed != nullptr && shadow_u >= 0 && shadow_u != primary_u && k >= 1 &&
+                          (1 + k + 2) <= ops::kLowRows && prim_tok >= 0 && prim_tok < kVocab &&
+                          sib_tok >= 0 && sib_tok < kVocab && sib_tok != prim_tok && sib_prob >= eco_min_p);
+    float cos_sim = 0.f;
+    if (cand_ok) cos_sim = eco_embed_cos_warp(embed, prim_tok, sib_tok, lane);
+    if (lane == 0) {
+      ops::EcoStepPlan pl{};
+      pl.primary_rows = 1 + k;
+      pl.total_rows = 1 + k;
+      pl.pos0 = P;
+      pl.primary_u = primary_u;
+      pl.shadow_u = shadow_u;
+      pl.root_tok = root_tok;
+      pl.prim_tok = prim_tok;
+      pl.sib_tok = sib_tok;
+      pl.prim_prob = prim_prob;
+      pl.sib_prob = sib_prob;
+      pl.embed_cos = cos_sim;
+      if (cand_ok) {
+        const ops::EcoFilterResult fr = ops::eco_filter_sibling_embed(
+            1 + k + 1, sib_prob, cos_sim, kTopK, eco_max_ms, eco_min_p, eco_base_ms, eco_exp_ms);
+        pl.est_marginal_ms = fr.est_marginal_ms;
+        if (fr.admit) {
+          pl.active = 1;
+          pl.sib_root_row = 1 + k;
+          pl.sib_row = 2 + k;
+          pl.total_rows = 3 + k;
+        }
+      }
+      *eco_next = pl;
+      if (eco_out_h) eco_out_h[in->step % ops::kOutSlots] = pl;
+    }
+  }
+  if (lane == 0) {
+    ops::SampleOut& o = outs[in->step % ops::kOutSlots];
     __threadfence_system();
     st_release_sys_u32(&o.seq, in->step + 1);
   }
@@ -1413,33 +706,199 @@ struct IfHandles {
   cudaGraphConditionalHandle h[ops::kMaxSess];
   int n;  // entries with an if node (the batch graph's bents); the others' handles do not exist
 };
+struct WideNd {
+  int n = 0;
+  int t[4]{};
+  int nd[4]{};
+};
+__host__ __device__ inline int pick_wide_nd(int S, int def_nd, const WideNd& w) {
+  int out = def_nd;
+  for (int i = 0; i < w.n; ++i)
+    if (S >= w.t[i]) out = w.nd[i];
+  return out < 1 ? 1 : out > def_nd ? def_nd : out;
+}
+WideNd parse_wide_nd(int def_nd) {
+  WideNd w{};
+  const char* e = getenv("DSGB10_DRAFT_WIDE_ND");
+  if (!e || !*e) return w;
+  const char* p = e;
+  while (*p && w.n < 4) {
+    int th = 0, nd = 0, used = 0;
+    if (std::sscanf(p, "%d:%d%n", &th, &nd, &used) != 2 || th < 1 || nd < 1 || nd > def_nd)
+      die("spec: DSGB10_DRAFT_WIDE_ND=%s (expected T1:N1[,T2:N2] with 1 <= N <= %d)", e, def_nd);
+    w.t[w.n] = th, w.nd[w.n] = nd, ++w.n;
+    p += used;
+    if (*p == ',') ++p;
+    else if (*p) die("spec: DSGB10_DRAFT_WIDE_ND=%s", e);
+  }
+  return w;
+}
+__global__ void k_accept_wide_prep(const ops::StepIn* in, const ops::SpecState* ss, int* acc_pos, int* bstart,
+                                   int R_body) {
+  static_assert(ops::kMaxSess <= 256, "k_accept_wide_prep: 256 threads cover kMaxSess");
+  const int t = threadIdx.x;
+  if (t < ops::kMaxSess && t < in->nsess && in->sess_on[t]) bstart[t] = ss[t].pos0 + ss[t].count - 1;
+  for (int r = t; r < R_body; r += blockDim.x) {
+    int p = -1;
+    if (r < in->rows) {
+      const int k = in->sess[r];
+      if (in->pos[r] < ss[k].pos0 + ss[k].count) p = in->pos[r];
+    }
+    acc_pos[r] = p;
+  }
+}
+
+__global__ void k_prefill_acc_pos(const ops::StepIn* in, int* acc_pos, int R_body) {
+  for (int r = threadIdx.x; r < R_body; r += blockDim.x) acc_pos[r] = r < in->rows ? in->pos[r] : -1;
+}
+
+// Zero-stack device arithmetic matching ops::wide_bucket_rows(i) for all 30 buckets (avoids 240B local stack array!).
+__device__ __forceinline__ int dev_wide_bucket_rows(int i) {
+  if (i < 4) return 20 + 4 * i;
+  if (i < 8) return 40 + 8 * (i - 4);
+  if (i < 16) return 80 + 16 * (i - 8);
+  return 224 + 32 * (i - 16);
+}
+__device__ __forceinline__ int dev_spec_body(int R) {
+  if (R <= kDecodeRows) return R - 1;
+  int i = 0;
+  while (i < ops::kNumWideBuckets - 1 && dev_wide_bucket_rows(i) < R) ++i;
+  return kDecodeRows + i;
+}
+__device__ __forceinline__ int dev_spec_body_rows(int R) {
+  return R <= kDecodeRows ? R : dev_wide_bucket_rows(dev_spec_body(R) - kDecodeRows);
+}
+__device__ __forceinline__ int dev_copy_fit(int n, int xb) {
+  if (!xb) return n;
+  while (n > ops::kLowRows - 1) {
+    const int R = 1 + n;
+    if (R <= kDecodeRows) return ops::kLowRows - 1;
+    const int b = dev_spec_body(R) - kDecodeRows;
+    if (b < 24 && ((xb >> b) & 1)) return n;
+    n = (b > 0 ? dev_wide_bucket_rows(b - 1) : kDecodeRows) - 1;
+  }
+  return n;
+}
+__device__ __forceinline__ int dev_spec_copy_pick(const ops::StepIn& d, int k, const ops::SpecState& s, int avail, int* at) {
+  for (int w = 0; w < ops::kCopyWin; ++w) {
+    const ops::CopyWin& c = d.copy[w];
+    if (c.ent != k || c.n < 2 || c.off < 0 || c.off + c.n > ops::kCopyTok) continue;
+    const int off = s.next_pos0 - c.pos0;
+    if (off < 0 || off >= c.n - 1) return 0;
+    const int32_t* t = d.copy_tok + c.off + off;
+    if (t[0] != s.next_tok[0]) return 0;
+    int n = c.n - 1 - off;
+    if (n > c.max) n = c.max;
+    if (n > d.spos_end[k] - 1 - s.next_pos0) n = d.spos_end[k] - 1 - s.next_pos0;
+    if (n > avail) n = avail;
+    n = dev_copy_fit(n, d.copy_on >> 8);
+    const int nk = s.next_rows < 1 ? 1 : s.next_rows > ops::kSessTok ? ops::kSessTok : s.next_rows;
+    if (c.mode & 1)
+      for (int j = 1; j < nk && j <= n; ++j)
+        if (s.next_tok[j] != t[j]) return 0;
+    if (!(c.mode & ops::kCopyModeJumpForward) && n < nk) return 0;
+    *at = c.off + off + 1;
+    return n;
+  }
+  return 0;
+}
+__device__ __forceinline__ int dev_spec_batch_layout(ops::StepIn& d, const ops::SpecState* ss, int* row0) {
+  const int ns = d.nsess < 1 ? 1 : d.nsess > ops::kMaxSess ? ops::kMaxSess : d.nsess;
+  int R = 0, base = 0, cap = 0;
+  if (d.copy_on) {
+    for (int k = 0; k < ns; ++k)
+      if (d.sess_on[k]) base += ss[k].next_rows < 1 ? 1 : ss[k].next_rows > ops::kSessTok ? ops::kSessTok : ss[k].next_rows;
+    cap = d.copy_cap;
+    if (base > kDecodeRows && dev_spec_body_rows(base) > cap) cap = dev_spec_body_rows(base);
+    if (cap > kMaxRows) cap = kMaxRows;
+  }
+  for (int k = 0; k < ns; ++k) {
+    row0[k] = R;
+    if (!d.sess_on[k]) continue;
+    int nk = ss[k].next_rows;
+    nk = nk < 1 ? 1 : nk > ops::kSessTok ? ops::kSessTok : nk;
+    if (d.copy_on) {
+      base -= nk;
+      int at = 0;
+      int nc = dev_spec_copy_pick(d, k, ss[k], cap - R - base - 1, &at);
+      if (nc > 0) {
+        for (int j = 0; j <= nc && R < kMaxRows; ++j, ++R) {
+          d.tokens[R] = j ? d.copy_tok[at + j - 1] : ss[k].next_tok[0];
+          d.pos[R] = ss[k].next_pos0 + j;
+          d.slot[R] = d.sess_slot[k];
+          d.sess[R] = k;
+        }
+        continue;
+      }
+    }
+    for (int j = 0; j < nk && R < kMaxRows; ++j, ++R) {
+      d.tokens[R] = ss[k].next_tok[j];
+      d.pos[R] = ss[k].next_pos0 + j;
+      d.slot[R] = d.sess_slot[k];
+      d.sess[R] = k;
+    }
+  }
+  for (int k = ns; k < ops::kMaxSess; ++k) row0[k] = 0;
+  if (R < 1) R = 1;
+  d.rows = R;
+  return R;
+}
+
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
-                                int has_hhead, cudaGraphConditionalHandle h_head, int total_bodies, int cert_bodies,
-                                int cert_sampled, int cert_mode2, uint32_t* cert_active, uint32_t* cert_fb_flag,
-                                uint8_t* skip_ix_d, uint32_t* tetris_valid_taps, IfHandles hif,
-                                cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask, int xbase,
-                                int cgm) {
-  constexpr int n = sizeof(ops::StepIn) / 4;
+                                const __grid_constant__ IfHandles hif, cudaGraphConditionalHandle hpass,
+                                const __grid_constant__ IfHandles hchk, int ndb, const __grid_constant__ WideNd wn,
+                                int xmask, int xbase, int cgm, int wide_acc) {
+  __shared__ int s_R, s_B, s_S, s_ndb_s;
   const uint32_t slot = *counter % ops::kInSlots;
-  for (int i = threadIdx.x; i < n; i += blockDim.x)
-    reinterpret_cast<uint32_t*>(d)[i] = reinterpret_cast<const volatile uint32_t*>(ring + slot)[i];
+  const ops::StepIn* src = ring + slot;
+  const int spec_mode = *reinterpret_cast<const volatile int32_t*>(&src->spec);
+  const int copy_on = *reinterpret_cast<const volatile int32_t*>(&src->copy_on);
+  // Wave 3B: zero-penalty compact copy — skip row arrays when kSpecVerify (device lays them out from ss),
+  // copy only [0..B) when kSpecGiven, and skip copy_tok[1024] when copy_on == 0.
+  if (spec_mode != ops::kSpecVerify) {
+    const int r_raw = *reinterpret_cast<const volatile int32_t*>(&src->rows);
+    const int R_in = r_raw < 1 ? 1 : (r_raw > kMaxRows ? kMaxRows : r_raw);
+    const int B_in = dev_spec_body_rows(R_in);
+    for (int r = threadIdx.x; r < B_in; r += blockDim.x) {
+      d->tokens[r] = reinterpret_cast<const volatile int32_t*>(src->tokens)[r];
+      d->pos[r] = reinterpret_cast<const volatile int32_t*>(src->pos)[r];
+      d->slot[r] = reinterpret_cast<const volatile int32_t*>(src->slot)[r];
+      d->sess[r] = reinterpret_cast<const volatile int32_t*>(src->sess)[r];
+    }
+  }
+  constexpr int w_beg = (int)(offsetof(ops::StepIn, e_wait) / 4);
+  constexpr int w_nocopy = (int)(offsetof(ops::StepIn, copy) / 4);
+  constexpr int w_full = (int)(sizeof(ops::StepIn) / 4);
+  const int w_end = copy_on ? w_full : w_nocopy;
+  const volatile uint32_t* sp = reinterpret_cast<const volatile uint32_t*>(src);
+  uint32_t* dp = reinterpret_cast<uint32_t*>(d);
+  for (int i = w_beg + threadIdx.x; i < w_end; i += blockDim.x) dp[i] = sp[i];
   __syncthreads();
   if (threadIdx.x == 0) {
-    if (d->spec == ops::kSpecVerify) ops::spec_batch_layout(*d, ss, row0);  // spec_batch.h
+    if (d->spec == ops::kSpecVerify) dev_spec_batch_layout(*d, ss, row0);
     else ops::spec_batch_row0(*d, row0);  // a given step: the host's layout, one row per entry on
-    for (int k = 0; k < ops::kMaxSess; ++k)
-      for (int j = 0; j < dspark::kMaxAcc; ++j) stab[k * dspark::kMaxAcc + j] = d->sess_slot[k];
-    const int S = ops::spec_batch_passes(*d, bent, pstab, ndb);
+    const int ns = d->nsess < 1 ? 1 : d->nsess > ops::kMaxSess ? ops::kMaxSess : d->nsess;
+    int S = 0;
+    for (int k = 0; k < ns; ++k)
+      if (d->sess_on[k]) bent[S++] = k;
+    for (int c = S; c < ops::kMaxSess; ++c) bent[c] = 0;
+    const int ndb_s = pick_wide_nd(S, ndb, wn);
+    const int R_cur = d->rows < 1 ? 1 : (d->rows > kMaxRows ? kMaxRows : d->rows);
+    s_R = R_cur;
+    s_B = dev_spec_body_rows(R_cur);
+    s_S = S;
+    s_ndb_s = ndb_s;
     *counter += 1;
-    int body = ops::spec_body(d->rows);  // wide64: a bucket's body past kDecodeRows
+    int body = dev_spec_body(d->rows);  // wide64: a bucket's body past kDecodeRows
     // copy drafts (DSGB10_EXACT_SOLO): a wide step of ONE entry's rows (a copy step) takes its bucket's exact body
     if (cgm) {  // the copy graph: bodies 0 .. xbase - 1 run 1 .. xbase rows, then the exact buckets of the mask
       if (d->rows <= xbase) {
         body = d->rows - 1;
       } else {  // the smallest exact bucket that holds the rows (the layout keeps a copy step to those: copy_fit)
         int bi = d->rows > kDecodeRows ? body - kDecodeRows : 0, top = 0;
-        for (int i = 0; i < ops::kNumWideBuckets; ++i)
+        constexpr int kXBits = ops::kNumWideBuckets < 24 ? ops::kNumWideBuckets : 24;
+        for (int i = 0; i < kXBits; ++i)
           if ((xmask >> i) & 1) top = i;
         while (bi < top && !((xmask >> bi) & 1)) ++bi;
         if (bi > top) bi = top;
@@ -1447,139 +906,34 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
         for (int i = 0; i < bi; ++i) j += (xmask >> i) & 1;
         body = xbase + j;
       }
-    } else if (xmask && S == 1 && d->rows > kDecodeRows && ((xmask >> (body - kDecodeRows)) & 1)) {
+    } else if (xmask && S == 1 && d->rows > kDecodeRows && (body - kDecodeRows) < 24 &&
+               ((xmask >> (body - kDecodeRows)) & 1)) {
       int j = 0;
       for (int i = 0; i < body - kDecodeRows; ++i) j += (xmask >> i) & 1;
       body = xbase + j;
     }
-    bool ok = false;
-    if (cert_bodies > 0 && body < cert_bodies && d->rows >= 1 && d->rows <= cert_bodies) {
-      ok = true;
-      for (int r = 0; ok && r < d->rows; ++r) {
-        const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        ok = ops::cert_row_ok(sp, cert_sampled != 0, cert_mode2 != 0);
-      }
-    }
-    if (cert_active) *cert_active = ok ? 1u : 0u;
-    if (cert_fb_flag) *cert_fb_flag = 0u;
-    if (skip_ix_d) {
-      int mp = 0;
-      for (int r = 0; r < d->rows; ++r) mp = max(mp, d->pos[r]);
-      skip_ix_d[0] = (uint8_t)(mp <= 511);   // ratio=1: (mp+1)/1 <= 512 (kIdxTopk)
-      skip_ix_d[1] = (uint8_t)(mp <= 1024);  // ratio=2: (mp+1)/2 <= 512 (kIdxTopk)
-    }
-    if (tetris_valid_taps) *tetris_valid_taps = 0u;
     cudaGraphSetConditional(hsw, (unsigned)body);
-    if (has_hhead) cudaGraphSetConditional(h_head, ok ? (unsigned)(total_bodies + body) : (unsigned)body);
-    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
+    const bool skip_if = wide_acc && !cgm && d->rows > kDecodeRows && body < xbase;
+    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
-}
-
-// MoE-TETRIS (DSGB10_TETRIS=1): strictly causal commit of ONLY accepted/committed rows (TVD=0.0, BINV=1).
-__global__ void __launch_bounds__(32)
-k_tetris_commit_solo(const ops::StepIn* in, const ops::SpecState* ss, tetris::TetrisSlotState* states,
-                     const tetris::TetrisStepMasks* masks, int nstates) {
-  if (threadIdx.x != 0) return;
-  const int sl = in->slot[0];
-  if (sl < 0 || sl >= nstates) return;
-  tetris::tetris_commit_slot(states[sl], masks->masks, 0, ss->count, masks->valid_taps);
-}
-
-__global__ void __launch_bounds__(32)
-k_tetris_commit_batch(const ops::StepIn* in, const ops::SpecState* ss, const int* row0,
-                      tetris::TetrisSlotState* states, const tetris::TetrisStepMasks* masks, int nstates) {
-  const int k = threadIdx.x;
-  if (k >= ops::kMaxSess || k >= in->nsess || !in->sess_on[k]) return;
-  const int sl = in->sess_slot[k];
-  if (sl < 0 || sl >= nstates) return;
-  tetris::tetris_commit_slot(states[sl], masks->masks, row0[k], ss[k].count, masks->valid_taps);
-}
-
-// Early verified token publisher when DSGB10_VERIFIED_PUBLISH > 0 and DSGB10_BATCH_ACC == 0.
-__global__ void k_ver_pub(const ops::StepIn* in, uint32_t* ver_seq) {
-  if (threadIdx.x != 0) return;
-  __threadfence_system();
-  st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
-}
-
-// Batched accept prep for spec_batch_graph: updates bstart[k] for all active entries, compacts all
-// accepted rows into ab_src/pos/slot (<= kMaxRows), populates the first chunk (8, 16, 64, or 128 rows),
-// and drives h_acc_sw / h_acc_wh.
-__global__ void k_accept_batch_init(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* bstart,
-                                    int* ab_src, int* ab_pos, int* ab_slot, int* ab_csrc, int* ab_cpos, int* ab_cslot,
-                                    int* ab_meta, cudaGraphConditionalHandle h_acc_sw,
-                                    cudaGraphConditionalHandle h_acc_wh, uint32_t* ver_seq) {
-  if (threadIdx.x != 0) return;
-  if (ver_seq) {
-    __threadfence_system();
-    st_release_sys_u32(ver_seq + (in->step % ops::kOutSlots) * 16, in->step + 1);
+  __syncthreads();
+  // Parallel exact-B pad fill + stab + pstab across all 128 threads (zero kMaxRows tail work)
+  const int R_cur = s_R, B_cur = s_B, S_cur = s_S, ndb_s = s_ndb_s;
+  const int32_t lt = d->tokens[R_cur - 1], lp = d->pos[R_cur - 1], lsl = d->slot[R_cur - 1], lse = d->sess[R_cur - 1];
+  for (int r = R_cur + threadIdx.x; r < B_cur; r += blockDim.x) {
+    d->tokens[r] = lt;
+    d->pos[r] = lp;
+    d->slot[r] = lsl;
+    d->sess[r] = lse;
   }
-  int N = 0;
-  for (int k = 0; k < ops::kMaxSess && k < in->nsess; ++k) {
-    if (!in->sess_on[k]) continue;
-    const int cnt = ss[k].count;
-    const int p0 = ss[k].pos0;
-    bstart[k] = p0 + cnt - 1;
-    const int r0 = row0[k];
-    const int sl = in->sess_slot[k];
-    for (int j = 0; j < cnt && N < kMaxRows; ++j) {
-      ab_src[N] = r0 + j;
-      ab_pos[N] = p0 + j;
-      ab_slot[N] = sl;
-      ++N;
-    }
+  for (int i = threadIdx.x; i < ops::kMaxSess * dspark::kMaxAcc; i += blockDim.x)
+    stab[i] = d->sess_slot[i / dspark::kMaxAcc];
+  for (int i = threadIdx.x; i < ops::kMaxSess * ndb_s; i += blockDim.x) {
+    const int c = i / ndb_s;
+    pstab[i] = c < S_cur ? d->sess_slot[bent[c]] : 0;
   }
-  const int cap0 = N <= 8 ? 8 : (N <= 16 ? 16 : (N <= 64 ? 64 : 128));
-  const int c0 = min(N, cap0);
-  for (int i = 0; i < cap0; ++i) {
-    ab_csrc[i] = i < c0 ? ab_src[i] : 0;
-    ab_cpos[i] = i < c0 ? ab_pos[i] : -1;
-    ab_cslot[i] = i < c0 ? ab_slot[i] : 0;
-  }
-  ab_meta[0] = N;
-  ab_meta[1] = c0;
-  ab_meta[2] = c0;
-  cudaGraphSetConditional(h_acc_sw, N <= 8 ? 0u : (N <= 16 ? 1u : (N <= 64 ? 2u : 3u)));
-  cudaGraphSetConditional(h_acc_wh, c0 < N ? 1u : 0u);
-}
-
-__global__ void k_accept_batch_next(const int* ab_src, const int* ab_pos, const int* ab_slot, int* ab_csrc,
-                                    int* ab_cpos, int* ab_cslot, int* ab_meta, cudaGraphConditionalHandle h_acc_wh) {
-  if (threadIdx.x != 0) return;
-  const int N = ab_meta[0], off = ab_meta[1];
-  const int c = min(128, max(0, N - off));
-  for (int i = 0; i < 128; ++i) {
-    ab_csrc[i] = i < c ? ab_src[off + i] : 0;
-    ab_cpos[i] = i < c ? ab_pos[off + i] : -1;
-    ab_cslot[i] = i < c ? ab_slot[off + i] : 0;
-  }
-  ab_meta[1] = off + c;
-  ab_meta[2] = c;
-  cudaGraphSetConditional(h_acc_wh, off + c < N ? 1u : 0u);
-}
-
-// Select active sessions that can actually use draft proposals (maxk > 0) after accept updates SpecState.
-// Populates compact bent/pstab tables and sets hpass = Sd (0 = empty no-draft body, 1..bents = draft passes).
-__global__ void k_spec_draft_select(const ops::StepIn* in, const ops::SpecState* ss, int* bent, int* pstab,
-                                    cudaGraphConditionalHandle hpass, int ndb, int skip_zero) {
-  if (threadIdx.x != 0) return;
-  const int ns = min(max(in->nsess, 1), ops::kMaxSess);
-  int Sd = 0;
-  for (int k = 0; k < ns; ++k) {
-    if (!in->sess_on[k]) continue;
-    if (skip_zero) {
-      const int P = ss[k].pos0 + ss[k].count;
-      const int maxk = max(0, min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P));
-      if (maxk <= 0) continue;
-    }
-    bent[Sd] = k;
-    const int sl = in->sess_slot[k];
-    for (int j = 0; j < ndb; ++j) pstab[Sd * ndb + j] = sl;
-    ++Sd;
-  }
-  cudaGraphSetConditional(hpass, (unsigned)Sd);
 }
 
 // After the draft pass over the entries: each entry k on, the drafts its rows of the next step verify,
@@ -1589,189 +943,129 @@ __global__ void k_spec_draft_select(const ops::StepIn* in, const ops::SpecState*
 // ignores it). tok0 / surv0: entry 0's drafts and survival in the draft module's batch results, entry
 // k's a stride on.
 __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss, const int* tok0, int tok_stride,
-                                      const float* surv0, int surv_stride, ops::SampleOut* outs,
-                                      const tetris::TetrisSlotState* tetris_states = nullptr,
-                                      tetris::TetrisParams tetris_params = {}, int tetris_nstates = 0,
-                                      int pld_ext_on = -1) {
-  constexpr int kMaxBatchDrafts = ops::kSessTok - 1;
+                                      const float* surv0, int surv_stride, ops::SampleOut* outs) {
   const int k = threadIdx.x;
   __shared__ int sn[ops::kMaxSess];
-  __shared__ int smaxk[ops::kMaxSess];
-  __shared__ float ssv[ops::kMaxSess][kMaxBatchDrafts];
-  __shared__ uint32_t svq[ops::kMaxSess][kMaxBatchDrafts];
+  __shared__ float ssv[ops::kMaxSess][ops::kDrafts];
   const bool on = k < ops::kMaxSess && k < in->nsess && in->sess_on[k];
-  const bool pld_wide = pld_ext_on >= 0 ? (pld_ext_on != 0) : (tok_stride >= kDecodeRows && tok_stride != dspark::kIdsStride);
-  const int dlim = pld_wide ? kMaxBatchDrafts : ops::kDrafts;
   int n = 0;
-  int maxk = 0;
   if (on) {
     const float* surv = surv0 + k * surv_stride;
     const ops::SpecState& s = ss[k];
     const int P = s.pos0 + s.count;
-    maxk = max(0, min(min(dlim, in->scap[k]), in->spos_end[k] - 1 - P));
+    const int maxk = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
     const float thresh = in->sthresh[k];
-    const float pld_th = fminf(thresh, 0.12f);
-    if (in->gate == ops::kGateRatio) {
-      const int bmax = min(maxk, ops::kDrafts);
+    if (in->rbudget > kDecodeRows && in->wide_use_thresh) {
+      // Wide steps: let all drafts >= DSGB10_WIDE_THRESH reach the global wide cost-ratio optimizer so free pad rows pack 100%.
+      while (n < maxk && surv[n] >= thresh) ++n;
+    } else if (in->gate == ops::kGateRatio) {
       float e = 1.f, best = 1.f / in->step_ms[0];
-      for (int j = 1; j <= bmax; ++j) {
-        if (pld_wide && !(surv[j - 1] > 0.f)) break;
+      for (int j = 1; j <= maxk; ++j) {
         e += surv[j - 1];
         const float r = e / in->step_ms[j];
         if (r > best) best = r, n = j;
       }
-      while (n >= bmax && n < maxk && surv[n] >= pld_th) ++n;
     } else if (in->gate == ops::kGateMarginal) {
-      const int bmax = min(maxk, ops::kDrafts);
-      while (n < bmax && surv[n] >= thresh * (in->step_ms[n + 1] - in->step_ms[n]) && (!pld_wide || surv[n] > 0.f)) ++n;
-      while (n >= bmax && n < maxk && surv[n] >= pld_th) ++n;
+      while (n < maxk && surv[n] >= thresh * (in->step_ms[n + 1] - in->step_ms[n])) ++n;
     } else {
-      while (n < maxk && (!pld_wide || surv[n] > 0.f) && surv[n] >= (n >= dspark::kDraftModel && pld_wide ? pld_th : thresh)) ++n;
+      while (n < maxk && surv[n] >= thresh) ++n;
     }
-    uint32_t prev_q = 1000000u;
-    bool bad = false;
-    for (int j = 0; j < kMaxBatchDrafts; ++j) {
-      const float v = (maxk > 0 && j < maxk) ? surv[j] : 0.f;
-      ssv[k][j] = v;
-      if (bad || j >= maxk || !isfinite(v) || (pld_wide && !(v > 0.f))) {
-        bad = true;
-        svq[k][j] = 0u;
-      } else {
-        const float vc = v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
-        uint32_t qv = (uint32_t)llrintf(vc * 1000000.f);
-        if (qv > prev_q) qv = prev_q;  // enforce non-increasing survival prefix
-        prev_q = qv;
-        svq[k][j] = qv;
-      }
-    }
-  } else if (k < ops::kMaxSess) {
-    for (int j = 0; j < kMaxBatchDrafts; ++j) ssv[k][j] = 0.f, svq[k][j] = 0u;
+    for (int j = 0; j < ops::kDrafts; ++j) ssv[k][j] = surv[j];
   }
-  if (k < ops::kMaxSess) {
-    sn[k] = on ? n : -1;
-    smaxk[k] = on ? maxk : -1;
-  }
+  if (k < ops::kMaxSess) sn[k] = on ? n : -1;
   __syncthreads();
-  // On-GPU MoE-TETRIS submodular expert-affinity allocator (DSGB10_TETRIS=1; strictly causal, TVD=0.0, BINV=1).
-  // Invoked cooperatively across all 32 warp lanes; when DSGB10_TETRIS=0 (tetris_states == nullptr), runs exact Phase 3B path.
-  const int act_c_warp = __popc(__ballot_sync(0xffffffffu, on));
-  const int pf_res = max(0, in->pf_reserve);
-  if (tetris_states != nullptr && act_c_warp >= 2) {
-    const int raw_tb = in->rbudget > 0 ? min(in->rbudget, kMaxRows) : kMaxRows;
-    const int tbudget = max(act_c_warp, raw_tb - pf_res);
-    tetris::tetris_allocate_batch(tetris_states, in->nsess, in->sess_on, in->sess_slot, smaxk, surv0, surv_stride,
-                                  tbudget, in->batch_allowed_mask, 0.05f, tetris_params, sn, nullptr,
-                                  tetris_nstates > 0 ? tetris_nstates : tetris::kMaxSlots);
-  } else if (k == 0 && in->rbudget > 0) {
-  // Unified nonlinear verification-row allocator across S=2..16 and R<=64 (BATCH_ALLOC_V7).
-  // Bypasses flat per-session sthresh pre-pruning and evaluates every feasible R in [act_c, min(rbudget, kMaxRows)]
-  // via exact survival-ordered prefix merging, calibrated bucket costs batch_cost_us[spec_body(R)+1], and ITL cap mask.
-    int act_c = 0;
-    for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-      if (smaxk[q] >= 0) ++act_c;
-    const int gmode = in->batch_global_r16;
-    const int init_rows = min(kMaxRows, act_c + pf_res);
-    const int b0 = act_c >= 1 ? (ops::spec_body(init_rows) + 1) : 0;
-    if (gmode > 0 && act_c >= 2 && b0 >= 1 && b0 < (int)(sizeof(in->batch_cost_us) / sizeof(in->batch_cost_us[0])) && in->batch_cost_us[b0] > 0) {
-      int cur[ops::kMaxSess], keep[ops::kMaxSess];
-      for (int q = 0; q < ops::kMaxSess; ++q)
-        cur[q] = keep[q] = (q < in->nsess && smaxk[q] >= 0) ? 0 : -1;
-      int rows = init_rows;
-      const int rlim = min(in->rbudget, kMaxRows);
-      uint64_t etok_q = (uint64_t)act_c * 1000000ULL;
-      uint64_t best_etok_q = etok_q;
-      uint32_t best_us = in->batch_cost_us[b0];
-      const uint64_t lam_q = (uint64_t)in->batch_lambda_q;
-      const uint32_t amask = in->batch_allowed_mask;
-      int64_t best_net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)best_us);
-      while (rows < rlim) {
-        int bq = -1;
-        uint32_t bsv = 0;
-        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q) {
-          if (cur[q] >= 0 && cur[q] < smaxk[q]) {
-            const uint32_t v = svq[q][cur[q]];
-            if (bq < 0 || v > bsv) bsv = v, bq = q;  // deterministic tie-break: lower session index q wins
-          }
-        }
-        if (bq < 0) break;
-        ++cur[bq];
-        ++rows;
-        etok_q += (uint64_t)bsv;
-        const int b = ops::spec_body(rows) + 1;
-        if (b < 1 || b >= (int)(sizeof(in->batch_cost_us) / sizeof(in->batch_cost_us[0]))) continue;
-        const uint32_t cur_us = in->batch_cost_us[b];
-        if (cur_us == 0 || (amask != 0 && ((amask >> b) & 1u) == 0)) continue;
-        bool better = false;
-        if (gmode == 1) {
-          better = etok_q * (uint64_t)best_us > best_etok_q * (uint64_t)cur_us;
-        } else {
-          const int64_t net = (int64_t)(etok_q * 1000ULL) - (int64_t)(lam_q * (uint64_t)cur_us);
-          better = net > best_net;
-          if (better) best_net = net;
-        }
-        if (better) {
-          best_etok_q = etok_q;
-          best_us = cur_us;
-          for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = cur[q];
-        }
+  // Parallel 256-thread (8-warp) budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
+  __shared__ float sw_v[8];
+  __shared__ int sw_q[8];
+  __shared__ int s_rows, s_best_step;
+  __shared__ uint8_t s_drop[kMaxRows];
+  if (in->rbudget > 0) {
+    const int warp = k >> 5, lane = k & 31;
+    auto par_low = [&](float& out_v) -> int {
+      float bv = (on && sn[k] > 0) ? ssv[k][sn[k] - 1] : 3.f;
+      int bq = (on && sn[k] > 0) ? k : -1;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int oq = __shfl_xor_sync(0xffffffffu, bq, off);
+        if (oq >= 0 && (bq < 0 || ov < bv || (ov == bv && oq > bq))) bv = ov, bq = oq;
       }
-      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
-    } else {
-      // night T2/T4: a row budget across the entries: while the rows exceed it, drop the draft with the least
-      // survival among the entries' last kept drafts (survival falls along a session's drafts, so this keeps the
-      // drafts with the most expected tokens). Ties: the higher entry. Every rank computes the same.
-      int rows = pf_res;
+      if (lane == 0) sw_v[warp] = bv, sw_q[warp] = bq;
+      __syncthreads();
+      float rv = sw_v[0];
+      int rq = sw_q[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w)
+        if (sw_q[w] >= 0 && (rq < 0 || sw_v[w] < rv || (sw_v[w] == rv && sw_q[w] > rq))) rv = sw_v[w], rq = sw_q[w];
+      __syncthreads();
+      out_v = rv;
+      return rq;
+    };
+    if (k == 0) {
+      int r = 0;
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-        if (sn[q] >= 0) rows += 1 + sn[q];
-      while (rows > in->rbudget) {
-        int bq = -1;
-        float bv = 2.f;
-        for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-          if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-        if (bq < 0) break;
-        --sn[bq], --rows;
-      }
-      // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
-      // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
-      // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
-      // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
-      if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
-        auto cost = [&](int R) {
-          return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
-                                  : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
-        };
-        auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
-          int bq = -1;
-          float bv = 2.f;
-          for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-            if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-          *v = bv;
-          return bq;
-        };
-        float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
+        if (sn[q] >= 0) r += 1 + sn[q];
+      s_rows = r;
+    }
+    __syncthreads();
+    while (s_rows > in->rbudget) {
+      float v = 3.f;
+      const int q = par_low(v);
+      if (q < 0) break;
+      if (k == 0) --sn[q], --s_rows;
+      __syncthreads();
+    }
+    if (in->rbudget > kDecodeRows && s_rows > kDecodeRows) {
+      auto cost = [&](int R) {
+        if (R <= kDecodeRows) return in->wcost[0] + in->wcost[1] * R;
+        const float rb = (float)dev_spec_body_rows(R);
+        const float bk = in->wcost_ex[0];
+        const float body = (bk > 0.f && rb > bk)
+                               ? (in->wcost[2] + in->wcost[3] * bk + in->wcost_ex[1] * (rb - bk))
+                               : (in->wcost[2] + in->wcost[3] * rb);
+        return body + in->wcost_ex[2];
+      };
+      __shared__ float s_etok;
+      if (k == 0) {
+        float et = 0.f;
         for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
           if (sn[q] >= 0) {
-            etok += 1.f;
-            for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
+            et += 1.f;
+            for (int j = 0; j < sn[q]; ++j) et += ssv[q][j];
           }
-        for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
-          const int q = low(&v);
-          if (q < 0 || v >= in->wsmin) break;
-          --sn[q], --rows, etok -= v;
+        s_etok = et;
+      }
+      __syncthreads();
+      while (s_rows > kDecodeRows) {
+        float v = 3.f;
+        const int q = par_low(v);
+        if (q < 0 || v >= in->wsmin) break;
+        if (k == 0) --sn[q], --s_rows, s_etok -= v;
+        __syncthreads();
+      }
+      const int start_n = k < ops::kMaxSess ? sn[k] : -1;
+      float best = s_etok / cost(s_rows);
+      int step = 0, best_step = 0;
+      while (s_rows > kDecodeRows) {
+        float v = 3.f;
+        const int q = par_low(v);
+        if (q < 0) break;
+        if (k == 0) {
+          --sn[q], --s_rows, s_etok -= v;
+          s_drop[step] = (uint8_t)q;
+          const float r = s_etok / cost(s_rows);
+          if (r > best) best = r, best_step = step + 1;
         }
-        int keep[ops::kMaxSess];
-        for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
-        float best = etok / cost(rows);
-        for (float v; rows > kDecodeRows;) {
-          const int q = low(&v);
-          if (q < 0) break;
-          --sn[q], --rows, etok -= v;
-          if (etok / cost(rows) > best) {
-            best = etok / cost(rows);
-            for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
-          }
-        }
-        for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
+        ++step;
+        __syncthreads();
+      }
+      if (k == 0) s_best_step = best_step;
+      __syncthreads();
+      if (k < ops::kMaxSess && start_n >= 0) {
+        int d = 0;
+        const int bs = s_best_step;
+        for (int i = 0; i < bs; ++i) d += (s_drop[i] == k);
+        sn[k] = start_n - d;
       }
     }
   }
@@ -1785,10 +1079,16 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   s.next_rows = 1 + n;
   s.next_pos0 = P;
   s.next_tok[0] = s.bonus;
-  for (int j = 1; j < kMaxRows; ++j) s.next_tok[j] = j <= n ? drafts[j - 1] : 0;
+  for (int j = 1; j < ops::kSessTok; ++j) s.next_tok[j] = j <= n ? drafts[j - 1] : 0;
   o.next_srows[k] = 1 + n;
   o.next_spos0[k] = P;
-  for (int j = 0; j < ops::kSessTok; ++j) o.next_stok[k][j] = s.next_tok[j];
+  // Expose valid ungated Step k+2 DSpark tail drafts (ssv > 0) in o.next_stok[k][n+1..maxk_pf] for async Engram
+  // lookahead prefetch; SpecState s.next_tok[k] and all gated tokens [0..n] remain 100% identical.
+  const int maxk_pf = min(min(ops::kDrafts, in->scap[k]), in->spos_end[k] - 1 - P);
+  o.next_stok[k][0] = s.bonus;
+  for (int j = 1; j < ops::kSessTok; ++j)
+    o.next_stok[k][j] = (j <= n) ? drafts[j - 1]
+                                 : ((j <= maxk_pf && ssv[k][j - 1] > 0.f && drafts[j - 1] >= 0) ? drafts[j - 1] : 0);
   __threadfence_system();
 }
 
@@ -1814,8 +1114,12 @@ __device__ __forceinline__ bool copy_chunk(const ops::StepIn* in, const ops::Spe
 // After the verdicts: each entry's accept (acc: its last kMaxAcc final rows; an entry of at most kMaxAcc final rows:
 // all of them, as before), and the loop's first chunk and condition.
 __global__ void k_copy_acc(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, int* acc, int* lp,
-                           cudaGraphConditionalHandle hw) {
+                           cudaGraphConditionalHandle hw, int wide_acc) {
   if (threadIdx.x != 0) return;
+  if (wide_acc && in->rows > kDecodeRows) {
+    cudaGraphSetConditional(hw, 0u);  // accept_wide already accepted all final rows (even > kMaxAcc)
+    return;
+  }
   for (int k = 0; k < ops::kMaxSess; ++k) {
     const int c = ss[k].count, over = c > dspark::kMaxAcc ? c - dspark::kMaxAcc : 0;
     acc[k] = c - over, acc[ops::kMaxSess + k] = ss[k].pos0 + over, acc[2 * ops::kMaxSess + k] = row0[k] + over;
@@ -1829,7 +1133,8 @@ __global__ void k_copy_next(const ops::StepIn* in, const ops::SpecState* ss, con
   cudaGraphSetConditional(hw, copy_chunk(in, ss, row0, lp) ? 1u : 0u);
 }
 // A wide body's rows' ratio-2 projections and scores (block r: row r) into save [2][kMaxRows][kHead].
-__global__ void k_copy_save(const float* kv, const float* sc, float* save) {
+__global__ void k_copy_save(const ops::StepIn* in, const float* kv, const float* sc, float* save) {
+  if (!in->copy_on) return;
   const int r = blockIdx.x;
   for (int c = threadIdx.x; c < kHead; c += blockDim.x) {
     save[(size_t)r * kHead + c] = kv[(size_t)r * kHead + c];
@@ -1846,10 +1151,10 @@ struct CopyCarry {
   size_t stride;
 };
 __global__ void k_copy_repair(const ops::StepIn* in, const ops::SpecState* ss, const int* row0, const float* save,
-                              CopyCarry carry) {
+                              const __grid_constant__ CopyCarry carry) {
   const int j = blockIdx.x, y = blockIdx.y;
   const int ns = min(max(in->nsess, 1), ops::kMaxSess);
-  if (in->rows <= kDecodeRows) return;
+  if (!in->copy_on || in->rows <= kDecodeRows) return;
   for (int k = 0; k < ns; ++k) {
     if (!in->sess_on[k]) continue;
     int sr = 0;
@@ -1876,7 +1181,7 @@ __global__ void k_spec_draft_check(const int* a_ids, const float* a_conf, const 
   bool bad = false;
   if (t < 6) bad = a_ids[t] != b_ids[t];
   else if (t < 11) bad = __float_as_int(a_conf[t - 6]) != __float_as_int(b_conf[t - 6]);
-  else if (t < 16) bad = __float_as_int(a_conf[dspark::kConfStride / 2 + t - 11]) != __float_as_int(b_conf[dspark::kConfStride / 2 + t - 11]);
+  else if (t < 16) bad = __float_as_int(a_conf[8 + t - 11]) != __float_as_int(b_conf[8 + t - 11]);
   if (bad) atomicAdd(mism, 1u);
 }
 
@@ -2039,42 +1344,24 @@ class RingComm final : public dspark::Comm {
       off += (uint32_t)(g.width * g.rows);
       words = std::max(words, (int)(g.rows * g.width / 4));
     }
-    a.used_words = off / 4;
     a.total = (off + 15) / 16 * 16;
     a.n = n;
     if (a.total > kBlock) die("spec: all_gather of %u bytes", a.total);
-    static const bool fuse_ag = !std::getenv("DSGB10_SPEC_FUSE_AG") || std::atoi(std::getenv("DSGB10_SPEC_FUSE_AG")) != 0;
-    if (fuse_ag && a.total <= ch_.cap) {
-      const int blocks = std::max(1, std::min(16, (4 * words + 255) / 256));
-      k_spec_allgather<<<blocks, 256, 0, s>>>(ch_, a);
-      CUDA_CHECK(cudaGetLastError());
-      return;
-    }
     const int blocks = std::max(1, std::min(16, (words + 255) / 256));
     k_gather_pack<<<blocks, 256, 0, s>>>(a, send_);
     comm::allgather(ch_, send_, recv_, a.total, s);
     k_gather_unpack<<<std::min(64, 4 * blocks), 256, 0, s>>>(a, recv_);
   }
-  bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post, const float* comb,
-                     uint16_t* dst, cudaStream_t s) override {
-    static const bool fuse_hc = !std::getenv("DSGB10_SPEC_FUSE_HC") || std::atoi(std::getenv("DSGB10_SPEC_FUSE_HC")) != 0;
-    if (!fuse_hc || R < 1) return false;
-    static const bool wide_bulk =
-        !std::getenv("DSGB10_SPEC_WIDE_BULK_HC") || std::atoi(std::getenv("DSGB10_SPEC_WIDE_BULK_HC")) != 0;
-    if (R > kDecodeRows && wide_bulk) {
-      ops::allreduce_bulk_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
-                             reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s, 40);
-      return true;
-    }
-    if (R > kMaxRows || (size_t)R * kDim * (f32 ? 4 : 2) > ch_.cap) return false;
-    ops::allreduce_hc(ch_, src, f32, R, reinterpret_cast<const ops::bf16*>(res), post, comb, nullptr,
-                      reinterpret_cast<ops::bf16*>(dst), nullptr, nullptr, s);
-    return true;
-  }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
+    static const bool war = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) != 0;
     if (!f32) {
-      comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+      if (n * 2 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim))
+        comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+      else
+        comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+    } else if (n * 4 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim)) {
+      comm::allreduce_bulk_f32_bf16_wire(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);
       ops::f32_to_bf16(f32_, reinterpret_cast<bf16*>(dst), (int)n, s);
@@ -2090,17 +1377,6 @@ class RingComm final : public dspark::Comm {
   void argmax_rows(const dspark::Cand* src, dspark::Cand* dst, int rows, cudaStream_t s) override {
     if (rows < 1 || rows % 2) die("spec: argmax_rows of %d candidates", rows);
     comm::argmax_rows(ch_, reinterpret_cast<const comm::ArgMax*>(src), reinterpret_cast<comm::ArgMax*>(dst), rows, s);
-  }
-  void argmax2(const dspark::Cand2* src, dspark::Cand2* dst, cudaStream_t s, dspark::Cand2* raw4 = nullptr) override {
-    static_assert(sizeof(dspark::Cand2) == sizeof(comm::ArgMax2), "Cand2");
-    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), 1, s,
-                       reinterpret_cast<comm::ArgMax2*>(raw4));
-  }
-  void argmax2_rows(const dspark::Cand2* src, dspark::Cand2* dst, int rows, cudaStream_t s,
-                    dspark::Cand2* raw4 = nullptr) override {
-    if (rows < 1) die("spec: argmax2_rows of %d candidates", rows);
-    comm::argmax2_rows(ch_, reinterpret_cast<const comm::ArgMax2*>(src), reinterpret_cast<comm::ArgMax2*>(dst), rows, s,
-                       reinterpret_cast<comm::ArgMax2*>(raw4));
   }
   // the draft pass's prefetch on the model's L2-prefetch stream (set_pf; without it, nothing)
   void set_pf(cudaStream_t side) {
@@ -2126,114 +1402,372 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 1048576;  // wide256 + Jacobi DSpark: up to kWideRows (448) rows of wq_a + wkv (403 KB)
+  static constexpr uint32_t kBlock = 2097152;  // Wave 1F: 2 MiB (fits 224x7=1568-row draft_batch_wide gather = 1.34 MiB)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
 };
 
+bool WidePingPong::env_on() {
+  static const bool on = [] {
+    const char* e = getenv("DSGB10_WIDE_PINGPONG");
+    return e && atoi(e) != 0;
+  }();
+  return on;
+}
+
+int WidePingPong::env_min() {
+  static const int m = [] {
+    const char* e = getenv("DSGB10_WIDE_PINGPONG_MIN");
+    const int v = (e && *e) ? atoi(e) : 64;
+    return v < 2 ? 2 : v;
+  }();
+  return m;
+}
+
+WidePingPong::WidePingPong() {
+  int lo = 0, hi = 0;
+  CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&st_a_, cudaStreamNonBlocking, hi));
+  CUDA_CHECK(cudaStreamCreateWithPriority(&st_b_, cudaStreamNonBlocking, lo));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_ca1_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_cb1_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_ca2_, cudaEventDisableTiming));
+  CUDA_CHECK(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
+}
+
+WidePingPong::~WidePingPong() {
+  if (ev_fork_) cudaEventDestroy(ev_fork_);
+  if (ev_ca1_) cudaEventDestroy(ev_ca1_);
+  if (ev_cb1_) cudaEventDestroy(ev_cb1_);
+  if (ev_ca2_) cudaEventDestroy(ev_ca2_);
+  if (ev_join_) cudaEventDestroy(ev_join_);
+  if (st_a_) cudaStreamDestroy(st_a_);
+  if (st_b_) cudaStreamDestroy(st_b_);
+}
+
+// Zero-spill (0 LOCAL) GPU lossless greedy leaf-to-root traversal verifier (1 thread per tree).
+__global__ void __launch_bounds__(128) k_eco_verify_greedy_batch(const ops::EcoTree* __restrict__ trees,
+                                                                 const int32_t* __restrict__ target_argmax,
+                                                                 ops::EcoVerifyOut* __restrict__ outs, int n_trees) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n_trees) return;
+  const ops::EcoTree* tr = trees + idx;
+  const int32_t* ta = target_argmax + (size_t)idx * ops::kEcoMaxNodes;
+  ops::EcoVerifyOut* o = outs + idx;
+  const int nn = tr->num_nodes;
+  if (nn <= 0 || nn > ops::kEcoMaxNodes) {
+    o->num_emitted = 0;
+    o->num_accepted_drafts = 0;
+    o->winning_leaf = 0;
+    o->sibling_survived = false;
+    return;
+  }
+  // Phase 1 (leaf-to-root edge match bitmask in 1 register -> 0 LOCAL stack spills).
+  uint32_t edge_ok = 0u;
+  for (int i = nn - 1; i >= 1; --i) {
+    const int p = tr->nodes[i].parent;
+    if (p >= 0 && p < nn && ta[p] == tr->nodes[i].token) edge_ok |= (1u << i);
+  }
+  // Phase 2: follow exact target-matching branch (sibling survives if primary rejects).
+  int cur = 0;
+  int emitted = 0;
+  bool sib_surv = false;
+  o->accepted_nodes[0] = 0;
+  for (int step = 0; step < ops::kEcoMaxNodes; ++step) {
+    const int cc = tr->nodes[cur].child_count;
+    int next = -1;
+    int next_ci = -1;
+    for (int ci = 0; ci < cc && ci < ops::kEcoMaxSib; ++ci) {
+      const int c = tr->nodes[cur].children[ci];
+      if (c > 0 && c < nn && ((edge_ok >> c) & 1u)) {
+        next = c;
+        next_ci = ci;
+        break;
+      }
+    }
+    if (next < 0) {
+      o->accepted_tokens[emitted++] = ta[cur];
+      o->winning_leaf = cur;
+      break;
+    }
+    o->accepted_tokens[emitted++] = tr->nodes[next].token;
+    o->accepted_nodes[emitted] = next;
+    if (next_ci >= 1) sib_surv = true;
+    cur = next;
+  }
+  o->num_emitted = emitted;
+  o->num_accepted_drafts = emitted > 0 ? (emitted - 1) : 0;
+  o->sibling_survived = sib_surv;
+}
+
+namespace {
+std::mutex g_model_impl_mu;
+std::unordered_map<const Model*, Model::Impl*> g_model_impls;
+
+void register_model_impl(const Model* m, Model::Impl* impl) {
+  std::lock_guard<std::mutex> lk(g_model_impl_mu);
+  g_model_impls[m] = impl;
+}
+void unregister_model_impl(const Model* m) {
+  if (!m) return;
+  std::lock_guard<std::mutex> lk(g_model_impl_mu);
+  g_model_impls.erase(m);
+}
+Model::Impl* lookup_model_impl(const Model* m) {
+  std::lock_guard<std::mutex> lk(g_model_impl_mu);
+  const auto it = g_model_impls.find(m);
+  return it == g_model_impls.end() ? nullptr : it->second;
+}
+}  // namespace
+
+void eco_verify_greedy_gpu(const ops::EcoTree* d_trees, const int32_t* d_target_argmax, ops::EcoVerifyOut* d_out,
+                           int n_trees, cudaStream_t st) {
+  if (n_trees <= 0) return;
+  k_eco_verify_greedy_batch<<<(n_trees + 127) / 128, 128, 0, st>>>(d_trees, d_target_argmax, d_out, n_trees);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_embed_cos_gpu(const uint16_t* d_embed, int tok1, int tok2, float* d_cos_out, cudaStream_t st) {
+  if (!d_embed || !d_cos_out || tok1 < 0 || tok2 < 0) return;
+  k_eco_embed_cos_single<<<1, 32, 0, st>>>(d_embed, tok1, tok2, d_cos_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_kv_sync_ring_gpu(uint8_t* ring_kv_base, uint8_t* ring_sc_base, int n_layers, size_t layer_kv_stride,
+                          size_t layer_sc_stride, int src_u, int dst_u, int pos0, int count, cudaStream_t st) {
+  if (!ring_kv_base || !ring_sc_base || n_layers <= 0 || count <= 0) return;
+  k_eco_kv_sync_ring_test<<<n_layers, 128, 0, st>>>(ring_kv_base, ring_sc_base, n_layers, layer_kv_stride,
+                                                    layer_sc_stride, src_u, dst_u, pos0, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_resolve_solo_dsml_gpu(ops::StepIn* d_in, ops::SpecState* d_ss, ops::EcoStepPlan* d_eco_cur,
+                               int32_t* d_fb, ops::SampleOut* d_outs, uint16_t* d_mh, int32_t* d_dsml_state,
+                               ops::EcoStepPlan* d_eco_res_out, uint64_t* d_eco_stats, cudaStream_t st) {
+  if (!d_in || !d_ss || !d_eco_cur || !d_fb || !d_outs) return;
+  k_eco_resolve<<<1, 256, 0, st>>>(d_in, d_ss, d_eco_cur, d_fb, d_outs, d_mh, d_dsml_state, d_eco_res_out, d_eco_stats);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_resolve_solo_gpu(ops::StepIn* d_in, ops::SpecState* d_ss, ops::EcoStepPlan* d_eco_cur,
+                          int32_t* d_fb, ops::SampleOut* d_outs, uint16_t* d_mh, ops::EcoStepPlan* d_eco_res_out,
+                          uint64_t* d_eco_stats, cudaStream_t st) {
+  eco_resolve_solo_dsml_gpu(d_in, d_ss, d_eco_cur, d_fb, d_outs, d_mh, nullptr, d_eco_res_out, d_eco_stats, st);
+}
+
+void eco_kv_sync_full_gpu(const Spec::EcoKvPtrs* d_kv, const ops::EcoStepPlan* d_eco_cur, const ops::SpecState* d_ss,
+                          cudaStream_t st) {
+  if (!d_kv || !d_eco_cur || !d_ss) return;
+  k_eco_kv_sync<<<kLayers + kKvSlots, 128, 0, st>>>(d_kv, d_eco_cur, d_ss);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_kv_clone_prefix_gpu(const Spec::EcoKvPtrs* d_kv, int src_u, int dst_u, int pos0, cudaStream_t st) {
+  if (!d_kv || src_u < 0 || dst_u < 0 || src_u == dst_u || pos0 <= 0) return;
+  k_eco_kv_clone_prefix<<<kLayers + kKvSlots, 128, 0, st>>>(d_kv, src_u, dst_u, pos0);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void eco_spec_in_solo_gpu(const ops::StepIn* d_ring, uint32_t* d_counter, const ops::SpecState* d_ss, ops::StepIn* d_out,
+                          const ops::EcoStepPlan* d_eco_next, ops::EcoStepPlan* d_eco_cur, const int* d_eco_shadow_u,
+                          unsigned* d_cond_out, cudaStream_t st) {
+  if (!d_ring || !d_counter || !d_ss || !d_out) return;
+  cudaStream_t cap_st = st;
+  bool own_st = false;
+  if (!cap_st) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking));
+    own_st = true;
+  }
+  cudaGraph_t g = nullptr, cap = nullptr;
+  CUDA_CHECK(cudaGraphCreate(&g, 0));
+  cudaGraphConditionalHandle h;
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(cap_st, g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+  k_spec_in<<<1, 128, 0, cap_st>>>(d_ring, d_counter, d_ss, d_out, h, 0, 0, d_eco_next, d_eco_cur, d_eco_shadow_u,
+                                   nullptr);
+  CUDA_CHECK(cudaGetLastError());
+  cudaStreamCaptureStatus cs;
+  const cudaGraphNode_t* deps = nullptr;
+  size_t nd = 0;
+  CUDA_CHECK(cudaStreamGetCaptureInfo(cap_st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  const std::vector<cudaGraphNode_t> head(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(cap_st, &cap));
+  if (d_cond_out) {
+    cudaGraphNodeParams cp{};
+    cp.type = cudaGraphNodeTypeConditional;
+    cp.conditional.handle = h;
+    cp.conditional.type = cudaGraphCondTypeSwitch;
+    cp.conditional.size = ops::kLowRows;
+    cudaGraphNode_t sw;
+    CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
+    for (int i = 0; i < ops::kLowRows; ++i) {
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(cap_st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0,
+                                               cudaStreamCaptureModeThreadLocal));
+      CUDA_CHECK(cudaMemsetAsync(d_cond_out, i, 1, cap_st));
+      CUDA_CHECK(cudaStreamEndCapture(cap_st, &cap));
+    }
+  }
+  cudaGraphExec_t exec = nullptr;
+  CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
+  CUDA_CHECK(cudaGraphLaunch(exec, cap_st));
+  CUDA_CHECK(cudaStreamSynchronize(cap_st));
+  CUDA_CHECK(cudaGraphExecDestroy(exec));
+  CUDA_CHECK(cudaGraphDestroy(g));
+  if (own_st) CUDA_CHECK(cudaStreamDestroy(cap_st));
+}
+
+void eco_repair_rescue_hist_vec(std::vector<int32_t>& primary_hist, std::vector<int32_t>& shadow_hist,
+                                const ops::EcoStepPlan& res) {
+  if (!res.rescued || res.pos0 < 0 || res.sib_tok < 0 || res.sib_tok >= kVocab) return;
+  const int rpos = res.pos0 + 1;
+  if (rpos < (int)primary_hist.size()) primary_hist[(size_t)rpos] = res.sib_tok;
+  if (rpos < (int)shadow_hist.size()) shadow_hist[(size_t)rpos] = res.sib_tok;
+}
+
+bool eco_begin_solo(Model& m, int primary_slot, int shadow_slot, int pos0) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || !d->spec || !d->spec->eco_on || d->nunits <= 1) return false;
+  if (primary_slot < 0 || primary_slot >= d->nslots || shadow_slot < 0 || shadow_slot >= d->nslots ||
+      primary_slot == shadow_slot)
+    return false;
+  if (d->slot_ctx_[shadow_slot] < d->slot_ctx_[primary_slot]) return false;
+  const int pu = d->unit_of[primary_slot];
+  const int su = d->unit_of[shadow_slot];
+  if (pu == su || pu < 0 || su < 0 || pu >= d->nunits || su >= d->nunits) return false;
+  Spec& sp = *d->spec;
+  sp.eco_primary_slot = primary_slot;
+  sp.eco_shadow_slot = shadow_slot;
+  sp.eco_primary_u = pu;
+  sp.eco_shadow_u = su;
+  sp.eco_last_rescue_pos = -1;
+  sp.eco_last_rescue_tok = -1;
+  sp.eco_armed = true;
+  CUDA_CHECK(cudaMemcpyAsync(sp.eco_shadow_u_d, &su, sizeof(int), cudaMemcpyHostToDevice, d->st));
+  CUDA_CHECK(cudaMemsetAsync(sp.eco_cur_d, 0, sizeof(ops::EcoStepPlan), d->st));
+  CUDA_CHECK(cudaMemsetAsync(sp.eco_next_d, 0, sizeof(ops::EcoStepPlan), d->st));
+  if (pos0 > 0) {
+    k_eco_kv_clone_prefix<<<kLayers + kKvSlots, 128, 0, d->st>>>(sp.eco_kv_d, pu, su, pos0);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  if (d->store && pos0 > 0) eco_sync_shadow_hist(m, primary_slot, shadow_slot, pos0);
+  return true;
+}
+
+void eco_end_solo(Model& m) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || !d->spec || !d->spec->eco_on) return;
+  Spec& sp = *d->spec;
+  sp.eco_armed = false;
+  sp.eco_primary_slot = -1;
+  sp.eco_shadow_slot = -1;
+  sp.eco_primary_u = -1;
+  sp.eco_shadow_u = -1;
+  sp.eco_last_rescue_pos = -1;
+  sp.eco_last_rescue_tok = -1;
+  const int neg1 = -1;
+  CUDA_CHECK(cudaMemcpyAsync(sp.eco_shadow_u_d, &neg1, sizeof(int), cudaMemcpyHostToDevice, d->st));
+  CUDA_CHECK(cudaMemsetAsync(sp.eco_cur_d, 0, sizeof(ops::EcoStepPlan), d->st));
+  CUDA_CHECK(cudaMemsetAsync(sp.eco_next_d, 0, sizeof(ops::EcoStepPlan), d->st));
+}
+
+bool eco_get_step_out(const Model& m, uint64_t step, ops::EcoStepPlan* next_plan, ops::EcoStepPlan* cur_resolved) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || !d->spec || !d->spec->eco_on) return false;
+  Spec& sp = *d->spec;
+  const int idx = (int)(step % ops::kOutSlots);
+  if (sp.eco_res_h) {
+    const ops::EcoStepPlan& res = sp.eco_res_h[idx];
+    // Fix EcoSpec 1-token sibling-rescue Engram KL bug: on a rescued step, primary_u's host history at
+    // pos0 + 1 still holds the rejected primary draft d_1 instead of the committed rescued token sib_tok.
+    // Repair BOTH primary_u and shadow_u histories BEFORE eco_sync_shadow_hist / engram_late_rows run.
+    if (res.rescued && sp.eco_armed && sp.eco_primary_u >= 0 && sp.eco_shadow_u >= 0 &&
+        res.primary_u == sp.eco_primary_u && res.shadow_u == sp.eco_shadow_u && res.pos0 >= 0 &&
+        res.sib_tok >= 0 && res.sib_tok < kVocab) {
+      eco_repair_rescue_hist_vec(d->hist_of(sp.eco_primary_u), d->hist_of(sp.eco_shadow_u), res);
+      sp.eco_last_rescue_pos = res.pos0 + 1;
+      sp.eco_last_rescue_tok = res.sib_tok;
+    }
+    if (cur_resolved) *cur_resolved = res;
+  }
+  if (next_plan && sp.eco_out_h) *next_plan = sp.eco_out_h[idx];
+  return true;
+}
+
+void eco_sync_shadow_hist(Model& m, int primary_slot, int shadow_slot, int upto_pos) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || primary_slot < 0 || shadow_slot < 0 || primary_slot >= d->nslots || shadow_slot >= d->nslots ||
+      primary_slot == shadow_slot || upto_pos <= 0)
+    return;
+  const int pu = d->unit_of[primary_slot];
+  const int su = d->unit_of[shadow_slot];
+  if (pu == su) return;
+  std::vector<int32_t>& src = d->hist_of(pu);
+  std::vector<int32_t>& dst = d->hist_of(su);
+  if (d->spec && d->spec->eco_armed && d->spec->eco_primary_u == pu && d->spec->eco_shadow_u == su &&
+      d->spec->eco_last_rescue_pos >= 0 && d->spec->eco_last_rescue_pos < upto_pos &&
+      d->spec->eco_last_rescue_tok >= 0 && d->spec->eco_last_rescue_tok < kVocab &&
+      d->spec->eco_last_rescue_pos < (int)src.size()) {
+    src[(size_t)d->spec->eco_last_rescue_pos] = d->spec->eco_last_rescue_tok;
+  }
+  const int n = std::min<int>((int)src.size(), upto_pos);
+  if (n <= 0) return;
+  dst.resize((size_t)n);
+  std::copy(src.begin(), src.begin() + n, dst.begin());
+}
+
+void jf_set_solo_override(Model& m, int32_t pos0, int32_t anchor_tok, const int32_t* drafts, int n_drafts) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || !d->spec || !d->spec->jf_ov_h || !drafts || n_drafts <= 0) return;
+  const int nd = std::min<int>(n_drafts, ops::kDrafts);
+  Spec::JfSoloOverride* ov = d->spec->jf_ov_h;
+  ov->pos0 = pos0;
+  ov->anchor_tok = anchor_tok;
+  ov->n_drafts = nd;
+  for (int i = 0; i < nd; ++i) ov->drafts[i] = drafts[i];
+  for (int i = nd; i < ops::kDrafts; ++i) ov->drafts[i] = 0;
+  __atomic_store_n(&ov->active, 1, __ATOMIC_RELEASE);
+}
+
+void jf_clear_solo_override(Model& m) {
+  Model::Impl* d = lookup_model_impl(&m);
+  if (!d || !d->spec || !d->spec->jf_ov_h) return;
+  __atomic_store_n(&d->spec->jf_ov_h->active, 0, __ATOMIC_RELEASE);
+}
+
 Spec::~Spec() {
+  unregister_model_impl(owner_model);
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
   for (auto& g : bgraphs) cudaGraphExecDestroy(g.second);
   for (auto& g : cgraphs) cudaGraphExecDestroy(g.second);
   for (void* p : whole) cudaFree(p);
-  // rope is aliased to Model::Impl::rope_plain (freed by Model::Impl)
+  if (mh_ev_fork) cudaEventDestroy(mh_ev_fork);
+  if (mh_ev_done) cudaEventDestroy(mh_ev_done);
+  if (mh_st) cudaStreamDestroy(mh_st);
+  cudaFree(rope);
   cudaFree(mh);
   cudaFree(ss);
   cudaFree(row0);
+  cudaFree(acc_pos);
   cudaFree(stab);
   cudaFree(bent);
   cudaFree(pstab);
   cudaFree(mism);
-  cudaFree(ab_src);
-  cudaFree(ab_pos);
-  cudaFree(ab_slot);
-  cudaFree(ab_csrc);
-  cudaFree(ab_cpos);
-  cudaFree(ab_cslot);
-  cudaFree(ab_meta);
-  cudaFreeHost(ver_seq_h);
   cudaFree(acc);
   cudaFree(clp);
   cudaFree(csave);
   cudaFree(pf_mh);
   cudaFree(pf_acc);
   cudaFreeHost(pf_acc_h);
-  cudaFree(pld_tok);
-  cudaFree(pld_surv);
-  cudaFree(pld_btok);
-  cudaFree(pld_bsurv);
-  cudaFree(acc1_cnt);
-  cudaFree(acc1_pos);
-  cudaFree(acc2_cnt);
-  cudaFree(acc2_pos);
-  cudaFree(pld_hist);
-  cudaFree(pld_lo);
-  cudaFree(pld_prefix);
-  cudaFree(pld_prefix_len);
-  cudaFree(pld_unit_to_slot);
-  cudaFreeHost(pld_stage_h);
-  cudaFreeHost(pld_prefix_stage_h);
-}
-
-// Phase 4A: Seed a logical slot's GPU PLD ring (pld_hist) and prompt prefix window (pld_prefix[0..4096)).
-// v13_win=false (DSGB10_PLD<=12 without DSGB10_PLD_BATCH): preserves exact 4096-token / 8192-ring seeding.
-// v13_win=true  (DSGB10_PLD>=13 or DSGB10_PLD_BATCH=1): seeds 16383-token ring + 4096-token prefix and cleanly
-// resets pld_lo & pld_prefix_len on new session / slot reuse.
-void seed_pld_slot(Spec& sp, int sl, int pos0, const std::vector<int32_t>& h, bool v13_win, cudaStream_t st,
-                   int prefix_end = -1) {
-  if (!sp.pld_hist || sl < 0 || sl >= sp.pld_slots) return;
-  const int mask = v13_win ? kPldHistMask13 : kPldHistMask12;
-  const int win = v13_win ? kPldHistMask13 : 4096;
-  const int ring_sz = v13_win ? kPldHistCap : 8192;
-  int* hist_d = sp.pld_hist + (size_t)sl * kPldHistCap;
-  int* stage_h = sp.pld_stage_h + (size_t)sl * (kPldHistCap + 1);
-  const int n_avail = (int)std::min<size_t>(h.size(), (size_t)std::max(0, pos0));
-  const int lo = std::max(0, n_avail - win);
-  if (n_avail > lo) {
-    for (int p = lo; p < n_avail; ++p) stage_h[p & mask] = h[p];
-    stage_h[kPldHistCap] = lo;
-    const int i0 = lo & mask, i1 = (n_avail - 1) & mask;
-    if (i0 <= i1) {
-      CUDA_CHECK(cudaMemcpyAsync(hist_d + i0, stage_h + i0, (size_t)(i1 - i0 + 1) * sizeof(int),
-                                 cudaMemcpyHostToDevice, st));
-    } else {
-      CUDA_CHECK(cudaMemcpyAsync(hist_d + i0, stage_h + i0, (size_t)(ring_sz - i0) * sizeof(int),
-                                 cudaMemcpyHostToDevice, st));
-      CUDA_CHECK(cudaMemcpyAsync(hist_d, stage_h, (size_t)(i1 + 1) * sizeof(int), cudaMemcpyHostToDevice, st));
-    }
-    CUDA_CHECK(cudaMemcpyAsync(sp.pld_lo + sl, stage_h + kPldHistCap, sizeof(int), cudaMemcpyHostToDevice, st));
-  } else {
-    stage_h[kPldHistCap] = pos0;
-    CUDA_CHECK(cudaMemcpyAsync(sp.pld_lo + sl, stage_h + kPldHistCap, sizeof(int), cudaMemcpyHostToDevice, st));
-  }
-  if (v13_win && sp.pld_prefix && sp.pld_prefix_len && sp.pld_prefix_stage_h) {
-    const int p_avail = prefix_end > n_avail ? std::min<int>((int)h.size(), prefix_end) : n_avail;
-    const int plen = std::min(p_avail, kPldPrefixCap);
-    int* pstage_h = sp.pld_prefix_stage_h + (size_t)sl * (kPldPrefixCap + 1);
-    if (plen > 0) {
-      std::memcpy(pstage_h, h.data(), (size_t)plen * sizeof(int));
-      CUDA_CHECK(cudaMemcpyAsync(sp.pld_prefix + (size_t)sl * kPldPrefixCap, pstage_h, (size_t)plen * sizeof(int),
-                                 cudaMemcpyHostToDevice, st));
-    }
-    pstage_h[kPldPrefixCap] = plen;
-    CUDA_CHECK(cudaMemcpyAsync(sp.pld_prefix_len + sl, pstage_h + kPldPrefixCap, sizeof(int),
-                               cudaMemcpyHostToDevice, st));
-  }
-}
-
-void seed_pld_prefix_prefill(Spec& sp, int sl, int prompt_end, const std::vector<int32_t>& h, cudaStream_t st) {
-  if (!sp.pld_prefix || !sp.pld_prefix_len || !sp.pld_prefix_stage_h || sl < 0 || sl >= sp.pld_slots) return;
-  const int plen = std::min({(int)h.size(), std::max(0, prompt_end), kPldPrefixCap});
-  int* pstage_h = sp.pld_prefix_stage_h + (size_t)sl * (kPldPrefixCap + 1);
-  if (plen > 0) {
-    std::memcpy(pstage_h, h.data(), (size_t)plen * sizeof(int));
-    CUDA_CHECK(cudaMemcpyAsync(sp.pld_prefix + (size_t)sl * kPldPrefixCap, pstage_h, (size_t)plen * sizeof(int),
-                               cudaMemcpyHostToDevice, st));
-  }
-  pstage_h[kPldPrefixCap] = plen;
-  CUDA_CHECK(cudaMemcpyAsync(sp.pld_prefix_len + sl, pstage_h + kPldPrefixCap, sizeof(int),
-                             cudaMemcpyHostToDevice, st));
+  cudaFree(eco_shadow_u_d);
+  cudaFree(eco_cur_d);
+  cudaFree(eco_next_d);
+  cudaFreeHost(eco_out_h);
+  cudaFreeHost(eco_res_h);
+  cudaFree(eco_kv_d);
+  cudaFree(eco_stats_d);
+  cudaFreeHost(jf_ov_h);
 }
 
 }  // namespace detail
@@ -2248,7 +1782,8 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   Spec& sp = *spec;
   sp.comm = std::make_unique<RingComm>(ch);
   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
-  sp.rope = rope_plain;  // shared with Model::Impl::rope_plain (max_ctx + 8, identical non-YaRN table)
+  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
+  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
   // in each draft, the same bits
   dspark::Weights dw = draft ? dspark::weights_from({draft, &wf}) : dspark::weights_from({&wf});
@@ -2267,80 +1802,6 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     comm::allgather(ch, b.gate, g, (size_t)dspark::kExperts / kRanks * kDim * 2, st);
     b.gate_all = g;
     sp.whole.push_back(g);
-    static const bool draft_sc = !getenv("DSGB10_DRAFT_SC") || atoi(getenv("DSGB10_DRAFT_SC")) != 0;
-    if (draft_sc) {
-      const size_t n13 = dsk::scale_code_words(dspark::kExperts, kInterPart, kDim / 32);
-      const size_t n2 = dsk::scale_code_words(dspark::kExperts, kDim, kInterPart / 32);
-      uint32_t* code = dalloc<uint32_t>(2 * n13 + n2);
-      int b1, b3, b2;
-      dsk::scale_code(b.moe.s1, dspark::kExperts, kInterPart, kDim / 32, code, &b1, st);
-      dsk::scale_code(b.moe.s3, dspark::kExperts, kInterPart, kDim / 32, code + n13, &b3, st);
-      dsk::scale_code(b.moe.s2, dspark::kExperts, kDim, kInterPart / 32, code + 2 * n13, &b2, st);
-      b.moe.c1 = {code, (uint32_t)b1 * 0x01010101u};
-      b.moe.c3 = {code + n13, (uint32_t)b3 * 0x01010101u};
-      b.moe.c2 = {code + 2 * n13, (uint32_t)b2 * 0x01010101u};
-      sp.whole.push_back(code);
-    }
-    const int dfp4 = spec_draft_fp4();
-    if (dfp4 > 0) {
-      const bool use_wqa = (dfp4 >= 8) && ((dfp4 & 8) != 0);
-      const bool use_wkv = (dfp4 >= 8) && ((dfp4 & 16) != 0);
-      const bool use_wqb = (dfp4 == 1 || dfp4 == 3 || ((dfp4 >= 8) && ((dfp4 & 1) != 0)));
-      const bool use_wob = (dfp4 < 8) || ((dfp4 & 3) != 0);
-      const bool use_gate8 = (dfp4 < 8) || ((dfp4 & 7) != 0);
-      if (use_wqa) {
-        uint8_t* wqa4 = dalloc<uint8_t>((size_t)320 * kDim / 2);
-        uint8_t* sqa4 = dalloc<uint8_t>((size_t)320 * kDim / 32);
-        dsk::quant_fp8_l1_to_mxfp4_l3(b.wq_a, b.wq_a_s, 320, kDim, wqa4, sqa4, st);
-        b.wq_a_fp4 = wqa4, b.wq_a_fp4_s = sqa4;
-        sp.whole.push_back(wqa4), sp.whole.push_back(sqa4);
-      }
-      if (use_wkv) {
-        uint8_t* wkv4 = dalloc<uint8_t>((size_t)128 * kDim / 2);
-        uint8_t* skv4 = dalloc<uint8_t>((size_t)128 * kDim / 32);
-        dsk::quant_fp8_l1_to_mxfp4_l3(b.wkv, b.wkv_s, 128, kDim, wkv4, skv4, st);
-        b.wkv_fp4 = wkv4, b.wkv_fp4_s = skv4;
-        sp.whole.push_back(wkv4), sp.whole.push_back(skv4);
-      }
-      if (use_wqb) {
-        uint8_t* wqb4 = dalloc<uint8_t>((size_t)8192 * dspark::kQLora / 2);
-        uint8_t* sqb4 = dalloc<uint8_t>((size_t)8192 * dspark::kQLora / 32);
-        dsk::quant_fp8_l1_to_mxfp4_l3(b.wq_b, b.wq_b_s, 8192, dspark::kQLora, wqb4, sqb4, st);
-        b.wq_b_fp4 = wqb4, b.wq_b_fp4_s = sqb4;
-        sp.whole.push_back(wqb4), sp.whole.push_back(sqb4);
-      }
-      if (use_wob) {
-        uint8_t* wob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 2);
-        uint8_t* sob4 = dalloc<uint8_t>((size_t)kDim * 2048 / 32);
-        dsk::quant_fp8_l1_to_mxfp4_l3(b.wo_b, b.wo_b_s, kDim, 2048, wob4, sob4, st);
-        b.wo_b_fp4 = wob4, b.wo_b_fp4_s = sob4;
-        sp.whole.push_back(wob4), sp.whole.push_back(sob4);
-      }
-      if (use_gate8) {
-        uint8_t* gq = dalloc<uint8_t>((size_t)dspark::kExperts * kDim);
-        uint8_t* gs = dalloc<uint8_t>((size_t)(dspark::kExperts / 32) * (kDim / 32));
-        dsk::quant_bf16_l2_to_fp8_l1(b.gate_all, dspark::kExperts, kDim, gq, gs, st);
-        b.gate_fp8 = gq, b.gate_fp8_s = gs;
-        sp.whole.push_back(gq), sp.whole.push_back(gs);
-      }
-    }
-  }
-  {
-    const int dfp4 = spec_draft_fp4();
-    const bool use_mp = (dfp4 == 3 || dfp4 == 4 || ((dfp4 >= 8) && ((dfp4 & 4) != 0 || (dfp4 & 3) == 3)));
-    if (use_mp) {
-      uint8_t* mp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 2);
-      uint8_t* smp4 = dalloc<uint8_t>((size_t)(kDim / kRanks) * dspark::kMainK / 32);
-      dsk::quant_fp8_l1_to_mxfp4_l3(dw.main_proj, dw.main_proj_s, kDim / kRanks, dspark::kMainK, mp4, smp4, st);
-      dw.main_proj_fp4 = mp4, dw.main_proj_fp4_s = smp4;
-      sp.whole.push_back(mp4), sp.whole.push_back(smp4);
-    }
-    if (dfp4 > 0 && rank == 0)
-      std::fprintf(stderr,
-                   "spec: drafter MXFP4/FP8 enabled (DSGB10_DRAFT_FP4=%d: wq_a=%d, wkv=%d, wq_b=%d, wo_b=%d, "
-                   "gate_fp8=%d, main_proj=%d)\n",
-                   dfp4, dw.b[0].wq_a_fp4 ? 1 : 0, dw.b[0].wkv_fp4 ? 1 : 0, dw.b[0].wq_b_fp4 ? 1 : 0,
-                   dw.b[0].wo_b_fp4 ? 1 : 0, dw.b[0].gate_fp8 ? 1 : 0, dw.main_proj_fp4 ? 1 : 0);
   }
   if (opt.draft_fp8 || opt.draft_head4) {
     uint8_t* q = dalloc<uint8_t>((size_t)dspark::kVocabRank * kDim);
@@ -2487,33 +1948,6 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
       std::fprintf(stderr, "spec: coupled drafts for sessions on the Gumbel path (DSGB10_GCOUPLE): Td %.3g %.3g %.3g %.3g %.3g %.3g %.3g\n",
                    td[0], td[1], td[2], td[3], td[4], td[5], td[6]);
   }
-  // DSGB10_TOP2 (default 0): draft-only top-8 (4 ranks x top-2) exact-Gumbel draft switcher for T > 0.
-  if (const char* e = getenv("DSGB10_TOP2"); e && *e && std::strcmp(e, "0") != 0) {
-    static_assert(sizeof(dspark::NoiseSamp) == sizeof(ops::StepSamp) &&
-                      offsetof(dspark::NoiseSamp, seed) == offsetof(ops::StepSamp, seed) &&
-                      offsetof(dspark::NoiseSamp, temperature) == offsetof(ops::StepSamp, temperature) &&
-                      offsetof(dspark::NoiseSamp, top_k) == offsetof(ops::StepSamp, top_k) &&
-                      dspark::kNoiseGumbel == ops::kSampGumbel,
-                  "dspark::NoiseSamp is ops::StepSamp");
-    dspark::Top2Cfg cfg{};
-    cfg.on = 1;
-    if (std::strcmp(e, "1") != 0) {
-      const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f", &cfg.a_p95, &cfg.b_p95, &cfg.dmax_p95, &cfg.a_p10, &cfg.b_p10,
-                                  &cfg.dmax_p10);
-      if (got != 6) die("spec: DSGB10_TOP2=%s (0, 1, or a95,b95,d95,a10,b10,d10)", e);
-    }
-    if (!in_d) die("spec: DSGB10_TOP2 before step input exists");
-    sp.draft->set_top2(reinterpret_cast<const dspark::NoiseSamp*>(in_d->samp), cfg);
-    if (rank == 0)
-      std::fprintf(stderr, "spec: exact-Gumbel top-8 draft switcher (DSGB10_TOP2): p95(%.2f,%.2f,%.2f) p10(%.2f,%.2f,%.2f)\n",
-                   cfg.a_p95, cfg.b_p95, cfg.dmax_p95, cfg.a_p10, cfg.b_p10, cfg.dmax_p10);
-  }
-  if (ddtree::enabled()) {
-    sp.draft->enable_ddtree(ddtree::d2child_on());
-    if (rank == 0)
-      std::fprintf(stderr, "spec: DDTree Phase 4B enabled (DSGB10_DDTREE=%d, thresh=%.2f, margin=%.2f, d2child=%d)\n",
-                   ddtree::mode(), ddtree::thresh(), ddtree::margin(), ddtree::d2child_on() ? 1 : 0);
-  }
   static_assert(kDecodeRows <= dspark::kMaxHidden, "a batch spec step's rows fit the draft module's main_hidden tap");
   sp.mh = dalloc<uint16_t>((size_t)kMaxRows * dspark::kMainK);
   if (const char* e = getenv("DSGB10_MH_DUMP"); e && *e && rank == (getenv("DSGB10_MH_RANK") ? atoi(getenv("DSGB10_MH_RANK")) : 3))
@@ -2521,6 +1955,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: 16
   sp.row0 = dalloc<int>(ops::kMaxSess);
+  sp.acc_pos = dalloc<int>(kMaxRows);
   sp.stab = dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc);
   // B3 phase 2a: the draft passes over the entries (spec_batch_passes' list and tables, the draft module's
   // batch buffers), with session slots only
@@ -2529,27 +1964,15 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.bent = dalloc<int>(ops::kMaxSess);
   sp.pstab = dalloc<int>((size_t)ops::kMaxSess * ops::kDrafts);
   sp.mism = dalloc<unsigned>(1);
-  if (sp.bents >= 2) {
-    sp.draft->enable_batch();
-    sp.ab_src = dalloc<int>(kMaxRows);
-    sp.ab_pos = dalloc<int>(kMaxRows);
-    sp.ab_slot = dalloc<int>(kMaxRows);
-    sp.ab_csrc = dalloc<int>(kMaxRows);
-    sp.ab_cpos = dalloc<int>(kMaxRows);
-    sp.ab_cslot = dalloc<int>(kMaxRows);
-    sp.ab_meta = dalloc<int>(4);
-    sp.ver_seq_h = halloc<Spec::VerSeq>(ops::kOutSlots);
-    std::memset(sp.ver_seq_h, 0, sizeof(Spec::VerSeq) * ops::kOutSlots);
-  }
+  if (sp.bents >= 2) sp.draft->enable_batch();
   sp.copy = spec_copy_env() && sp.bents >= 2;  // copy drafts (spec.h)
-  const bool wide_multi_chunk = sp.bents >= 2 && (sp.copy || spec_wide_rows() > kDecodeRows);
-  if (wide_multi_chunk) {
+  if (sp.copy) {
     sp.acc = dalloc<int>(3 * (size_t)ops::kMaxSess);
     sp.clp = dalloc<int>(16);
     sp.csave = dalloc<float>((size_t)3 * 2 * kMaxRows * kHead);
     CUDA_CHECK(cudaMemsetAsync(sp.clp, 0, 16 * sizeof(int), st));
     CUDA_CHECK(cudaMemsetAsync(sp.csave, 0, (size_t)3 * 2 * kMaxRows * kHead * sizeof(float), st));
-    if (rank == 0 && sp.copy)
+    if (rank == 0)
       std::printf("spec: copy drafts on (DSGB10_COPY): batch spec steps take copy windows, up to %d rows a step\n",
                   spec_row_cap());
   }
@@ -2559,45 +1982,60 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.pf_mh = dalloc<uint16_t>((size_t)kRanks * sp.pf_rows * dspark::kMainK);
   sp.pf_acc = dalloc<int>(2 * (size_t)sp.pf_groups);
   sp.pf_acc_h = halloc<int>(2 * (size_t)sp.pf_groups);
-  if (spec_pld_mode() > 0 || spec_pld_batch_on() || dspark::draft_rows() > kMaxSessRows - 1) {
-    sp.acc1_cnt = dalloc<int>(1);
-    sp.acc1_pos = dalloc<int>(1);
-    sp.acc2_cnt = dalloc<int>(1);
-    sp.acc2_pos = dalloc<int>(1);
-  }
-  if (spec_pld_mode() > 0 || spec_pld_batch_on()) {
-    sp.pld_slots = std::max(1, std::min(nslots, kMaxSlots));
-    sp.pld_tok = dalloc<int>(kDecodeRows);
-    sp.pld_surv = dalloc<float>(kDecodeRows);
-    sp.pld_btok = dalloc<int>((size_t)ops::kMaxSess * ops::kSessTok);
-    sp.pld_bsurv = dalloc<float>((size_t)ops::kMaxSess * ops::kSessTok);
-    sp.pld_hist = dalloc<int>((size_t)sp.pld_slots * kPldHistCap);
-    sp.pld_lo = dalloc<int>(sp.pld_slots);
-    sp.pld_prefix = dalloc<int>((size_t)sp.pld_slots * kPldPrefixCap);
-    sp.pld_prefix_len = dalloc<int>(sp.pld_slots);
-    sp.pld_unit_to_slot = dalloc<int>(kMaxUnits);
-    sp.pld_stage_h = halloc<int>((size_t)sp.pld_slots * (kPldHistCap + 1));
-    sp.pld_prefix_stage_h = halloc<int>((size_t)sp.pld_slots * (kPldPrefixCap + 1));
-    int u2s[kMaxUnits] = {};
-    for (int s = 0; s < nslots && s < sp.pld_slots; ++s)
-      if (unit_of[s] >= 0 && unit_of[s] < kMaxUnits) u2s[unit_of[s]] = s;
-    CUDA_CHECK(cudaMemcpyAsync(sp.pld_unit_to_slot, u2s, sizeof u2s, cudaMemcpyHostToDevice, st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_tok, 0, kDecodeRows * sizeof(int), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_surv, 0, kDecodeRows * sizeof(float), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_btok, 0, (size_t)ops::kMaxSess * ops::kSessTok * sizeof(int), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_bsurv, 0, (size_t)ops::kMaxSess * ops::kSessTok * sizeof(float), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_hist, 0, (size_t)sp.pld_slots * kPldHistCap * sizeof(int), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_lo, 0, (size_t)sp.pld_slots * sizeof(int), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_prefix, 0, (size_t)sp.pld_slots * kPldPrefixCap * sizeof(int), st));
-    CUDA_CHECK(cudaMemsetAsync(sp.pld_prefix_len, 0, (size_t)sp.pld_slots * sizeof(int), st));
+  // Wave 5 Track C: opt-in async main_hidden overlap (DSGB10_DRAFT_ASYNC_MH=1)
+  if (const char* e = getenv("DSGB10_DRAFT_ASYNC_MH"); e && atoi(e) != 0) {
+    sp.mh_async_on = true;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&sp.mh_st, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaEventCreateWithFlags(&sp.mh_ev_fork, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&sp.mh_ev_done, cudaEventDisableTiming));
     if (rank == 0)
-      std::fprintf(stderr,
-                   "spec: Consensus PLD on (DSGB10_PLD=%d, cap=%d, thresh=%.2f, accept=%.2f, ratio=%d, samp=%d, "
-                   "batch=%d, slots=%d, hist=%d+prefix=%d)\n",
-                   spec_pld_mode(), spec_pld_cap(), spec_pld_thresh(), spec_pld_accept(), spec_step_ms16().mode,
-                   spec_pld_samp_on() ? 1 : 0, spec_pld_batch_on() ? 1 : 0, sp.pld_slots,
-                   (spec_pld_mode() >= 13 || spec_pld_batch_on()) ? kPldHistCap : 8192,
-                   (spec_pld_mode() >= 13 || spec_pld_batch_on()) ? kPldPrefixCap : 0);
+      std::printf("spec: DSGB10_DRAFT_ASYNC_MH=1 (async main_hidden quant+proj overlap behind Layer 39/LM-head)\n");
+  }
+  // Wave 5 Track C: opt-in dual micro-batch compute/comm ping-pong (DSGB10_WIDE_PINGPONG=1)
+  if (WidePingPong::env_on()) {
+    sp.pingpong = std::make_unique<WidePingPong>();
+    if (rank == 0)
+      std::printf("spec: DSGB10_WIDE_PINGPONG=1 (min_rows=%d, dual priority-stream micro-batch ping-pong)\n",
+                  WidePingPong::env_min());
+  }
+  // Wave 5 Phase H: Solo Jump-Forward override buffer (48 B pinned; 0 overhead when unused)
+  sp.jf_ov_h = halloc<Spec::JfSoloOverride>(1);
+  // Wave 5 Phase H: Live EcoSpec solo sibling tree execution state (opt-in DSGB10_ECOSPEC=1; 0 effect when 0)
+  if (dspark::EcoSpecCfg::get().on) {
+    sp.eco_on = true;
+    sp.eco_shadow_u_d = dalloc<int>(1);
+    const int neg1 = -1;
+    CUDA_CHECK(cudaMemcpyAsync(sp.eco_shadow_u_d, &neg1, sizeof(int), cudaMemcpyHostToDevice, st));
+    sp.eco_cur_d = dalloc<ops::EcoStepPlan>(1);
+    sp.eco_next_d = dalloc<ops::EcoStepPlan>(1);
+    sp.eco_out_h = halloc<ops::EcoStepPlan>(ops::kOutSlots);
+    sp.eco_res_h = halloc<ops::EcoStepPlan>(ops::kOutSlots);
+    sp.eco_kv_d = dalloc<Spec::EcoKvPtrs>(1);
+    sp.eco_stats_d = dalloc<uint64_t>(4);
+    CUDA_CHECK(cudaMemsetAsync(sp.eco_stats_d, 0, 4 * sizeof(uint64_t), st));
+    Spec::EcoKvPtrs hkv{};
+    for (int L = 0; L < kLayers; ++L) hkv.ring_kv[L] = ring_kv0[L], hkv.ring_sc[L] = ring_sc0[L];
+    constexpr int kKvLayers[kKvSlots] = {2, 8, 14, 20};
+    for (int k = 0; k < kKvSlots; ++k) {
+      hkv.ckv[k] = kvs0[k].ckv;
+      hkv.csc[k] = kvs0[k].csc;
+      hkv.ik[k] = kvs0[k].ik;
+      hkv.iksc[k] = kvs0[k].iksc;
+      hkv.carry_kv[k] = kvs0[k].carry_kv;
+      hkv.carry_sc[k] = kvs0[k].carry_sc;
+      hkv.ckv_stride[k] = kvs0[k].ckv_stride();
+      hkv.csc_stride[k] = kvs0[k].csc_stride();
+      hkv.ik_stride[k] = kvs0[k].ik_stride();
+      hkv.iksc_stride[k] = kvs0[k].iksc_stride();
+      hkv.ratio[k] = ratio_of(kKvLayers[k]);
+      hkv.max_cap[k] = opt.max_ctx / hkv.ratio[k];
+    }
+    CUDA_CHECK(cudaMemcpyAsync(sp.eco_kv_d, &hkv, sizeof(hkv), cudaMemcpyHostToDevice, st));
+    if (rank == 0) {
+      const auto& ec = dspark::EcoSpecCfg::get();
+      std::printf("spec: DSGB10_ECOSPEC=1 live solo sibling execution armed (min_p=%.3f, max_ms=%.3f, kLowRows=%d)\n",
+                  ec.min_sib_prob, ec.max_marginal_ms, ops::kLowRows);
+    }
   }
   sync();
 }
@@ -2608,14 +2046,29 @@ void Model::Impl::spec_head_coded() {
 }
 
 void Model::Impl::spec_copy_save(int k, int R, cudaStream_t s) {
-  if (!spec || !spec->csave || k < 0 || k > 2) return;
-  if (!g_ctail && (!spec->copy || exact_solo())) return;
-  k_copy_save<<<R, 128, 0, s>>>(ckvf, cscf, spec->csave + (size_t)k * 2 * kMaxRows * kHead);
+  if (!spec || !spec->copy || !g_ctail || k < 0 || k > 2) return;
+  k_copy_save<<<R, 128, 0, s>>>(in_d, ckvf, cscf, spec->csave + (size_t)k * 2 * kMaxRows * kHead);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void Model::Impl::spec_hidden(int L, int R) {
   dspark::main_hidden(U(x), R, L - kSpecLayer0, spec->mh, true, st);
+  // Wave 5 Track C: as soon as Layer 39's input (slice 2) lands in sp.mh, overlap local quant + main_proj on mh_st
+  // with Layer 39 attention/FFN/LM-head/WIDE_CERT (zero collectives on mh_st, event-synchronized!).
+  if (L == kSpecLayer0 + 2 && spec->mh_async_on && spec->mh_async_armed && spec->mh_st) {
+    CUDA_CHECK(cudaEventRecord(spec->mh_ev_fork, st));
+    CUDA_CHECK(cudaStreamWaitEvent(spec->mh_st, spec->mh_ev_fork, 0));
+    spec->draft->prep_main_hidden_async(spec->mh, R, spec->mh_st);
+    CUDA_CHECK(cudaEventRecord(spec->mh_ev_done, spec->mh_st));
+    spec->mh_async_rows = R;
+  }
+}
+
+void Model::Impl::spec_batch_accept(int R) {
+  if (!spec || !spec->draft || !spec->acc_pos || spec->bents < 2) return;
+  k_prefill_acc_pos<<<1, 256, 0, st>>>(in_d, spec->acc_pos, R);
+  CUDA_CHECK(cudaGetLastError());
+  spec->draft->accept_wide(spec->mh, R, spec->acc_pos, in_d->slot, st);
 }
 
 // ---- prefill: the draft module's windows -------------------------------------------------------------
@@ -2652,7 +2105,8 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
     const int P = a + M;
     std::vector<int> at_end;
     if (std::count(snaps.begin(), snaps.end(), P)) at_end.push_back(P);
-    return spec_prefill_accept(P - kReplay, kReplay, handle, at_end, false, true);
+    const int rep_n = pf ? pf->ced_replay_n() : kReplay;
+    return spec_prefill_accept(P - rep_n, rep_n, handle, at_end, false, true);
   }
   Spec& sp = *spec;
   int C;
@@ -2668,9 +2122,6 @@ void Model::Impl::spec_prefill_accept(int a, int M, int handle, const std::vecto
                      sp.pf_acc + 2 * i + 1, st);
     if (g.snap >= 0) state_snap_spec(handle, g.snap);  // a snapshot's windows
   }
-  // Phase 4A: Seed per-slot pld_prefix[0..min(4096, prompt_len)) during prompt start prefill chunks.
-  if (a < kPldPrefixCap && (spec_pld_mode() >= 13 || spec_pld_batch_on()) && sp.pld_prefix)
-    seed_pld_prefix_prefill(sp, cur_slot, a + M, hist, st);
 }
 
 // ---- the spec step -------------------------------------------------------------------------------------
@@ -2685,25 +2136,14 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   const auto mode = cudaStreamCaptureModeThreadLocal;
   cudaGraph_t g, cap;
   CUDA_CHECK(cudaGraphCreate(&g, 0));
-  cudaGraphConditionalHandle h_body{}, h_head{}, h_fb{};
-  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_body, g, 0, 0));
-  const int pld_mode = spec_pld_mode();
-  const int pld_cap = pld_mode > 0 ? spec_pld_cap() : 0;
-  const bool pld_on = pld_mode > 0 && (pld_cap > dspark::draft_rows() || pld_mode >= 13);
-  const bool need_r16 = pld_on || dspark::draft_rows() > kMaxSessRows - 1;
-  const int pld_samp = spec_pld_samp_on() ? 1 : 0;
-  const int kBodies =
-      need_r16 ? std::min(kDecodeRows, std::max(dspark::draft_rows(), pld_on ? pld_cap : 0) + 1) : kMaxSessRows;
-  const int cert_bodies = (cert.on && head_coded) ? kBodies : 0;  // stack4 + Phase 3C: Mode 0/1/2 certified head for R=1..kBodies
-  const bool cert_fb = cert_bodies > 0 && cert.delta_scale > 0.f;
-  const bool fb_switch = need_r16;
-  if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
-  if (cert_fb) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
+  cudaGraphConditionalHandle h;
+  CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
   // the step's rows, and the switch's value
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h_body, cert_bodies > 0 ? 1 : 0, h_head, kBodies,
-                               cert_bodies, cert.sampled ? 1 : 0, cert.delta_scale > 0.f ? 1 : 0, cert.active,
-                               cert.fb_flag, skip_ix_d, tetris_on ? &tetris_masks->valid_taps : nullptr);
+  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + Wave 12 CERT=2
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.sampled ? 1 : 0,
+                               sp.eco_on ? sp.eco_next_d : nullptr, sp.eco_on ? sp.eco_cur_d : nullptr,
+                               sp.eco_on ? sp.eco_shadow_u_d : nullptr, sp.jf_ov_h);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -2711,180 +2151,57 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
   const std::vector<cudaGraphNode_t> head(deps, deps + nd);
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  // the body switch: body R - 1 runs R rows (shared between plain and certified heads when cert_bodies > 0).
+  // the switch: body R - 1 runs R rows. One session's step has at most kMaxSessRows rows (next_in: a given
+  // step's, from serve's small turns of up to --small-rows; a verify step's 1 + kDrafts), so that many bodies,
+  // whatever kMaxRows (B4: the batch steps of several sessions have graphs of their own).
+  constexpr int kBodies = kMaxSessRows;
+  static_assert(kBodies <= ops::kLowRows && kBodies >= 1 + ops::kDrafts, "the spec switch's bodies");
   cudaGraphNodeParams cp{};
   cp.type = cudaGraphNodeTypeConditional;
-  cp.conditional.handle = h_body;
+  cp.conditional.handle = h;
   cp.conditional.type = cudaGraphCondTypeSwitch;
-  cp.conditional.size = kBodies;
+  cp.conditional.size = kBodies + cert_bodies;
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
-  const ops::CertSample cs_ctx = cert_bodies > 0 ? cert_sample_ctx(h_fb, cert_fb, fb_switch) : ops::CertSample{};
   mh_on = true;
-  for (int i = 0; i < kBodies; ++i) {
-    const int R = i + 1;
+  for (int i = 0; i < kBodies + cert_bodies; ++i) {  // stack4: bodies kBodies.. are the certified ones of R = i - kBodies + 1
+    const int R = i % kBodies + 1;
+    cert_cap = i >= kBodies;
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
-    if (cert_bodies > 0) {
-      forward_body(R, ctx, 0, nullptr, 0);
-    } else {
-      forward_rows(R, ctx, 0, nullptr, 0);
-      if (need_r16)
-        ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                    R <= ops::kLowRows ? ops::kLowRows : kDecodeRows);
-    }
+    sp.mh_async_armed = sp.mh_async_on && !sp.eco_on;
+    sp.mh_async_rows = 0;
+    forward_rows(R, ctx, 0, nullptr, 0);
+    if (sp.mh_async_rows == R) CUDA_CHECK(cudaStreamWaitEvent(st, sp.mh_ev_done, 0));
+    sp.mh_async_armed = false;
+    sp.mh_async_rows = 0;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    cert_cap = false;
   }
   mh_on = false;
   size_t nodes = 0;
-  for (int i = 0; i < kBodies; ++i) {
+  for (int i = 0; i < kBodies + cert_bodies; ++i) {
     size_t k = 0;
     CUDA_CHECK(cudaGraphGetNodes(cp.conditional.phGraph_out[i], nullptr, &k));
     nodes += k;
   }
-  cudaGraphNode_t after_sw = sw;
-  if (cert_bodies > 0) {
-    cudaGraphNodeParams hp{};
-    hp.type = cudaGraphNodeTypeConditional;
-    hp.conditional.handle = h_head;
-    hp.conditional.type = cudaGraphCondTypeSwitch;
-    hp.conditional.size = kBodies + cert_bodies;
-    cudaGraphNode_t sw_head;
-    CUDA_CHECK(cudaGraphAddNode(&sw_head, g, &sw, nullptr, 1, &hp));
-    for (int i = 0; i < kBodies + cert_bodies; ++i) {
-      const bool is_cert = i >= kBodies;
-      const int R = is_cert ? (i - kBodies + 1) : (i + 1);
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
-      forward_head(R, is_cert, 0, nullptr, 0);
-      if (need_r16)
-        ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                    R <= ops::kLowRows ? ops::kLowRows : kDecodeRows, cs_ctx);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      size_t k = 0;
-      CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[i], nullptr, &k));
-      nodes += k;
-    }
-    after_sw = sw_head;
+  sp.nodes = nodes;
+  // the verdicts (the sampler's grid of kLowRows blocks: the bodies hold at most that many rows), the draft
+  // module, the next step's rows, the publication
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, dsml_state);
+  if (sp.eco_on) {
+    // Wave 5 Phase H: resolve EcoSpec sibling tree (rescue on primary reject) + sync KV cleanly before accept/draft.
+    k_eco_resolve<<<1, 256, 0, st>>>(in_d, sp.ss, sp.eco_cur_d, fb, out_h, sp.mh, dsml_state, sp.eco_res_h,
+                                     sp.eco_stats_d);
+    k_eco_kv_sync<<<kLayers + kKvSlots, 128, 0, st>>>(sp.eco_kv_d, sp.eco_cur_d, sp.ss);
+    CUDA_CHECK(cudaGetLastError());
   }
-  // the verdicts, optional Mode-2 exact fallback (h_fb), optional DDTree verify/commit, optional TETRIS commit, draft accept, draft, spec_next
+  if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
+  // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
+  sp.draft->accept(sp.mh, &sp.ss->count, &sp.ss->pos0, st, slot, nullptr, nullptr, sp.mh_async_on && !sp.eco_on);
   static const int dynL = getenv("DSGB10_DRAFT_DYN") ? atoi(getenv("DSGB10_DRAFT_DYN")) : 0;
-  const int draft_rows = dspark::draft_rows();
-  const bool ddtree_on = ddtree::enabled();
-  ddtree::TreeCommitArgs ddtree_tc{};
-  if (ddtree_on) {
-    for (int L = 0; L < kLayers; ++L) {
-      ddtree_tc.ring_kv0[L] = ring_kv0[L];
-      ddtree_tc.ring_sc0[L] = ring_sc0[L];
-    }
-    ddtree_tc.ring_kv_stride = kRingKvBytes;
-    ddtree_tc.ring_sc_stride = kRingScBytes;
-    for (int L : {2, 8, 14, 20}) {
-      const int k = kv_slot(L);
-      ddtree_tc.ckv0[k] = kvs0[k].ckv;
-      ddtree_tc.csc0[k] = kvs0[k].csc;
-      ddtree_tc.ik0[k] = kvs0[k].ik;
-      ddtree_tc.iksc0[k] = kvs0[k].iksc;
-      ddtree_tc.max_ksc0[k] = kvs0[k].max_ksc;
-      ddtree_tc.carry_kv0[k] = kvs0[k].carry_kv;
-      ddtree_tc.carry_sc0[k] = kvs0[k].carry_sc;
-      ddtree_tc.tree_carry_kv[k] = kvs0[k].tree_carry_kv;
-      ddtree_tc.tree_carry_sc[k] = kvs0[k].tree_carry_sc;
-      ddtree_tc.kv_cap[k] = kvs0[k].cap;
-      ddtree_tc.kv_ratio[k] = ratio_of(L);
-      ddtree_tc.kv_scratch_abs[k] = nunits * kvs0[k].cap;
-      ddtree_tc.max_ksc_stride[k] = kvs0[k].max_ksc_stride();
-    }
-    ddtree_tc.mh = sp.mh;
-    ddtree_tc.nunits = nunits;
-  }
-  if (need_r16) {
-    cudaGraphNode_t post_samp = after_sw;
-    if (cert_fb) {
-      cudaGraphNodeParams fbp{};
-      fbp.type = cudaGraphNodeTypeConditional;
-      fbp.conditional.handle = h_fb;
-      fbp.conditional.type = cudaGraphCondTypeSwitch;
-      fbp.conditional.size = 3;  // 0: no-op, 1: R<=8 fallback, 2: R=9..16 fallback
-      cudaGraphNode_t n_fb;
-      CUDA_CHECK(cudaGraphAddNode(&n_fb, g, &post_samp, nullptr, 1, &fbp));
-      for (int c = 1; c <= 2; ++c) {
-        const int mr = c == 1 ? ops::kLowRows : kDecodeRows;
-        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[c], nullptr, nullptr, 0, mode));
-        cert_head_fallback(mr, c == 2);
-        ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, mr);
-        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-        size_t k = 0;
-        CUDA_CHECK(cudaGraphGetNodes(fbp.conditional.phGraph_out[c], nullptr, &k));
-        nodes += k;
-      }
-      post_samp = n_fb;
-    }
-    sp.nodes = nodes;
-    cudaGraphConditionalHandle hacc2;
-    CUDA_CHECK(cudaGraphConditionalHandleCreate(&hacc2, g, 0, 0));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &post_samp, nullptr, 1, mode));
-    if (ddtree_on) {
-      ddtree::k_tree_verify<<<1, 32, 0, st>>>(in_d, fb, out_h, sp.ss, tetris_on ? tetris_masks : nullptr);
-      ddtree::k_tree_commit<<<ddtree::kCommitBlocks, 128, 0, st>>>(in_d, sp.ss, ddtree_tc);
-      CUDA_CHECK(cudaGetLastError());
-    }
-    if (pld_on && sp.pld_hist)
-      k_pld_record<<<1, 32, 0, st>>>(in_d, sp.ss, sp.pld_hist, sp.pld_lo, sp.pld_unit_to_slot, sp.pld_slots, pld_mode);
-    if (tetris_on) k_tetris_commit_solo<<<1, 32, 0, st>>>(in_d, sp.ss, tetris_states, tetris_masks, kMaxUnits);
-    if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);
-    k_spec_acc_split<<<1, 32, 0, st>>>(sp.ss, sp.acc1_cnt, sp.acc1_pos, sp.acc2_cnt, sp.acc2_pos, hacc2);
-    sp.draft->accept(sp.mh, sp.acc1_cnt, sp.acc1_pos, st, slot);
-    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-    const std::vector<cudaGraphNode_t> acc1_tail(deps, deps + nd);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-
-    cudaGraphNodeParams ap2{};
-    ap2.type = cudaGraphNodeTypeConditional;
-    ap2.conditional.handle = hacc2;
-    ap2.conditional.type = cudaGraphCondTypeIf;
-    ap2.conditional.size = 1;
-    cudaGraphNode_t if_acc2;
-    CUDA_CHECK(cudaGraphAddNode(&if_acc2, g, acc1_tail.data(), nullptr, acc1_tail.size(), &ap2));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ap2.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-    sp.draft->accept(sp.mh + (size_t)dspark::kMaxAcc * dspark::kMainK, sp.acc2_cnt, sp.acc2_pos, st,
-                     slot ? slot + dspark::kMaxAcc : nullptr);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &if_acc2, nullptr, 1, mode));
-  } else {
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &after_sw, nullptr, 1, mode));
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, cs_ctx);
-    if (cert_fb) {
-      CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-      const std::vector<cudaGraphNode_t> samp_tail(deps, deps + nd);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      cudaGraphNodeParams fbp{};
-      fbp.type = cudaGraphNodeTypeConditional;
-      fbp.conditional.handle = h_fb;
-      fbp.conditional.type = cudaGraphCondTypeIf;
-      fbp.conditional.size = 1;
-      cudaGraphNode_t n_fb;
-      CUDA_CHECK(cudaGraphAddNode(&n_fb, g, samp_tail.data(), nullptr, samp_tail.size(), &fbp));
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-      cert_head_fallback(ops::kLowRows, false);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      size_t k = 0;
-      CUDA_CHECK(cudaGraphGetNodes(fbp.conditional.phGraph_out[0], nullptr, &k));
-      nodes += k;
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &n_fb, nullptr, 1, mode));
-    }
-    sp.nodes = nodes;
-    if (ddtree_on) {
-      ddtree::k_tree_verify<<<1, 32, 0, st>>>(in_d, fb, out_h, sp.ss, tetris_on ? tetris_masks : nullptr);
-      ddtree::k_tree_commit<<<ddtree::kCommitBlocks, 128, 0, st>>>(in_d, sp.ss, ddtree_tc);
-      CUDA_CHECK(cudaGetLastError());
-    }
-    if (tetris_on) k_tetris_commit_solo<<<1, 32, 0, st>>>(in_d, sp.ss, tetris_states, tetris_masks, kMaxUnits);
-    if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
-    // the step's session's windows (every entry of its slot table holds its slot)
-    sp.draft->accept(sp.mh, &sp.ss->count, &sp.ss->pos0, st, slot);
-  }
-  if (dynL > 0 && draft_rows > dspark::kDraftModel) {  // blk7: a switch over two draft passes (5 rows / the long block)
+  if (dynL > 0 && dspark::draft_rows() > dspark::kDraftModel) {  // blk7: a switch over two draft passes (5 rows / the long block)
     cudaGraphConditionalHandle hd;
     CUDA_CHECK(cudaGraphConditionalHandleCreate(&hd, g, 0, 0));
     k_spec_dyn<<<1, 32, 0, st>>>(sp.ss, hd, dynL);
@@ -2903,11 +2220,11 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     CUDA_CHECK(cudaGraphAddNode(&dsw, g, dtail.data(), nullptr, dtail.size(), &dp));
     for (int b = 0; b < 2; ++b) {
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, dp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
-      sp.draft->draft(&sp.ss->bonus, st, slot, b ? draft_rows : dspark::kDraftModel);
+      sp.draft->draft(&sp.ss->bonus, st, slot, b ? dspark::draft_rows() : dspark::kDraftModel);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &dsw, nullptr, 1, mode));
-    if (rank == 0 && !sp.quiet) std::printf("spec: draft pass by step (DSGB10_DRAFT_DYN=%d): %d rows after %d accepted drafts, else %d\n", dynL, draft_rows, dynL, dspark::kDraftModel);
+    if (rank == 0 && !sp.quiet) std::printf("spec: draft pass by step (DSGB10_DRAFT_DYN=%d): %d rows after %d accepted drafts, else %d\n", dynL, dspark::draft_rows(), dynL, dspark::kDraftModel);
   } else {
     sp.draft->draft(&sp.ss->bonus, st, slot);
   }
@@ -2915,33 +2232,27 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     sp.draft->probe(in_d->probe, st);
     k_probe_out<<<1, 128, 0, st>>>(in_d, sp.draft->probe_out(), out_h);
   }
-  const StepMs16 ms16 = spec_step_ms16();
-  if (pld_on) {
-    k_spec_pld_ext<<<1, 256, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), draft_rows, dynL,
-                                      sp.pld_tok, sp.pld_surv, pld_cap, sp.pld_hist, sp.pld_lo, sp.pld_prefix,
-                                      sp.pld_prefix_len, sp.pld_unit_to_slot, sp.pld_slots, pld_mode,
-                                      spec_pld_thresh(), pld_samp);
-    CUDA_CHECK(cudaGetLastError());
-    k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.pld_tok, sp.pld_surv, out_h, sp.draft->cf_raw(), pld_cap,
-                                  spec_pld_accept(), ms16, draft_rows, dynL, pld_samp, pld_mode >= 13 ? 1 : 0,
-                                  ddtree_on ? 1 : 0);
-  } else {
-    k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
-                                  0, -1.f, ms16, draft_rows, dynL, 0, 0, ddtree_on ? 1 : 0);
-  }
-  if (ddtree_on) {
-    ddtree::k_tree_build_in<<<1, 32, 0, st>>>(in_d, sp.ss, pld_on ? sp.pld_tok : sp.draft->tokens(),
-                                              pld_on ? sp.pld_surv : sp.draft->survival(), sp.draft->top2(),
-                                              sp.draft->d2child(), out_h, ddtree::thresh(), ddtree::d2child_thresh(),
-                                              ddtree::mode(), ddtree::margin());
-  }
+  static const float think_thresh = [] {
+    const char* te = getenv("DSGB10_THINK_EXACT");
+    if ((te ? atoi(te) : 1) & 1) {
+      const char* e = getenv("DSGB10_THINK_THRESH");
+      return e ? (float)atof(e) : 0.0f;
+    }
+    return 0.f;
+  }();
+  const auto& ec = dspark::EcoSpecCfg::get();
+  k_spec_next<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->tokens(), sp.draft->survival(), out_h, sp.draft->cf_raw(),
+                                dsml_state, think_thresh, sp.eco_on ? sp.draft->eco_sib() : nullptr,
+                                sp.eco_on ? U(embed) : nullptr, sp.eco_on ? sp.eco_shadow_u_d : nullptr,
+                                sp.eco_on ? sp.eco_next_d : nullptr, sp.eco_on ? sp.eco_out_h : nullptr,
+                                ec.max_marginal_ms, ec.min_sib_prob, ec.base_row_ms, ec.expert_ms);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
-  CUDA_CHECK(cudaGraphDestroy(g));
   CUDA_CHECK(cudaGraphUpload(e, st));
   CUDA_CHECK(cudaStreamSynchronize(st));
+  CUDA_CHECK(cudaGraphDestroy(g));
   sp.graphs.emplace(ctx, e);
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
   if (rank == 0 && !sp.quiet)
@@ -2961,17 +2272,13 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
 // > 1; the one-session graph above is not touched.
 cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   Spec& sp = *spec;
-  // copy drafts: with DSGB10_EXACT_SOLO, verify steps of one entry with a copy window run cgraphs (cg=true) with
-  // exact solo bodies (1..kLowRows + exact wide buckets). Phase 4A: when DSGB10_COPY_SHARED > 0 && !has_oea (100%
-  // lossless), bgraphs (cg=false) also captures copyt (copy tail + carry save) while keeping xmask=0 (EXACT_SOLO
-  // stays strictly in cgraphs for S==1, zero capture explosion in bgraphs). Default (DSGB10_COPY_SHARED=0/unset or
-  // DSGB10_OEA set): exact legacy behavior bit-for-bit.
+  // copy drafts: with DSGB10_EXACT_SOLO the batch step graph is the graph of a build without copy drafts, node for node, and
+  // verify steps that carry a copy window (one entry on) run a graph of their own (cg): the bodies such a step can
+  // take (1..kLowRows rows; the exact wide buckets) and the copy tail. Without the variable: one graph, as before.
   const bool two = sp.copy && exact_solo() != 0;
   if (!two) cg = false;
-  const bool shared_copy = spec_copy_shared_unlock();
-  const bool multi_acc = sp.csave != nullptr && (dspark::draft_rows_batch() > dspark::kMaxAcc - 1 || spec_pld_batch_on());
-  const bool copyt = (sp.copy && (!two || cg || shared_copy)) || (!cg && multi_acc);  // this graph holds the copy tail
-  const bool pld_batch = spec_pld_batch_on() && sp.pld_hist && sp.pld_btok && sp.pld_bsurv;
+  const bool bcopy = sp.copy && (!two || spec_copy_shared_env());
+  const bool copyt = cg ? sp.copy : bcopy;  // this graph holds the copy tail (solo cgraphs or shared multi-user copy)
   auto& gmap = cg ? sp.cgraphs : sp.bgraphs;
   const auto it = gmap.find(ctx);
   if (it != gmap.end()) return it->second;
@@ -2994,34 +2301,32 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const int nwide = wide > kDecodeRows ? ops::spec_body(wide) - kDecodeRows + 1 : 0;
   const int bodies = opt.bgraph_bodies > 0 ? std::min(kDecodeRows, opt.bgraph_bodies) : kDecodeRows + nwide;
   // copy drafts (DSGB10_EXACT_SOLO): after them, an exact body for each wide bucket of the mask (one-entry steps)
-  const int xall = (1 << nwide) - 1;
+  const int xall = (1 << std::min(nwide, 24)) - 1;  // copy_on>>8 holds 24 exact-solo bucket bits (avoids 1<<32+ UB)
   const int xmask = (opt.bgraph_bodies > 0 || nwide == 0 || (two && !cg)) ? 0 : (exact_solo() & xall);
   const int pb = cg ? (int)dsk::kLowRows : bodies;  // the bodies of exact row counts (the copy graph: 1..kLowRows rows)
   int xbodies = 0, xrows[ops::kNumWideBuckets] = {};
-  for (int i = 0; i < ops::kNumWideBuckets; ++i)
+  for (int i = 0; i < std::min(ops::kNumWideBuckets, 24); ++i)
     if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
-  static const bool batch_acc_env = getenv("DSGB10_BATCH_ACC") && atoi(getenv("DSGB10_BATCH_ACC")) != 0;
-  const bool batch_acc = batch_acc_env && !noif;
-  const int total_bodies = pb + xbodies;
-  const int cert_bodies = (cert.on && head_coded) ? std::min(pb, kDecodeRows) : 0;
-  const bool cert_fb = cert_bodies > 0 && cert.delta_scale > 0.f;
-  const bool fb_switch = cert_bodies > ops::kLowRows;
-  cudaGraphConditionalHandle h_head{}, h_fb{};
-  if (cert_bodies > 0) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_head, g, 0, 0));
-  if (cert_fb) CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_fb, g, 0, 0));
+  const bool wide_acc = !cg && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
+  if (wide_acc && rank == 0 && gmap.empty())
+    std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
+  const int nbents = cg ? 1 : sp.bents;  // copy step graph (DSGB10_EXACT_SOLO) runs S==1 solo steps only
   IfHandles hif{}, hchk{};
-  hif.n = (noif || batch_acc) ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
+  hif.n = noif ? 0 : nbents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
-  hchk.n = check ? sp.bents : 0;
+  hchk.n = check ? nbents : 0;
   for (int k = 0; k < hchk.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hchk.h[k], g, 0, 0));
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw,
-                                     cert_bodies > 0 ? 1 : 0, h_head, total_bodies, cert_bodies,
-                                     cert.sampled ? 1 : 0, cert.delta_scale > 0.f ? 1 : 0, cert.active, cert.fb_flag,
-                                     skip_ix_d, tetris_on ? &tetris_masks->valid_taps : nullptr, hif, hpass, hchk,
-                                     dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0);
+  const WideNd wn = parse_wide_nd(dspark::draft_rows_batch());
+  if (wn.n > 0 && rank == 0 && gmap.empty()) {
+    std::fprintf(stderr, "spec: DSGB10_DRAFT_WIDE_ND adaptive batch draft rows (default %d):", dspark::draft_rows_batch());
+    for (int i = 0; i < wn.n; ++i) std::fprintf(stderr, " S>=%d->%d", wn.t[i], wn.nd[i]);
+    std::fprintf(stderr, "\n");
+  }
+  k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
+                                     hchk, dspark::draft_rows_batch(), wn, xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -3029,32 +2334,45 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
   const std::vector<cudaGraphNode_t> head(deps, deps + nd);
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  // the body switch: body b runs b + 1 rows, or a wide bucket's rows (shared with certified heads when cert_bodies > 0)
+  // the switch: body R - 1 runs R rows (the one-session step's bodies, captured again)
   cudaGraphNodeParams cp{};
   cp.type = cudaGraphNodeTypeConditional;
   cp.conditional.handle = hsw;
   cp.conditional.type = cudaGraphCondTypeSwitch;
-  cp.conditional.size = total_bodies;
+  cp.conditional.size = pb + xbodies;
   cudaGraphNode_t sw;
   CUDA_CHECK(cudaGraphAddNode(&sw, g, head.data(), nullptr, head.size(), &cp));
-  const ops::CertSample cs_ctx = cert_bodies > 0 ? cert_sample_ctx(h_fb, cert_fb, fb_switch) : ops::CertSample{};
   mh_on = true;
-  for (int b = 0; b < total_bodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
+  for (int b = 0; b < pb + xbodies; ++b) {  // body b: b + 1 rows, or a wide bucket's rows (pad rows past the step's)
     const int R = b >= pb ? xrows[b - pb] : b < kDecodeRows ? b + 1 : ops::wide_bucket_rows(b - kDecodeRows);
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
     g_xbody = b >= pb;  // copy drafts: the exact kernels (DSGB10_NORM_EXACT, DSGB10_WIDE_EXACT) in these bodies only
     g_ctail = copyt;
-    if (cert_bodies > 0) {
-      forward_body(R, ctx, 0, nullptr, 0);
-    } else {
-      forward_rows(R, ctx, 0, nullptr, 0);
-    }
+    const bool use_pp = wide_acc && b < pb && R > kDecodeRows && sp.pingpong && WidePingPong::should_split(R);
+    sp.mh_async_armed = (wide_acc && b < pb && R > kDecodeRows && sp.mh_async_on && !use_pp);
+    sp.mh_async_rows = 0;
+    forward_rows(R, ctx, 0, nullptr, 0);
     g_xbody = false, g_ctail = false;
-    if (cert_bodies == 0) {
-      // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                  R > kDecodeRows ? kMaxRows : kDecodeRows);
+    // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
+                R > kDecodeRows ? R : kDecodeRows, dsml_state);
+    if (wide_acc && b < pb && R > kDecodeRows) {
+      k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R);
+      CUDA_CHECK(cudaGetLastError());
+      if (use_pp) {
+        sp.draft->accept_wide_pingpong(sp.mh, R, sp.acc_pos, in_d->slot, st, sp.pingpong->stream_a(),
+                                       sp.pingpong->stream_b(), sp.pingpong->ev_fork(), sp.pingpong->ev_ca1(),
+                                       sp.pingpong->ev_cb1(), sp.pingpong->ev_ca2(), sp.pingpong->ev_join());
+      } else {
+        const bool pre = (sp.mh_async_rows == R);
+        if (pre) CUDA_CHECK(cudaStreamWaitEvent(st, sp.mh_ev_done, 0));
+        sp.draft->accept_wide(sp.mh, R, sp.acc_pos, in_d->slot, st, pre);
+      }
+    } else if (sp.mh_async_rows == R) {
+      CUDA_CHECK(cudaStreamWaitEvent(st, sp.mh_ev_done, 0));
     }
+    sp.mh_async_armed = false;
+    sp.mh_async_rows = 0;
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;
@@ -3065,205 +2383,71 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     std::fprintf(stderr, " rows) for wide steps of one entry%s; every other step runs the bodies of before\n",
                  cg ? ", in the copy step graph (verify steps that carry a copy window)" : "");
   }
-  for (int b = 0; b < total_bodies; ++b) {
+  for (int b = 0; b < pb + xbodies; ++b) {
     size_t k = 0;
     CUDA_CHECK(cudaGraphGetNodes(cp.conditional.phGraph_out[b], nullptr, &k));
     nodes += k;
   }
-  cudaGraphNode_t after_sw = sw;
-  if (cert_bodies > 0) {
-    cudaGraphNodeParams hp{};
-    hp.type = cudaGraphNodeTypeConditional;
-    hp.conditional.handle = h_head;
-    hp.conditional.type = cudaGraphCondTypeSwitch;
-    hp.conditional.size = total_bodies + cert_bodies;
-    cudaGraphNode_t sw_head;
-    CUDA_CHECK(cudaGraphAddNode(&sw_head, g, &sw, nullptr, 1, &hp));
-    for (int b = 0; b < total_bodies + cert_bodies; ++b) {
-      const bool is_cert = b >= total_bodies;
-      const int idx = is_cert ? (b - total_bodies) : b;
-      const int R = idx >= pb ? xrows[idx - pb] : idx < kDecodeRows ? idx + 1 : ops::wide_bucket_rows(idx - kDecodeRows);
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, hp.conditional.phGraph_out[b], nullptr, nullptr, 0, mode));
-      g_xbody = !is_cert && (idx >= pb);
-      forward_head(R, is_cert, 0, nullptr, 0);
-      g_xbody = false;
-      const int smr = is_cert ? (R <= ops::kLowRows ? ops::kLowRows : kDecodeRows)
-                              : (R > kDecodeRows ? kMaxRows : kDecodeRows);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, smr, cs_ctx);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      size_t k = 0;
-      CUDA_CHECK(cudaGraphGetNodes(hp.conditional.phGraph_out[b], nullptr, &k));
-      nodes += k;
-    }
-    after_sw = sw_head;
-  }
-  std::vector<cudaGraphNode_t> tail(1, after_sw);
-  // Mode-2 certified top-p exact fallback (only runs on rare uncertified steps; 0-ULP exact!)
-  if (cert_fb) {
-    cudaGraphNodeParams fbp{};
-    fbp.type = cudaGraphNodeTypeConditional;
-    fbp.conditional.handle = h_fb;
-    fbp.conditional.type = fb_switch ? cudaGraphCondTypeSwitch : cudaGraphCondTypeIf;
-    fbp.conditional.size = fb_switch ? 3 : 1;
-    cudaGraphNode_t n_fb;
-    CUDA_CHECK(cudaGraphAddNode(&n_fb, g, tail.data(), nullptr, tail.size(), &fbp));
-    if (fb_switch) {
-      for (int c = 1; c <= 2; ++c) {
-        const int mr = c == 1 ? ops::kLowRows : kDecodeRows;
-        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[c], nullptr, nullptr, 0, mode));
-        cert_head_fallback(mr, c == 2);
-        ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, mr);
-        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-        size_t k = 0;
-        CUDA_CHECK(cudaGraphGetNodes(fbp.conditional.phGraph_out[c], nullptr, &k));
-        nodes += k;
-      }
-    } else {
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, fbp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-      cert_head_fallback(ops::kLowRows, false);
-      ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      size_t k = 0;
-      CUDA_CHECK(cudaGraphGetNodes(fbp.conditional.phGraph_out[0], nullptr, &k));
-      nodes += k;
-    }
-    tail.assign(1, n_fb);
-  }
-  // MoE-TETRIS (DSGB10_TETRIS=1): commit ONLY verified/accepted rows [row0[k], row0[k] + ss[k].count) before gate!
-  if (tetris_on) {
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-    k_tetris_commit_batch<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, tetris_states, tetris_masks, kMaxUnits);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-    tail.assign(deps, deps + nd);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  }
-  // Phase 4A (DSGB10_PLD_BATCH=1): record each active session's newly verified tokens + bonus into its GPU ring.
-  if (pld_batch) {
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-    k_pld_record_batch<<<sp.bents, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.pld_hist, sp.pld_lo, sp.pld_unit_to_slot,
-                                                sp.pld_slots);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-    tail.assign(deps, deps + nd);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-  }
+  CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
+  CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
+  std::vector<cudaGraphNode_t> tail(deps, deps + nd);
+  CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   // copy drafts (spec.h): the entries' accepts and the loop's first chunk; a wide step's carries
   cudaGraphConditionalHandle hw{};
   if (copyt) {
-    if (!batch_acc) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hw, g, 0, 0));
-    if (!batch_acc || wide > kDecodeRows) {
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-      if (!batch_acc) k_copy_acc<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.acc, sp.clp, hw);
-      if (wide > kDecodeRows) {
-        CopyCarry cc{};
-        for (int y = 0; y < 3; ++y) cc.kv[y] = kvs0[y].carry_kv, cc.sc[y] = kvs0[y].carry_sc;
-        cc.stride = KvSrc::kCarryStride;
-        k_copy_repair<<<dim3(16, 3), 128, 0, st>>>(in_d, sp.ss, sp.row0, sp.csave, cc);
-      }
-      CUDA_CHECK(cudaGetLastError());
-      CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-      tail.assign(deps, deps + nd);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    }
-  }
-  // the entries' accepts: batched (1 pass for <=64 accepted rows) when DSGB10_BATCH_ACC=1 && !noif,
-  // else per-entry If nodes (exact legacy).
-  std::vector<cudaGraph_t> ifbody;
-  if (batch_acc) {
-    cudaGraphConditionalHandle h_acc_sw, h_acc_wh;
-    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_acc_sw, g, 0, 0));
-    CUDA_CHECK(cudaGraphConditionalHandleCreate(&h_acc_wh, g, 0, 0));
+    CUDA_CHECK(cudaGraphConditionalHandleCreate(&hw, g, 0, 0));
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-    k_accept_batch_init<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.draft->batch_start(), sp.ab_src, sp.ab_pos,
-                                          sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta, h_acc_sw,
-                                          h_acc_wh, (sp.ver_seq_h && verified_publish() > 0) ? &sp.ver_seq_h[0].v : nullptr);
+    k_copy_acc<<<1, 32, 0, st>>>(in_d, sp.ss, sp.row0, sp.acc, sp.clp, hw, wide_acc ? 1 : 0);
+    if (wide > kDecodeRows) {
+      CopyCarry cc{};
+      for (int y = 0; y < 3; ++y) cc.kv[y] = kvs0[y].carry_kv, cc.sc[y] = kvs0[y].carry_sc;
+      cc.stride = KvSrc::kCarryStride;
+      k_copy_repair<<<dim3(16, 3), 128, 0, st>>>(in_d, sp.ss, sp.row0, sp.csave, cc);
+    }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
     tail.assign(deps, deps + nd);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    // First chunk: Switch(0: 8 rows when N<=8, 1: 16 rows when N<=16, 2: 64 rows when N<=64, 3: 128 rows when N>64)
-    cudaGraphNodeParams ap{};
-    ap.type = cudaGraphNodeTypeConditional;
-    ap.conditional.handle = h_acc_sw;
-    ap.conditional.type = cudaGraphCondTypeSwitch;
-    ap.conditional.size = 4;
-    cudaGraphNode_t asw;
-    CUDA_CHECK(cudaGraphAddNode(&asw, g, tail.data(), nullptr, tail.size(), &ap));
-    for (int m = 0; m < 4; ++m) {
-      const int mr = (m == 0) ? 8 : (m == 1 ? 16 : (m == 2 ? 64 : 128));
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, ap.conditional.phGraph_out[m], nullptr, nullptr, 0, mode));
-      sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, mr, st);
+  }
+  // the entries' accepts, each under its if: entry k's final rows from its row0 into its slot's windows,
+  // its anchor into the draft module's batch_start()[k] (what the pass reads)
+  std::vector<cudaGraph_t> ifbody;
+  for (int k = 0; k < nbents; ++k) {
+    cudaGraph_t body = nullptr;
+    cudaGraphNode_t node = nullptr;
+    if (!noif) {
+      cudaGraphNodeParams ip{};
+      ip.type = cudaGraphNodeTypeConditional;
+      ip.conditional.handle = hif.h[k];
+      ip.conditional.type = cudaGraphCondTypeIf;
+      ip.conditional.size = 1;
+      CUDA_CHECK(cudaGraphAddNode(&node, g, tail.data(), nullptr, tail.size(), &ip));
+      body = ip.conditional.phGraph_out[0];
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
+    } else {
+      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
+    }
+    const int* slot = sp.stab + (size_t)k * dspark::kMaxAcc;
+    if (copyt)  // its last kMaxAcc final rows (k_copy_acc); the anchor is the last final row either way
+      sp.draft->accept(sp.mh, sp.acc + k, sp.acc + ops::kMaxSess + k, st, slot, sp.acc + 2 * ops::kMaxSess + k,
+                       sp.draft->batch_start() + k);
+    else
+      sp.draft->accept(sp.mh, &sp.ss[k].count, &sp.ss[k].pos0, st, slot, sp.row0 + k, sp.draft->batch_start() + k);
+    if (!noif) {
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
       size_t kn = 0;
-      CUDA_CHECK(cudaGraphGetNodes(ap.conditional.phGraph_out[m], nullptr, &kn));
+      CUDA_CHECK(cudaGraphGetNodes(body, nullptr, &kn));
       nodes += kn;
-    }
-    tail.assign(1, asw);
-    // Remaining 128-row chunks (only when N > 128, e.g. WIDE=160..256)
-    cudaGraphNodeParams awp{};
-    awp.type = cudaGraphNodeTypeConditional;
-    awp.conditional.handle = h_acc_wh;
-    awp.conditional.type = cudaGraphCondTypeWhile;
-    awp.conditional.size = 1;
-    cudaGraphNode_t awn;
-    CUDA_CHECK(cudaGraphAddNode(&awn, g, tail.data(), nullptr, tail.size(), &awp));
-    CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, awp.conditional.phGraph_out[0], nullptr, nullptr, 0, mode));
-    k_accept_batch_next<<<1, 32, 0, st>>>(sp.ab_src, sp.ab_pos, sp.ab_slot, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot,
-                                          sp.ab_meta, h_acc_wh);
-    CUDA_CHECK(cudaGetLastError());
-    sp.draft->accept_batch(sp.mh, sp.ab_csrc, sp.ab_cpos, sp.ab_cslot, sp.ab_meta + 2, 128, st);
-    CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    size_t kn = 0;
-    CUDA_CHECK(cudaGraphGetNodes(awp.conditional.phGraph_out[0], nullptr, &kn));
-    nodes += kn;
-    tail.assign(1, awn);
-  } else {
-    if (sp.ver_seq_h && verified_publish() > 0) {
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-      k_ver_pub<<<1, 32, 0, st>>>(in_d, &sp.ver_seq_h[0].v);
-      CUDA_CHECK(cudaGetLastError());
+      ifbody.push_back(body);
+      tail.assign(1, node);
+    } else {
       CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
       tail.assign(deps, deps + nd);
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
     }
-    for (int k = 0; k < sp.bents; ++k) {
-      cudaGraph_t body = nullptr;
-      cudaGraphNode_t node = nullptr;
-      if (!noif) {
-        cudaGraphNodeParams ip{};
-        ip.type = cudaGraphNodeTypeConditional;
-        ip.conditional.handle = hif.h[k];
-        ip.conditional.type = cudaGraphCondTypeIf;
-        ip.conditional.size = 1;
-        CUDA_CHECK(cudaGraphAddNode(&node, g, tail.data(), nullptr, tail.size(), &ip));
-        body = ip.conditional.phGraph_out[0];
-        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
-      } else {
-        CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-      }
-      const int* slot = sp.stab + (size_t)k * dspark::kMaxAcc;
-      if (copyt)  // its last kMaxAcc final rows (k_copy_acc); the anchor is the last final row either way
-        sp.draft->accept(sp.mh, sp.acc + k, sp.acc + ops::kMaxSess + k, st, slot, sp.acc + 2 * ops::kMaxSess + k,
-                         sp.draft->batch_start() + k);
-      else
-        sp.draft->accept(sp.mh, &sp.ss[k].count, &sp.ss[k].pos0, st, slot, sp.row0 + k, sp.draft->batch_start() + k);
-      if (!noif) {
-        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-        size_t kn = 0;
-        CUDA_CHECK(cudaGraphGetNodes(body, nullptr, &kn));
-        nodes += kn;
-        ifbody.push_back(body);
-        tail.assign(1, node);
-      } else {
-        CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-        tail.assign(deps, deps + nd);
-        CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-      }
-    }
   }
   // copy drafts: the loop over the final rows before the entries' last kMaxAcc, a chunk an iteration
-  if (copyt && !batch_acc) {
+  if (copyt) {
     cudaGraphNodeParams wp{};
     wp.type = cudaGraphNodeTypeConditional;
     wp.conditional.handle = hw;
@@ -3282,38 +2466,31 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     nodes += kn;
     tail.assign(1, wn);
   }
-  // the draft passes over the entries on, after the last accept: when DSGB10_DSPARK_SKIP_ZERO=1,
-  // k_spec_draft_select compacts sessions with maxk > 0 and sets hpass = Sd (body 0 = empty skip body, body S = S entries).
+  // the draft passes over the entries on, after the last accept: a switch over their number S (the
+  // device's: k_spec_in_batch sets S - 1), body S - 1 running passes of at most kBatchEnts entries over
+  // the compact list (bent, pstab), each entry's token its bonus in its SpecState
   {
-    static const bool skip_zero =
-        std::getenv("DSGB10_DSPARK_SKIP_ZERO") && std::atoi(std::getenv("DSGB10_DSPARK_SKIP_ZERO")) != 0;
-    if (skip_zero) {
-      CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-      k_spec_draft_select<<<1, 32, 0, st>>>(in_d, sp.ss, sp.bent, sp.pstab, hpass, dspark::draft_rows_batch(), 1);
-      CUDA_CHECK(cudaGetLastError());
-      CUDA_CHECK(cudaStreamGetCaptureInfo(st, &cs, nullptr, nullptr, &deps, nullptr, &nd));
-      tail.assign(deps, deps + nd);
-      CUDA_CHECK(cudaStreamEndCapture(st, &cap));
-    }
     cudaGraphNodeParams pp{};
     pp.type = cudaGraphNodeTypeConditional;
     pp.conditional.handle = hpass;
     pp.conditional.type = cudaGraphCondTypeSwitch;
-    pp.conditional.size = skip_zero ? (sp.bents + 1) : sp.bents;
+    pp.conditional.size = nbents;
     cudaGraphNode_t psw;
     CUDA_CHECK(cudaGraphAddNode(&psw, g, tail.data(), nullptr, tail.size(), &pp));
-    for (int S = 1; S <= sp.bents; ++S) {
-      cudaGraph_t body = pp.conditional.phGraph_out[skip_zero ? S : (S - 1)];
+    for (int S = 1; S <= nbents; ++S) {
+      cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
-      const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::batch_ents();
+      const int ndb_s = pick_wide_nd(S, dspark::draft_rows_batch(), wn);
+      const int per = draft1_min() > 0 && S >= draft1_min() ? std::min(S, dspark::kWideEnts) : dspark::batch_ents();
       for (int c0 = 0; c0 < S; c0 += per) {
         dspark::Draft::BatchPass bp{};
         bp.ent = sp.bent + c0;
         bp.n = std::min(per, S - c0);
         bp.tok = &sp.ss[0].bonus;
         bp.tok_stride = (int)(sizeof(ops::SpecState) / sizeof(int32_t));
-        bp.slot = sp.pstab + (size_t)c0 * dspark::draft_rows_batch();
+        bp.slot = sp.pstab + (size_t)c0 * ndb_s;
+        bp.nd = wn.n > 0 ? ndb_s : 0;
         sp.draft->draft_batch(bp, st);
       }
       CUDA_CHECK(cudaStreamEndCapture(st, &cap));
@@ -3350,30 +2527,20 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     tail.assign(1, node);
   }
   if (!cg) sp.bnodes = nodes;
-  // Phase 4A (DSGB10_PLD_BATCH=1): per-session GPU PLD v13 splice/extension before global budget gate, then publish.
+  // the gates, one kernel over the entries on, then the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-  if (pld_batch) {
-    const int b_pld_mode = std::max(13, spec_pld_mode());
-    k_spec_pld_ext_batch<<<sp.bents, 256, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), dspark::kIdsStride,
-                                                   sp.draft->batch_survival(0), dspark::kConfStride,
-                                                   dspark::draft_rows_batch(), sp.pld_btok, sp.pld_bsurv, sp.pld_hist,
-                                                   sp.pld_lo, sp.pld_prefix, sp.pld_prefix_len, sp.pld_unit_to_slot,
-                                                   sp.pld_slots, b_pld_mode, spec_pld_thresh(), 1, ops::kSessTok);
-    CUDA_CHECK(cudaGetLastError());
-  }
-  static_assert(ops::kMaxSess <= 32, "k_spec_gate_batch_all: a thread per entry");
-  k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss,
-                                          pld_batch ? sp.pld_btok : sp.draft->batch_tokens(0),
-                                          pld_batch ? ops::kSessTok : dspark::kIdsStride,
-                                          pld_batch ? sp.pld_bsurv : sp.draft->batch_survival(0),
-                                          pld_batch ? ops::kSessTok : dspark::kConfStride,
-                                          out_h, tetris_on ? tetris_states : nullptr, tetris_params, kMaxUnits,
-                                          pld_batch ? 1 : 0);
+  static_assert(ops::kMaxSess <= 256, "k_spec_gate_batch_all: a thread per entry");
+  k_spec_gate_batch_all<<<1, 256, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
+                                           out_h);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   const cudaError_t ie = cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority);
+  if (ie == cudaSuccess) {
+    CUDA_CHECK(cudaGraphUpload(e, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
   if (ie != cudaSuccess) {  // DIAGNOSTICS: what the graph holds, then the error
     size_t ng = 0;
     cudaGraphGetNodes(g, nullptr, &ng);
@@ -3398,8 +2565,6 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     CUDA_CHECK(ie);
   }
   CUDA_CHECK(cudaGraphDestroy(g));
-  CUDA_CHECK(cudaGraphUpload(e, st));
-  CUDA_CHECK(cudaStreamSynchronize(st));
   gmap.emplace(ctx, e);
   if (cg) sp.cnodes = nodes;
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
@@ -3485,24 +2650,9 @@ uint64_t Model::Impl::launch_spec(int R, int pos0, const int32_t* tokens, const 
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    if ((int)hist.size() < pos0) die("model: history ends at %zu, spec step at %d", hist.size(), pos0);
-    for (int r = 0; r < R; ++r) {
-      const int p = pos0 + r;
-      if (p < (int)hist.size()) {
-        if (hist[p] != tokens[r]) {
-          hist.resize((size_t)p);
-          hist.push_back(tokens[r]);
-        }
-      } else {
-        hist.push_back(tokens[r]);
-      }
-    }
+    hist.resize(pos0);
+    for (int r = 0; r < R; ++r) hist.push_back(tokens[r]);
     engram_prepare(pos0, R, seq);
-  }
-  if (spec_pld_mode() > 0 && spec->pld_hist) {
-    if (n && !store) wait_done(n - 1);  // ensure prior step finished reading pinned staging
-    const bool v13_win = spec_pld_mode() >= 13 || spec_pld_batch_on();
-    seed_pld_slot(*spec, cur_slot, pos0, hist, v13_win, st);
   }
   const cudaGraphExec_t e = spec_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -3527,7 +2677,7 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
     const uint64_t seq[2] = {e_seq + 1, e_seq + 2};
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
-    late.on = true, late.any = true, late.batch = false;
+    late.on = true, late.any = true, late.batch = (spec->eco_on && spec->eco_armed);
     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
   }
   const cudaGraphExec_t e = spec_graph(scan_ctx(std::min(pos_bound, opt.max_ctx - 1)));
@@ -3535,7 +2685,9 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
-  if (store && n > 0) {
+  // Wave 4C Lookahead Engram Sensor (solo): asynchronously warm Step k+1 AND Step k+2 n-gram hashes from
+  // the latest completed SampleOut's full DSpark draft chain while the current GPU verify step runs.
+  if (store && n >= 1) {
     static thread_local const void* tl_impl = nullptr;
     static thread_local uint64_t tl_pf_step = ~0ull;
     uint64_t ready_m = ~0ull;
@@ -3552,16 +2704,33 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
       tl_pf_step = ready_m;
       const ops::SampleOut& po = out_h[ready_m % ops::kOutSlots];
       const int p0 = po.next_pos0;
-      const int cap = std::min(ops::kDrafts, c.max_drafts);
-      if (p0 >= 0 && p0 < slot_ctx_[cur_slot] && po.next_tok[0] >= 0 && po.next_tok[0] < kVocab) {
+      const int cap = std::min(ops::kDrafts, std::max(c.max_drafts, dspark::draft_rows()));
+      const int64_t tok_lim = emap ? std::min<int64_t>(kVocab, emap->n_tokens) : (int64_t)kVocab;
+      if (spec->eco_on && spec->eco_armed && spec->eco_res_h && spec->eco_primary_u >= 0 && spec->eco_shadow_u >= 0) {
+        const ops::EcoStepPlan& er = spec->eco_res_h[ready_m % ops::kOutSlots];
+        if (er.rescued && er.primary_u == spec->eco_primary_u && er.shadow_u == spec->eco_shadow_u && er.pos0 >= 0 &&
+            er.sib_tok >= 0 && er.sib_tok < tok_lim) {
+          eco_repair_rescue_hist_vec(hist_of(spec->eco_primary_u), hist_of(spec->eco_shadow_u), er);
+          spec->eco_last_rescue_pos = er.pos0 + 1;
+          spec->eco_last_rescue_tok = er.sib_tok;
+        }
+      }
+      if (p0 >= 0 && p0 < slot_ctx_[cur_slot] && po.next_tok[0] >= 0 && po.next_tok[0] < tok_lim) {
         int32_t pf_tok[1 + ops::kDrafts];
         pf_tok[0] = po.next_tok[0];
         int got = 1;
         for (int j = 0; j < cap && p0 + got < slot_ctx_[cur_slot]; ++j) {
-          if (po.drafts[j] < 0 || po.drafts[j] >= kVocab) break;
+          if (po.drafts[j] < 0 || po.drafts[j] >= tok_lim) break;
           pf_tok[got++] = po.drafts[j];
         }
         if (got >= 2) engram_prefetch_tokens(cur_slot, p0, pf_tok, got);
+        if (spec->eco_on && spec->eco_armed && spec->eco_out_h && p0 + 1 < slot_ctx_[cur_slot]) {
+          const ops::EcoStepPlan& ep = spec->eco_out_h[ready_m % ops::kOutSlots];
+          if (ep.active && ep.pos0 == p0 && ep.sib_tok >= 0 && ep.sib_tok < tok_lim) {
+            const int32_t sib_pf[2] = {po.next_tok[0], ep.sib_tok};
+            engram_prefetch_tokens(cur_slot, p0, sib_pf, 2);
+          }
+        }
       }
     }
   }
@@ -3572,76 +2741,54 @@ uint64_t Model::Impl::launch_verify(const Sampling& sp, const SpecCfg& c, int po
 // ---- B3: batch spec steps ----------------------------------------------------------------------------
 
 void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b) {
-  const bool wide_pld = spec_pld_batch_on() && spec && spec_wide_rows() > kDecodeRows;
-  const int cfg_max_d = std::max(0, std::min(ops::kDrafts, b.cfg.max_drafts));
   spec_fill(in, mode, b.cfg);
   in.sbatch = 1;
-  int active_s = 0;
-  for (int k = 0; k < b.n && k < ops::kMaxSess; ++k) active_s += b.on[k] ? 1 : 0;
-  const int ndb = dspark::draft_rows_batch();
-  const bool pld_b = spec_pld_batch_on();
-  const int budget_cap = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
   for (int k = 0; k < ops::kMaxSess; ++k) {
     const bool has = k < b.n;
     in.sess_on[k] = has && b.on[k] ? 1 : 0;
     in.sess_slot[k] = has ? unit_of[b.slot[k]] : 0;
-    int cap_k = has ? std::max(0, std::min(ndb, b.cap[k])) : 0;  // blk7: a batch pass's rows
-    if (has && pld_b && budget_cap > active_s && b.cap[k] >= ndb) {
-      const int hi = wide_pld ? std::min(ops::kSessTok - 1, b.cap[k]) : std::min(ops::kDrafts, cfg_max_d);
-      if (hi > cap_k) cap_k = std::min(hi, budget_cap - active_s);
-    }
-    in.scap[k] = cap_k;
+    in.scap[k] = has ? std::max(0, std::min(dspark::draft_rows_batch(), b.cap[k])) : 0;  // blk7: a batch pass's rows
     in.spos_end[k] = has ? std::min(b.pos_end[k], slot_ctx_[b.slot[k]]) : 0;
     in.sthresh[k] = has ? b.thresh[k] : 0.f;
-    const int pfr = (has && b.on[k] && b.pf_rows[k] > 0) ? std::min<int>(b.pf_rows[k], ops::kPfChunkTok) : 0;
-    in.pf_rows[k] = pfr;
-    in.pf_pos0[k] = pfr > 0 ? b.pf_pos0[k] : 0;
-    in.pf_last[k] = (pfr > 0 && b.pf_last[k]) ? 1 : 0;
-    in.pf_next[k] = pfr > 0 ? b.pf_next[k] : 0;
-    for (int j = 0; j < ops::kPfChunkTok; ++j) in.pf_tok[k][j] = (j < pfr) ? b.pf_tok[k][j] : 0;
   }
-  in.pf_reserve = std::max(0, b.pf_reserve);
   in.rbudget = b.budget > 0 ? std::min(b.budget, spec_row_cap()) : 0;
   static const float wsmin = getenv("DSGB10_WIDE_SMIN") ? (float)atof(getenv("DSGB10_WIDE_SMIN")) : 0.f;
   in.wsmin = wsmin;
-  static const std::array<float, 4> wc = [] {
-    std::array<float, 4> c{18.f, 1.35f, 44.f, 0.52f};
-    if (const char* e = getenv("DSGB10_WIDE_COST")) std::sscanf(e, "%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3]);
+  static const std::array<float, 7> wc = [] {
+    // 4-arg: c0,c1,c2,c3; 6/7-arg: c0,c1,c2,c3,Bk,c4[,cs] (concave wide target + S*nd drafter offset)
+    std::array<float, 7> c{26.f, 2.1f, 56.f, 1.6f, 0.f, 1.6f, 0.f};
+    if (const char* e = getenv("DSGB10_WIDE_COST")) {
+      const int got = std::sscanf(e, "%f,%f,%f,%f,%f,%f,%f", &c[0], &c[1], &c[2], &c[3], &c[4], &c[5], &c[6]);
+      if (got < 6) c[4] = 0.f, c[5] = c[3], c[6] = 0.f;
+      else if (got < 7) c[6] = 0.f;
+    }
     return c;
   }();
+  static const WideNd wn_cost = parse_wide_nd(dspark::draft_rows_batch());
+  static const bool wide_thresh_set = [] {
+    const char* e = getenv("DSGB10_WIDE_THRESH");
+    return e && *e && atof(e) >= 0.0;
+  }();
+  int s_on_cnt = 0;
+  for (int k = 0; k < ops::kMaxSess; ++k) s_on_cnt += in.sess_on[k] ? 1 : 0;
+  const int ndb_est = pick_wide_nd(s_on_cnt, dspark::draft_rows_batch(), wn_cost);
+  in.wcost_ex[0] = wc[4];
+  in.wcost_ex[1] = wc[5];
+  in.wcost_ex[2] = wc[6] * (float)(s_on_cnt * ndb_est);
+  in.wide_use_thresh = (wide_thresh_set && in.rbudget > kDecodeRows) ? 1 : 0;
   for (int i = 0; i < 4; ++i) in.wcost[i] = wc[i];
-  // copy drafts: the host's windows, for a verify step of a graph captured with them.
-  // Phase 4A: when DSGB10_COPY_SHARED > 0 && !has_oea (100% lossless), S >= 2 keeps in.copy_on enabled (running
-  // bgraphs with copyt), while EXACT_SOLO stays strictly on S == 1 (bits 8..15 -> cgraphs).
-  in.copy_on = spec->copy && mode == ops::kSpecVerify && b.copy_on ? ops::kCopyBitOn : 0;
-  if (in.copy_on) {  // copy drafts: a one-entry step's rows fit a body that is exact (spec_batch.h copy_fit)
+  // copy drafts: the host's windows, for a verify step of a graph captured with them
+  in.copy_on = spec->copy && mode == ops::kSpecVerify && b.copy_on ? 1 : 0;
+  if (in.copy_on) {  // copy drafts: solo exact bodies on S==1; multi-user shared copy on bgraphs when DSGB10_COPY_SHARED!=0
     int S = 0;
     for (int k = 0; k < ops::kMaxSess; ++k) S += in.sess_on[k] ? 1 : 0;
-    if (S == 1) in.copy_on |= exact_solo() << 8;
-    else if (exact_solo() && !spec_copy_shared_unlock()) in.copy_on = 0;
-    if (in.copy_on && spec_copy_tailfill_env()) in.copy_on |= ops::kCopyBitTailFill;
+    if (S == 1 && in.sess_on[0]) in.copy_on |= exact_solo() << 8;
+    else if (exact_solo() && !spec_copy_shared_env()) in.copy_on = 0;
   }
   in.copy_cap = std::max(1, std::min(b.copy_cap, spec_row_cap()));
   if (in.copy_on) {
     std::copy(b.copy, b.copy + ops::kCopyWin, in.copy);
     std::copy(b.copy_tok, b.copy_tok + ops::kCopyTok, in.copy_tok);
-  }
-  in.batch_global_r16 = b.global_r16;
-  in.batch_lambda_q = b.lambda_q;
-  uint32_t gvm = 0;
-  if (mode == ops::kSpecGiven) {
-    for (int k = 0; k < b.n && k < ops::kMaxSess; ++k)
-      if (b.on[k] && b.pf_rows[k] <= 0 && b.init_rows[k] > 1) gvm |= (1u << k);
-  }
-  in.given_verify_mask = gvm;
-  if (b.global_r16 > 0 && active_s >= 2 && model::batch_runtime_env_active()) {
-    const uint32_t max_us = (b.global_r16 >= 2) ? model::batch_runtime_max_step_us(active_s) : 0u;
-    const int eff_cap = budget_cap > 0 ? budget_cap : spec_row_cap();
-    in.batch_allowed_mask = model::batch_runtime_allowed_mask(active_s, eff_cap, max_us);
-    model::batch_fill_runtime_cost_us(active_s, in.batch_cost_us);
-  } else {
-    in.batch_allowed_mask = b.allowed_mask;
-    std::memcpy(in.batch_cost_us, b.cost_us, sizeof(in.batch_cost_us));
   }
 }
 
@@ -3651,45 +2798,23 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
   if (!spec) die("model: batch spec step without bind_spec");
   if (spec->bents < 2) die("model: batch spec steps need Options::slots > 1");
   if (b.n < 1 || b.n > spec->bents) die("model: a batch spec step of %d entries (at most %d)", b.n, spec->bents);
-  int S = 0, rows = 0, min_rows = 0;
+  int S = 0, rows = 0;
   for (int k = 0; k < b.n; ++k) {
     if (!b.on[k]) continue;
     ++S;
     if (b.slot[k] < 0 || b.slot[k] >= nslots) die("model: batch spec entry %d in slot %d", k, b.slot[k]);
     for (int q = 0; q < k; ++q)
       if (b.on[q] && b.slot[q] == b.slot[k]) die("model: batch spec entries %d and %d share slot %d", q, k, b.slot[k]);
-    const bool wide_pld_chk = spec_pld_batch_on() && spec_wide_rows() > kDecodeRows;
-    const bool wide_jacobi_chk = spec_wide_rows() > kDecodeRows || dspark::draft_rows_batch() > kMaxSessRows - 1;
-    const int max_d_chk = wide_pld_chk ? (ops::kSessTok - 1) : ops::kDrafts;
-    const int max_r_chk = (wide_pld_chk || wide_jacobi_chk) ? ops::kSessTok : kMaxSessRows;
-    if (b.cap[k] < 0 || b.cap[k] > max_d_chk || 1 + b.cap[k] > max_r_chk)
+    if (b.cap[k] < 0 || b.cap[k] > ops::kDrafts || 1 + b.cap[k] > kMaxSessRows)
       die("model: batch spec entry %d with %d drafts", k, b.cap[k]);
-    if (b.pf_rows[k] > 0) {
-      if (b.pf_rows[k] > ops::kPfChunkTok || b.pf_pos0[k] < 0 || b.pf_pos0[k] + b.pf_rows[k] > slot_ctx_[b.slot[k]])
-        die("model: batch spec entry %d bad pf_rows=%d pf_pos0=%d", k, b.pf_rows[k], b.pf_pos0[k]);
-      for (int j = 0; j < b.pf_rows[k]; ++j)
-        if (b.pf_tok[k][j] < 0) die("model: batch spec entry %d negative pf_tok[%d]=%d", k, j, b.pf_tok[k][j]);
-      min_rows += b.pf_rows[k];
-      rows += std::max<int>(b.pf_rows[k], 1 + b.cap[k]);
-    } else {
-      const int ir = (given && b.init_rows[k] > 1) ? b.init_rows[k] : 1;
-      if (given && ir > 1) {
-        if (ir > ops::kPfChunkTok || b.pos0[k] < 0 || b.pos0[k] + ir > slot_ctx_[b.slot[k]] || b.init_tok[k][0] != b.token[k])
-          die("model: batch spec entry %d bad init_rows=%d pos0=%d", k, ir, b.pos0[k]);
-        for (int j = 0; j < ir; ++j)
-          if (b.init_tok[k][j] < 0) die("model: batch spec entry %d negative init_tok[%d]=%d", k, j, b.init_tok[k][j]);
-      }
-      min_rows += ir;
-      rows += std::max<int>(ir, 1 + b.cap[k]);
-      if (given && (b.token[k] < 0 || b.pos0[k] < 0 || b.pos0[k] >= slot_ctx_[b.slot[k]]))
-        die("model: batch spec entry %d: token %d at %d", k, b.token[k], b.pos0[k]);
-    }
+    rows += 1 + b.cap[k];
+    if (given && (b.token[k] < 0 || b.pos0[k] < 0 || b.pos0[k] >= slot_ctx_[b.slot[k]]))
+      die("model: batch spec entry %d: token %d at %d", k, b.token[k], b.pos0[k]);
   }
   if (S < 1) die("model: a batch spec step with no entry on");
-  if (min_rows > spec_row_cap() || (b.budget > 0 ? S + std::max(0, b.pf_reserve) > std::min(b.budget, spec_row_cap())
-                                                 : rows > spec_row_cap()))
-    die("model: a batch spec step of %d entries whose next rows could reach %d (min %d, cap %d, budget %d)", S, rows,
-        min_rows, spec_row_cap(), b.budget);
+  if (b.budget > 0 ? S > std::min(b.budget, spec_row_cap()) : rows > spec_row_cap())
+    die("model: a batch spec step of %d entries whose next rows could reach %d (cap %d, budget %d)", S, rows, spec_row_cap(),
+        b.budget);
   return S;
 }
 
@@ -3700,29 +2825,14 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   if (n >= (uint64_t)ops::kInSlots) wait_done(n - ops::kInSlots);
   ops::StepIn& in = in_h[n % ops::kInSlots];
   int R = 0, pos_last = 0;
-  for (int k = 0; k < b.n; ++k) {  // one row per decode entry on, or pf_rows[k] rows for prefill entry on
+  for (int k = 0; k < b.n; ++k) {  // one row per entry on, in entry order
     if (!b.on[k]) continue;
-    if (b.pf_rows[k] > 0) {
-      const int nk = std::min<int>(b.pf_rows[k], ops::kPfChunkTok);
-      for (int j = 0; j < nk && R < kMaxRows; ++j, ++R) {
-        in.tokens[R] = b.pf_tok[k][j], in.pos[R] = b.pf_pos0[k] + j;
-        in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
-      }
-      pos_last = std::max(pos_last, b.pf_pos0[k] + nk - 1);
-    } else if (b.init_rows[k] > 1) {
-      const int nk = std::min<int>(b.init_rows[k], ops::kPfChunkTok);
-      for (int j = 0; j < nk && R < kMaxRows; ++j, ++R) {
-        in.tokens[R] = b.init_tok[k][j], in.pos[R] = b.pos0[k] + j;
-        in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
-      }
-      pos_last = std::max(pos_last, b.pos0[k] + nk - 1);
-    } else {
-      in.tokens[R] = b.token[k], in.pos[R] = b.pos0[k], in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
-      pos_last = std::max(pos_last, b.pos0[k]);
-      ++R;
-    }
+    in.tokens[R] = b.token[k], in.pos[R] = b.pos0[k], in.slot[R] = unit_of[b.slot[k]], in.sess[R] = k;
+    pos_last = std::max(pos_last, b.pos0[k]);
+    ++R;
   }
-  for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's (matches padded Engram rows)
+  const int B_pad = ops::spec_body_rows(R);
+  for (int r = R; r < B_pad; ++r) {  // pad only to captured bucket B (zero kMaxRows tail cost)
     in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
@@ -3730,9 +2840,6 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
   in.rows = R;
   in.nsess = b.n;
   in.step = (uint32_t)n;
-  in.tree = {};
-  out_h[n % ops::kOutSlots].was_tree = 0;
-  out_h[n % ops::kOutSlots].tree_on = 0;
   spec_fill_batch(in, ops::kSpecGiven, b);
   if (store) {
     if (late.on) die("model: a step waits for its tokens");
@@ -3741,16 +2848,6 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
     engram_rows(R, in.tokens, in.pos, in.slot, seq, ops::spec_body_rows(R));  // wide64: match captured body engram_seg(B)
-  }
-  if (spec_pld_batch_on() && spec->pld_hist) {
-    if (n && !store) wait_done(n - 1);  // ensure prior step finished reading pinned staging
-    for (int k = 0; k < b.n; ++k) {
-      if (!b.on[k]) continue;
-      const int sl = b.slot[k];
-      const int p0 = b.pf_rows[k] > 0 ? b.pf_pos0[k] : b.pos0[k];
-      const auto& hs = hist_of(unit_of[sl]);
-      seed_pld_slot(*spec, sl, p0, hs, true, st, b.pf_rows[k] > 0 ? (int)hs.size() : -1);
-    }
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -3774,14 +2871,11 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
       slot0 = unit_of[b.slot[k]];
       break;
     }
-  for (int r = 0; r < kMaxRows; ++r) in.tokens[r] = 0, in.pos[r] = 0, in.slot[r] = slot0, in.sess[r] = 0;  // the device's
+  in.tokens[0] = 0, in.pos[0] = 0, in.slot[0] = slot0, in.sess[0] = 0;  // device lays out [0..B) from ss in k_spec_in_batch
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
   in.rows = 1;  // the device's
   in.nsess = b.n;
   in.step = (uint32_t)n;
-  in.tree = {};
-  out_h[n % ops::kOutSlots].was_tree = 0;
-  out_h[n % ops::kOutSlots].tree_on = 0;
   spec_fill_batch(in, ops::kSpecVerify, b);
   if (store) {
     if (late.on) die("model: two steps wait for their tokens");
@@ -3791,15 +2885,15 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
     late.on = true, late.any = true, late.batch = true;
     late.pos0 = -1, late.R = 0, late.seq[0] = seq[0], late.seq[1] = seq[1];
   }
-  // copy drafts: one-entry steps with a copy window & EXACT_SOLO run cgraphs (bits 8..15 non-zero); shared steps
-  // (S >= 2 with DSGB10_COPY_SHARED > 0 && !has_oea) and non-copy steps run bgraphs.
-  const bool use_cg = (in.copy_on != 0) && ((in.copy_on >> 8) != 0);
-  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), use_cg);
+  const cudaGraphExec_t e = spec_batch_graph(scan_ctx(std::min(b.pos_bound, opt.max_ctx - 1)), (in.copy_on >> 8) != 0);
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   CUDA_CHECK(cudaGraphLaunch(e, st));
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
-  if (store && n > 0) {
+  // Wave 4C Lookahead Engram Sensor (batch): asynchronously push Step k+1 + Step k+2 lookahead hashes from the
+  // latest completed DSpark draft chains (including valid ungated tail tokens) into Store::prefetch BEFORE Step k ends.
+  // (CopySam windows are already prefetched by cmd.cpp immediately prior to launch_verify_batch.)
+  if (store && n >= 1) {
     static thread_local const void* tl_bimpl = nullptr;
     static thread_local uint64_t tl_bpf_step = ~0ull;
     uint64_t ready_m = ~0ull;
@@ -3823,7 +2917,7 @@ uint64_t Model::Impl::launch_verify_batch(const SpecBatch& b) {
         const int s_lim = std::min(b.pos_end[k], slot_ctx_[b.slot[k]]);
         if (p0 < 0 || nr < 1 || p0 >= s_lim || po.next_stok[k][0] < 0 || po.next_stok[k][0] >= kVocab) continue;
         const int max_look = std::min<int>(ops::kSessTok,
-                                           std::min(1 + std::min(ops::kSessTok - 1, b.cap[k]), s_lim - p0));
+                                           std::min(1 + std::min(ops::kDrafts, std::min(ndb_max, b.cap[k])), s_lim - p0));
         int32_t pf_tok[ops::kSessTok];
         int look_n = 0;
         for (int j = 0; j < max_look; ++j) {
@@ -3844,7 +2938,13 @@ const uint16_t* Model::mh_dump(uint64_t n) const {
   return d_->spec && d_->spec->mhd ? d_->spec->mhd + (size_t)(n % ops::kOutSlots) * kMaxSessRows * dspark::kMainK : nullptr;
 }
 
-void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) { d_->bind_spec(wf, draft); }
+void Model::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
+  d_->bind_spec(wf, draft);
+  if (d_->spec) {
+    d_->spec->owner_model = this;
+    detail::register_model_impl(this, d_.get());
+  }
+}
 int Model::spec_batch_entries() const { return d_->spec ? d_->spec->bents : 0; }
 int Model::spec_batch_rows() const { return detail::spec_row_cap(); }
 bool Model::spec_copy() const { return d_->spec && d_->spec->copy; }
@@ -3883,156 +2983,5 @@ uint64_t Model::launch_spec(int R, int pos0, const int32_t* tokens, const Sampli
 uint64_t Model::launch_verify(const Sampling& sp, const SpecCfg& c, int pos_bound) {
   return d_->launch_verify(sp, c, pos_bound);
 }
-
-void Model::prefill_batch_init(const int* slots, int n_slots) {
-  d_->drain();
-  const int saved_slot = d_->cur_slot;
-  for (int i = 0; i < n_slots; ++i) {
-    const int s = slots[i];
-    if (s < 0 || s >= d_->nslots) continue;
-    const int u = d_->unit_of[s];
-    d_->use_slot(s);
-    d_->reset_cur_slot_max_ksc();
-    for (int y = 0; y < kKvSlots; ++y) {
-      CUDA_CHECK(cudaMemsetAsync(d_->kvs[y].carry_kv, 0, detail::KvSrc::kCarryStride * sizeof(float), d_->st));
-      CUDA_CHECK(cudaMemsetAsync(d_->kvs[y].carry_sc, 0, detail::KvSrc::kCarryStride * sizeof(float), d_->st));
-    }
-    if (d_->tetris_on && d_->tetris_states)
-      CUDA_CHECK(cudaMemsetAsync(d_->tetris_states + u, 0, sizeof(tetris::TetrisSlotState), d_->st));
-    if (d_->spec && d_->spec->pld_prefix && s < d_->spec->pld_slots &&
-        (detail::spec_pld_mode() >= 13 || detail::spec_pld_batch_on()) && !d_->hist.empty()) {
-      detail::seed_pld_prefix_prefill(*d_->spec, s, (int)d_->hist.size(), d_->hist, d_->st);
-    }
-  }
-  d_->use_slot(saved_slot);
-}
-
-const SampleOut& Model::prefill_batch_step(const Batch& b) {
-  const bool prev_mh = d_->mh_on;
-  d_->mh_on = (d_->spec != nullptr);
-  const uint64_t id = d_->launch_batch(b);
-  d_->mh_on = prev_mh;
-  const SampleOut& out = d_->wait(id);
-  if (d_->spec && d_->spec->draft && b.R > 0) {
-    detail::Spec& sp = *d_->spec;
-    int h_src[kMaxRows], h_pos[kMaxRows], h_slot[kMaxRows];
-    for (int r = 0; r < kMaxRows; ++r) {
-      if (r < b.R) {
-        h_src[r] = r;
-        h_pos[r] = b.pos[r];
-        h_slot[r] = d_->unit_of[b.slot[r]];
-      } else {
-        h_src[r] = 0;
-        h_pos[r] = -1;
-        h_slot[r] = 0;
-      }
-    }
-    if (sp.ab_src && sp.ab_pos && sp.ab_slot && sp.ab_csrc) {
-      const int chunk_mr = b.R <= 8 ? 8 : (b.R <= 16 ? 16 : (b.R <= 64 ? 64 : 128));
-      int h_cnt[8] = {};
-      int nch = 0;
-      for (int off = 0; off < b.R && nch < 8; off += chunk_mr, ++nch) h_cnt[nch] = std::min(chunk_mr, b.R - off);
-      const int copy_r = std::min(kMaxRows, nch * chunk_mr);
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_src, h_src, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_pos, h_pos, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_slot, h_slot, (size_t)copy_r * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      CUDA_CHECK(cudaMemcpyAsync(sp.ab_csrc, h_cnt, (size_t)nch * sizeof(int), cudaMemcpyHostToDevice, d_->st));
-      for (int ci = 0; ci < nch; ++ci) {
-        const int off = ci * chunk_mr;
-        sp.draft->accept_batch(sp.mh, sp.ab_src + off, sp.ab_pos + off, sp.ab_slot + off, sp.ab_csrc + ci, chunk_mr,
-                               d_->st);
-      }
-    } else if (sp.acc1_cnt && sp.acc1_pos) {
-      for (int r0 = 0, r1; r0 < b.R; r0 = r1) {
-        for (r1 = r0 + 1; r1 < b.R && h_slot[r1] == h_slot[r0] && h_pos[r1] == h_pos[r1 - 1] + 1 && r1 - r0 < dspark::kMaxAcc;)
-          ++r1;
-        const int cnt = r1 - r0, p0 = h_pos[r0];
-        CUDA_CHECK(cudaMemcpyAsync(sp.acc1_cnt, &cnt, sizeof(int), cudaMemcpyHostToDevice, d_->st));
-        CUDA_CHECK(cudaMemcpyAsync(sp.acc1_pos, &p0, sizeof(int), cudaMemcpyHostToDevice, d_->st));
-        sp.draft->use_slot(h_slot[r0]);
-        sp.draft->accept(sp.mh + (size_t)r0 * dspark::kMainK, sp.acc1_cnt, sp.acc1_pos, d_->st);
-      }
-      sp.draft->use_slot(d_->cur_unit);
-    }
-  }
-  return out;
-}
-
-int verified_publish() {
-  static const int v = [] {
-    const char* e = std::getenv("DSGB10_VERIFIED_PUBLISH");
-    return (e && *e) ? std::atoi(e) : 0;  // default 0 for A/B
-  }();
-  return v;
-}
-
-bool Model::try_verified(uint64_t n, const SampleOut** out) const {
-  if (!d_->spec || !d_->spec->ver_seq_h) return false;
-  const uint32_t want = (uint32_t)(n + 1);
-  const uint32_t s = __atomic_load_n(&d_->spec->ver_seq_h[n % ops::kOutSlots].v, __ATOMIC_ACQUIRE);
-  if (s != want) return false;
-  if (out) *out = &d_->out_h[n % ops::kOutSlots];
-  return true;
-}
-
-bool Model::final_ready(uint64_t n) const {
-  const uint32_t want = (uint32_t)(n + 1);
-  return __atomic_load_n(&d_->out_h[n % ops::kOutSlots].seq, __ATOMIC_ACQUIRE) == want;
-}
-
-namespace detail {
-void test_pld_record(const ops::StepIn* in_d, const ops::SpecState* ss_d, int* pld_hist_d, int* pld_lo_d,
-                     const int* unit_to_slot_d, int nslots, int pld_mode, cudaStream_t s) {
-  k_pld_record<<<1, 32, 0, s>>>(in_d, ss_d, pld_hist_d, pld_lo_d, unit_to_slot_d, nslots, pld_mode);
-  CUDA_CHECK(cudaGetLastError());
-}
-void test_pld_ext(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* drafts_d, const float* surv_d,
-                  int draft_rows, int dynL, int* ctok_d, float* csurv_d, int cap, const int* pld_hist_d,
-                  const int* pld_lo_d, const int* pld_prefix_d, const int* pld_prefix_len_d,
-                  const int* unit_to_slot_d, int nslots, int pld_mode, float pld_thresh, int allow_samp,
-                  cudaStream_t s) {
-  k_spec_pld_ext<<<1, 256, 0, s>>>(in_d, ss_d, drafts_d, surv_d, draft_rows, dynL, ctok_d, csurv_d, cap, pld_hist_d,
-                                   pld_lo_d, pld_prefix_d, pld_prefix_len_d, unit_to_slot_d, nslots, pld_mode,
-                                   pld_thresh, allow_samp);
-  CUDA_CHECK(cudaGetLastError());
-}
-void test_pld_next(const ops::StepIn* in_d, ops::SpecState* ss_d, const int* drafts_d, const float* surv_d,
-                   ops::SampleOut* outs_d, int ext_cap, float ext_thresh, int draft_rows, int dynL, int allow_samp,
-                   int pld_v13, cudaStream_t s) {
-  StepMs16 ms16{};
-  k_spec_next<<<1, 32, 0, s>>>(in_d, ss_d, drafts_d, surv_d, outs_d, nullptr, ext_cap, ext_thresh, ms16, draft_rows,
-                               dynL, allow_samp, pld_v13);
-  CUDA_CHECK(cudaGetLastError());
-}
-void test_pld_record_batch(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* row0_d, int* pld_hist_d,
-                           int* pld_lo_d, const int* unit_to_slot_d, int nslots, int nbents, cudaStream_t s) {
-  k_pld_record_batch<<<nbents, 32, 0, s>>>(in_d, ss_d, row0_d, pld_hist_d, pld_lo_d, unit_to_slot_d, nslots);
-  CUDA_CHECK(cudaGetLastError());
-}
-void test_pld_ext_batch(const ops::StepIn* in_d, const ops::SpecState* ss_d, const int* tok0_d, int tok_stride,
-                        const float* surv0_d, int surv_stride, int draft_rows_b, int* btok_d, float* bsurv_d,
-                        const int* pld_hist_d, const int* pld_lo_d, const int* pld_prefix_d,
-                        const int* pld_prefix_len_d, const int* unit_to_slot_d, int nslots, int nbents, int pld_mode,
-                        float pld_thresh, int allow_samp, cudaStream_t s) {
-  k_spec_pld_ext_batch<<<nbents, 256, 0, s>>>(in_d, ss_d, tok0_d, tok_stride, surv0_d, surv_stride, draft_rows_b,
-                                              btok_d, bsurv_d, pld_hist_d, pld_lo_d, pld_prefix_d, pld_prefix_len_d,
-                                              unit_to_slot_d, nslots, pld_mode, pld_thresh, allow_samp);
-  CUDA_CHECK(cudaGetLastError());
-}
-}  // namespace detail
-
-namespace ops {
-void test_spec_next_gate(const StepIn* in_d, SpecState* ss_d, const int* drafts_d, const float* surv_d,
-                         SampleOut* outs_d, cudaStream_t s) {
-  detail::StepMs16 ms16{};
-  detail::k_spec_next<<<1, 32, 0, s>>>(in_d, ss_d, drafts_d, surv_d, outs_d, nullptr, 0, -1.f, ms16, kDrafts, 0, 0, 0);
-  CUDA_CHECK(cudaGetLastError());
-}
-void test_spec_gate_batch_all(const StepIn* in_d, SpecState* ss_d, const int* tok0_d, int tok_stride,
-                              const float* surv0_d, int surv_stride, SampleOut* outs_d, cudaStream_t s) {
-  detail::k_spec_gate_batch_all<<<1, 32, 0, s>>>(in_d, ss_d, tok0_d, tok_stride, surv0_d, surv_stride, outs_d);
-  CUDA_CHECK(cudaGetLastError());
-}
-}  // namespace ops
 
 }  // namespace model

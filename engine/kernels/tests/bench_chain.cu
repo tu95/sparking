@@ -116,7 +116,7 @@ __global__ void k_index_fused_standin(uint32_t ns) { hold(ns, 2); }
 __global__ void k_step_in() {}
 
 // The pf variants' paced L2 prefetch: TensorFold's issue pattern (bertholomus/TensorFold's l2_prefetch.cu, as
-// paced L2 prefetcher runs it; Apache-2.0, this code is ours). One block: each thread
+// sudoingX/dgx-spark-deepseek-v41's exl3_l2pf.cu runs it; Apache-2.0, this code is ours). One block: each thread
 // issues a cp.async.bulk.prefetch.L2 of an 8 KiB chunk, the ranges in order (each from a chunk of its own), a wave
 // of blockDim chunks every wave_ns; then (pfs) it stays until linger_ns after its start. It writes nothing, so no
 // output changes. No ranges (pfe): it only starts and ends.
@@ -780,7 +780,7 @@ void run(const Opts& o) {
       } else {
         for (int r0 = 0; r0 < R; r0 += kG) {
           const int m = std::min(kG, R - r0);
-          if (v.moe_down < 0) mc.down = m == 1 ? 2 : 4;
+          mc.down = m == 1 ? 2 : 4;
           dsk::moe_routed(yq + (size_t)r0 * kD, ys + (size_t)r0 * kD / 32, m, lg + (size_t)r0 * kExperts, bias, kExperts,
                           1.5f, mw, ws, ymoe + (size_t)r0 * kD, mc, st);
         }

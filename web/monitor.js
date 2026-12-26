@@ -3,7 +3,9 @@
 const $ = s => document.querySelector(s);
 const VIEWS = [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('monitor.tools')], ["input", BTI18N.t('monitor.request')], ["response", BTI18N.t('monitor.response')]];
 const FOLD = 900;                      // turns longer than this many characters start folded
-let apiKey = sessionStorage.getItem("sparking.key") || "";
+const storeGet = k => { try { return sessionStorage.getItem(k) || ""; } catch (_) { return ""; } };
+const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
+let apiKey = storeGet("sparking.key");
 let picked = false;                    // the newest request opens once, on a wide screen
 let records = [], capacity = 0, inFlight = 0, selected = null, detail = null, view = "read", filter = "all";
 const unfolded = new Set();            // "id:turn" of folded turns the reader opened
@@ -155,7 +157,7 @@ function toolsView(d) {
   const tools = d.tools || [];
   if (!tools.length) return `<p class="mon-note">${esc(BTI18N.t('monitor.tools.noneOffered'))}</p>`;
   return `<div class="mon-tools">${tools.map(t => `<section><h3>${esc(t.name)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ""}
-    ${(t.params || []).length ? `<dl>${(t.params || []).map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
+    ${(t.params || []).length ? `<dl>${(t.params || []).map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? BTI18N.t('monitor.tools.required') : BTI18N.t('monitor.tools.optional')].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
 }
 
 function rawView(d) {
@@ -220,27 +222,50 @@ async function pull(id) {
   drawDetail(); drawList();
 }
 
-let timer = 0;
+let timer = 0, refreshing = false, refreshQueued = false;
+function setReadOpen(isOpen) {
+  $("#read").classList.toggle("open", isOpen);
+  document.body.classList.toggle("mon-open", isOpen && phone());
+  if (isOpen) $("#read").scrollTop = 0;
+}
 async function refresh() {
   clearTimeout(timer);
+  if (refreshing) { refreshQueued = true; return; }
+  refreshing = true;
   try {
-    const m = await get("api/monitor");
-    records = Array.isArray(m.requests) ? m.requests : Array.isArray(m.records) ? m.records : [];
-    capacity = m.capacity ?? 0; inFlight = m.in_flight ?? 0;
-    if (selected && !records.some(r => r.id === selected)) { selected = null; detail = null; }
-    if (!picked && records.length) { picked = true; if (!phone()) selected = records[0].id; }
-    drawList(); drawFoot();
-    if (selected && (!detail || live(detail))) await pull(selected); else drawDetail();
-  } catch (err) { drawFoot(err); }
-  timer = setTimeout(refresh, records.some(live) ? 700 : 2000);
+    if (!document.hidden) {
+      const m = await get("api/monitor");
+      records = Array.isArray(m.requests) ? m.requests : Array.isArray(m.records) ? m.records : [];
+      capacity = m.capacity ?? 0; inFlight = m.in_flight ?? 0;
+      const validIds = new Set(records.map(r => r.id));
+      for (const k of unfolded) {
+        const sep = k.indexOf(":");
+        if (sep <= 0 || !validIds.has(k.slice(0, sep))) unfolded.delete(k);
+      }
+      if (selected && !validIds.has(selected)) { selected = null; detail = null; setReadOpen(false); }
+      if (!picked && records.length) { picked = true; if (!phone()) selected = records[0].id; }
+      drawList(); drawFoot();
+      if (selected && (!detail || live(detail))) await pull(selected); else drawDetail();
+    }
+  } catch (err) { drawFoot(err); } finally {
+    refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      timer = setTimeout(refresh, 0);
+    } else {
+      timer = setTimeout(refresh, document.hidden ? 3000 : records.some(live) ? 700 : 2000);
+    }
+  }
 }
 
 function select(id, open) {
   if (id !== selected) { selected = id; detail = null; drawDetail(); pull(id); }
   drawList();
-  const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(String(id)) : String(id).replace(/[^a-zA-Z0-9_-]/g, "");
-  $(`.mon-row[data-id="${safeId}"]`)?.scrollIntoView({ block: "nearest" });
-  if (open) { $("#read").classList.add("open"); $("#read").scrollTop = 0; }
+  if (!phone()) {
+    const safeId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(String(id)) : String(id).replace(/[^a-zA-Z0-9_-]/g, "");
+    $(`.mon-row[data-id="${safeId}"]`)?.scrollIntoView({ block: "nearest" });
+  }
+  if (open) setReadOpen(true);
 }
 function move(step) {
   const list = shown(); if (!list.length) return;
@@ -252,7 +277,10 @@ async function copy(b, text) {
   let ok = false;
   try { if (navigator.clipboard && isSecureContext) { await navigator.clipboard.writeText(text); ok = true; } } catch (err) { /* below */ }
   if (!ok) {                                       // plain http on a LAN address has no clipboard API
-    const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;opacity:0"; document.body.append(ta); ta.select();
+    const ta = document.createElement("textarea"); ta.value = text; ta.readOnly = true;
+    ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0"; document.body.append(ta);
+    try { ta.focus({ preventScroll: true }); } catch (_) {}
+    ta.select();
     try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
     ta.remove();
   }
@@ -279,13 +307,14 @@ $("#clear").addEventListener("click", async () => {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) { drawFoot(err); return; }
   records = []; selected = null; detail = null; unfolded.clear();
-  $("#read").classList.remove("open");
+  setReadOpen(false);
   drawList(); drawDetail(); refresh();                 // requests still running come straight back
 });
-$("#back").addEventListener("click", () => $("#read").classList.remove("open"));
+$("#back").addEventListener("click", () => setReadOpen(false));
 $("#auth").addEventListener("submit", e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("sparking.key", apiKey); refresh();
+  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("sparking.key", apiKey); refresh();
 });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 document.addEventListener("keydown", e => {
   if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -294,7 +323,7 @@ document.addEventListener("keydown", e => {
   else if (/^[1-4]$/.test(e.key)) { view = VIEWS[+e.key - 1][0]; drawDetail(); }
   else if (e.key === "c" && detail) copy($("#copy"), copyable(detail) || "");
   else if (e.key === "/") { e.preventDefault(); $("#search").focus(); }
-  else if (e.key === "Escape") $("#read").classList.remove("open");
+  else if (e.key === "Escape") setReadOpen(false);
 });
 
 $("#host").textContent = location.host;

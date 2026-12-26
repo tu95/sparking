@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production launcher for sparking v0.2.1 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
+# Production launcher for sparking v0.4.0 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
 # sparking: Fastest Switchless 4x NVIDIA DGX Spark Inference Engine
 # 100% full-precision target model (zero extra weight quantization, zero lossy routing/pruning, ENABLE_OEA=0 by default).
-# Built with CUDA 13.5.1 + FULL LTO + Static CUDA Graphs + Lossless sm_121a Prefill & Decode MoE kernels +
-# Per-Op Asymmetric Hybrid Switchless Ring (CX-7 Hairpin + 16-slice Cut-Through) + Agentic 20K Dual-Window PLD v13 +
-# Auto-Sampled Compact 2-Branch DDTree (R<=6) + Single-Launch Fused State Snap + R=1..16 Certified Head + High-QD io_uring SSD KV Pool.
+# Built with CUDA 13.5.1 + FULL LTO + Native W73 16U4_ALIGN16B MoE + Branchless PTX FP8H-P2144 & Lossless BF16X Gate +
+# WS128 TMA Prefill + Per-Op Asymmetric Hybrid Switchless Ring (CX-7 Hairpin + Dynamic RoCE GID + PCIe RO MR) +
+# Wide Certified Head (R=1..16) + 1214 Confidence MLP + S3-FIFO Engram + High-QD io_uring SSD KV Pool.
 # Works seamlessly from either a git checkout (engine/server/) or an extracted release tarball (scripts/).
 # Usage:
 #   ./serve-tp4-ring-cu135.sh start|stop|restart|status
@@ -29,14 +29,16 @@ if [ -f "$SCRIPT_DIR/service.sh" ] && [ -d "$SCRIPT_DIR/../bin" ]; then
   SERVICE_SH="$SCRIPT_DIR/service.sh"
   DEFAULT_BIN="$BUNDLE_DIR/bin/dsgb10_rank"
   DEFAULT_FRONT_BIN="$BUNDLE_DIR/bin/dsfront"
-  DEFAULT_CF_MLP="$BUNDLE_DIR/tools/stack4/cfmlp_cml.bin"
+  DEFAULT_CF_MLP="$BUNDLE_DIR/tools/stack4/cfmlp_1214_w58_b15.bin"
+  [ -f "$DEFAULT_CF_MLP" ] || DEFAULT_CF_MLP="$BUNDLE_DIR/tools/stack4/cfmlp_cml.bin"
 else
   # Git checkout layout: <repo>/engine/server/serve-tp4-ring-cu135.sh
   WORK_DIR="${WORK_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
   SERVICE_SH="$WORK_DIR/engine/server/service.sh"
   DEFAULT_BIN="$WORK_DIR/engine/build/server/dsgb10_rank"
   DEFAULT_FRONT_BIN="$WORK_DIR/frontend/target/release/dsfront"
-  DEFAULT_CF_MLP="$WORK_DIR/tools/stack4/cfmlp_cml.bin"
+  DEFAULT_CF_MLP="$WORK_DIR/tools/stack4/cfmlp_1214_w58_b15.bin"
+  [ -f "$DEFAULT_CF_MLP" ] || DEFAULT_CF_MLP="$WORK_DIR/tools/stack4/cfmlp_cml.bin"
 fi
 
 if [ -z "${CKPT:-}" ] && [ "$ACTION" != "tune" ]; then
@@ -119,9 +121,15 @@ export DSGB10_PROD=1
 export DSGB10_BIN="${DSGB10_BIN:-$DEFAULT_BIN}"
 export DSGB10_FRONT_BIN="${DSGB10_FRONT_BIN:-$DEFAULT_FRONT_BIN}"
 
-CF_MLP_PATH="${DSGB10_CF_MLP:-~/dsgb10/cfmlp_cml.bin}"
-if [ "$CF_MLP_PATH" = "~/dsgb10/cfmlp_cml.bin" ] && [ ! -f "$HOME/dsgb10/cfmlp_cml.bin" ] && [ -f "$DEFAULT_CF_MLP" ]; then
-  CF_MLP_PATH="$DEFAULT_CF_MLP"
+CF_MLP_PATH="${DSGB10_CF_MLP:-}"
+if [ -z "$CF_MLP_PATH" ]; then
+  if [ -f "$HOME/dsgb10/cfmlp_1214_w58_b15.bin" ]; then
+    CF_MLP_PATH="$HOME/dsgb10/cfmlp_1214_w58_b15.bin"
+  elif [ -f "$DEFAULT_CF_MLP" ]; then
+    CF_MLP_PATH="$DEFAULT_CF_MLP"
+  else
+    CF_MLP_PATH="$HOME/dsgb10/cfmlp_cml.bin"
+  fi
 fi
 
 CUDA_LIB_ARGS=""
@@ -151,7 +159,7 @@ elif [ "$HAIRPIN_MODE" = "auto" ]; then
   fi
 fi
 if [ "$HAIRPIN_ON" = "1" ]; then
-  RING_HYBRID_ARGS="--setenv DSGB10_RING_DIRECT=3 --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_RING_DIRECT_MAX=786432 --setenv DSGB10_RING_DIRECT_RS_MAX=0 --setenv DSGB10_RING_RO=2"
+  RING_HYBRID_ARGS="--setenv DSGB10_RING_DIRECT=3 --setenv DSGB10_RING_RSBAL=1 --setenv DSGB10_RING_DIRECT_MAX=1048576 --setenv DSGB10_RING_RO=2"
 else
   RING_HYBRID_ARGS="--setenv DSGB10_RING_DIRECT=0 --setenv DSGB10_RING_RO=0"
 fi
@@ -186,65 +194,52 @@ TOPO_ARGS="--setenv DSGB10_PROXY_SPIN=${DSGB10_PROXY_SPIN} --setenv DSGB10_PROXY
 [ -n "${DSGB10_ENGRAM_CPU:-}" ] && TOPO_ARGS="${TOPO_ARGS} --setenv DSGB10_ENGRAM_CPU=${DSGB10_ENGRAM_CPU}"
 [ -n "${DSGB10_ENGRAM_KEEPALIVE_MS:-}" ] && TOPO_ARGS="${TOPO_ARGS} --setenv DSGB10_ENGRAM_KEEPALIVE_MS=${DSGB10_ENGRAM_KEEPALIVE_MS}"
 
-L2PF_DEFAULT="pace=225/d:d0=50,da=40,db=60,dh=35/c0:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=55,w2=45,w3=16,w3i=36,w4=45,p1=5,q1=wqb,p2=8,q2=wqb,p4=7,q4=sh13/c1:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=8,w1=55+4.0,w2=45+1.5,w3=16+1.2,w3i=38,w4=45+1.5,pr=4,p1=4,q1=wqb,p4=6,q4=sh13/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,w1=95,w2=50,w3=20,w3i=40,w4=60/c3:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wqb,u2=woa,u3=wob,u4=sh2,rcap=64,w1=45+0.9,w2=20+0.4,w3=30,w3i=55,w4=35+0.75"
+L2PF_ARGS=""
+[ -n "${DSGB10_L2PF:-}" ] && L2PF_ARGS="--setenv DSGB10_L2PF=${DSGB10_L2PF}"
 
-export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots 16 --big-slots 16 --disk-gib ${DISK_GIB} --keep-days 14 \
-  --prefill-rows ${DSGB10_PREFILL_ROWS:-16384} --ring-cap ${DSGB10_RING_CAP:-20971520} ${PREFAULT_ARGS} ${MEM_ARGS} \
-  ${CUDA_LIB_ARGS} ${TOPO_ARGS} \
+export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${DSGB10_SLOTS:-16} --big-slots ${DSGB10_BIG_SLOTS:-16} --disk-gib ${DISK_GIB} --keep-days 14 \
+  --prefill-rows ${DSGB10_PREFILL_ROWS:-32768} --snap-every 1024 --ring-cap ${DSGB10_RING_CAP:-33554432} ${PREFAULT_ARGS} ${MEM_ARGS} \
+  ${CUDA_LIB_ARGS} ${TOPO_ARGS} ${L2PF_ARGS} \
+  --setenv DSGB10_UCLAMP_MIN=1024 \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 ${OEA_ARGS} \
-  --setenv DSGB10_BATCH_PREFILL=${DSGB10_BATCH_PREFILL:-1} --setenv DSGB10_BATCH_PREFILL_MAX=${DSGB10_BATCH_PREFILL_MAX:-768} --setenv DSGB10_BATCH_PREFILL_WAIT_MS=${DSGB10_BATCH_PREFILL_WAIT_MS:-6} \
-  --setenv DSGB10_BATCH_PREFILL_WARM_MAX=${DSGB10_BATCH_PREFILL_WARM_MAX:-0} --setenv DSGB10_BATCH_PREFILL_ROWS=${DSGB10_BATCH_PREFILL_ROWS:-256} \
-  --setenv DSGB10_SCHED_PD=${DSGB10_SCHED_PD:-1} --setenv DSGB10_PD_POLICY=${DSGB10_PD_POLICY:-normal} --setenv DSGB10_PD_POLICY_FILE=${DSGB10_PD_POLICY_FILE} \
-  ${DSGB10_PD_PIGGY_MAX:+--setenv DSGB10_PD_PIGGY_MAX=${DSGB10_PD_PIGGY_MAX}} ${DSGB10_PD_MAX_PAUSE_MS:+--setenv DSGB10_PD_MAX_PAUSE_MS=${DSGB10_PD_MAX_PAUSE_MS}} \
-  ${DSGB10_PD_MIN_STEPS:+--setenv DSGB10_PD_MIN_STEPS=${DSGB10_PD_MIN_STEPS}} ${DSGB10_PD_BURST_STEPS:+--setenv DSGB10_PD_BURST_STEPS=${DSGB10_PD_BURST_STEPS}} \
-  --setenv DSGB10_DRAFT1=4 --setenv DSGB10_DRAFT1_RG=0 --setenv DSGB10_DRAFT1_GEMM=1 --setenv DSGB10_WIDE=${DSGB10_WIDE:-128} --setenv DSGB10_WIDE_S=2 \
-  --setenv DSGB10_WIDE_COST=${DSGB10_WIDE_COST:-18,1.35,44,0.52} --setenv DSGB10_BATCH_ALLOC=${DSGB10_BATCH_ALLOC:-7} --setenv DSGB10_BATCH_COST_VER=${DSGB10_BATCH_COST_VER:-8} \
-  --setenv DSGB10_BATCH_COST_SCALE=${DSGB10_BATCH_COST_SCALE:-1.0} --setenv DSGB10_BATCH_WIDE_SCALE=${DSGB10_BATCH_WIDE_SCALE:-1.0} \
-  --setenv DSGB10_BATCH_CAP_US=${DSGB10_BATCH_CAP_US:-145000,165000,185000} \
-  --setenv DSGB10_BATCH_THRESH=0.12 --setenv DSGB10_BATCH_THRESH_CAP=0.15 \
-  --setenv DSGB10_WIDE_HEAD_DENSE64=1 --setenv DSGB10_WIDE_DOWN_RANGE=${DSGB10_WIDE_DOWN_RANGE:-22,30} --setenv DSGB10_WIDE_WOA_FP8=${DSGB10_WIDE_WOA_FP8:-0} \
-  --setenv DSGB10_WIDE_DENSE_RG=${DSGB10_WIDE_DENSE_RG:-0} --setenv DSGB10_WIDE_DENSE_RG_HI=${DSGB10_WIDE_DENSE_RG_HI:-0} \
-  --setenv DSGB10_WIDE_UP_MAX=${DSGB10_WIDE_UP_MAX:-128} --setenv DSGB10_AR_FUSE_RS=${DSGB10_AR_FUSE_RS:-0} \
-  --setenv DSGB10_HEAD4_WIDE_GEMM=${DSGB10_HEAD4_WIDE_GEMM:-1} --setenv DSGB10_WIDE_DRAFT_FP4=${DSGB10_WIDE_DRAFT_FP4:-1} \
-  --setenv DSGB10_WIDE_DRAFT_PREP=${DSGB10_WIDE_DRAFT_PREP:-1} --setenv DSGB10_SPEC_WIDE_BULK_HC=${DSGB10_SPEC_WIDE_BULK_HC:-1} \
-  --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 \
-  --setenv DSGB10_CF_MLP=${CF_MLP_PATH} --setenv DSGB10_CF_ALPHA=0.82 \
-  --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_CERT=1 --setenv DSGB10_CERT_DELTA=8.5 --setenv DSGB10_CERT_REUSE_HFIN=1 \
-  --setenv DSGB10_SPEC_FUSE_AG=1 --setenv DSGB10_SPEC_FUSE_HC=1 \
-  --setenv DSGB10_DRAFT_FP4=${DSGB10_DRAFT_FP4:-3} --setenv DSGB10_PLD=13 --setenv DSGB10_PLD_SAMP=1 --setenv DSGB10_PLD_THRESH=0.14 --setenv DSGB10_PLD_RATIO=0 --setenv DSGB10_PLD_BATCH=1 --setenv DSGB10_RELAX_THRESH=0.10 \
-  --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=3 --setenv DSGB10_AR_BULK=6,12 --setenv DSGB10_FUSED_MOE=9 --setenv DSGB10_RING_CUT=8192 \
-  --setenv DSGB10_L2PF=${DSGB10_L2PF:-$L2PF_DEFAULT} \
-  --setenv DSGB10_PF_TUNE=hc,small,down \
-  --setenv DSGB10_PF_OPT=1 --setenv DSGB10_PF_SH_FUSE=0 --setenv DSGB10_PF_BF16_OPT=0 --setenv DSGB10_PF_DOWN_V2=4 --setenv DSGB10_PF_DOWN_PERSIST=0 --setenv DSGB10_PF_PACK_V2=7 --setenv DSGB10_PF_L2_DIRECT_RS=3 \
-  --setenv DSGB10_PF_L2SYNC=${DSGB10_PF_L2SYNC:-1} --setenv DSGB10_PF_DEEPSELECT=${DSGB10_PF_DEEPSELECT:-1} --setenv DSGB10_PF_L39_M1=1 --setenv DSGB10_PF_MHC_DISCARD=1 \
-  --setenv DSGB10_PF_TOA=1 --setenv DSGB10_PF_WQB_OV=1 ${PF_WOA_ARGS} \
-  --setenv DSGB10_PF_ATTN_V3=2 --setenv DSGB10_PF_ATTN_V32=5 \
-  --setenv DSGB10_PF_HC_V2=6 --setenv DSGB10_PF_MISC_V2=1 \
-  --setenv DSGB10_PF_FP8_SWZ=1 --setenv DSGB10_PF_FP8_TILE=9 \
-  --setenv DSGB10_PF_WOA_VAR=11 --setenv DSGB10_PF_SUM4_TILE=2 --setenv DSGB10_PF_SUM4_SWZ=0 \
-  --setenv DSGB10_PF_WOSPLIT_N=3 --setenv DSGB10_PF_A2AB=16 \
-  --setenv DSGB10_PF_UP_V2=3 --setenv DSGB10_PF_OVL_AGY=0 --setenv DSGB10_PF_IDX_V2=3 --setenv DSGB10_PF_IDX_PRUNE=0 \
+  --setenv DSGB10_MOE_W73=1 --setenv DSGB10_W73_W2_TMP_BF16=0 --setenv DSGB10_W73_W2_COLD_W=1 --setenv DSGB10_W73_FUSE_HC_POST=0 \
+  --setenv DSGB10_PF_FP8_WS128=1 --setenv DSGB10_PF_FP8_AG_OVERLAP=2 \
+  --setenv DSGB10_PF_KV_AG_FP8=1 --setenv DSGB10_PF_IDX_PREP_OV=1 --setenv DSGB10_PF_ENG_AG_OV=1 --setenv DSGB10_PF_ENG_GEMM_OV=0 \
+  --setenv DSGB10_PF_TUNE=hc,small,down --setenv DSGB10_PF_DP=1 --setenv DSGB10_PF_SH=1 \
+  --setenv DSGB10_PF_TMA=-1 --setenv DSGB10_PF_MOE_TMA=-1 \
+  --setenv DSGB10_PF_ATTN32=1 --setenv DSGB10_PF_ATTN_HAD=0 ${PF_WOA_ARGS} \
+  --setenv DSGB10_PF_MHC_PARTS=1 --setenv DSGB10_PF_MHC_R=16 \
+  --setenv DSGB10_PF_MOE_AT=20 --setenv DSGB10_PF_MOE_DET=1 --setenv DSGB10_PF_RSB=16,8,8 \
+  --setenv DSGB10_PF_AG_SPLIT=1 --setenv DSGB10_PF_AG_CHUNK=8388608 --setenv DSGB10_PF_AG_SLICES=4 --setenv DSGB10_PF_ZERO_ON_CONSUME=0 \
+  --setenv DSGB10_PF_IDX_PRUNE=1 --setenv DSGB10_PF_IDX_NTHRESH=131072 --setenv DSGB10_PF_IDX_MODE=2 \
+  --setenv DSGB10_CED_MIN_SKIP=0 --setenv DSGB10_CED_PYRAMID=0 \
   ${RING_HYBRID_ARGS} \
-  --setenv DSGB10_RING_RQP=2 --setenv DSGB10_RING_NSLICE_AX=16 --setenv DSGB10_RING_NSLICE_RS=4 --setenv DSGB10_RING_RSLACK=2 \
-  --setenv DSGB10_PF_AG_QQ=1 --setenv DSGB10_PF_AG_KVQ=1 --setenv DSGB10_PF_AG_COMP=1 \
-  --setenv DSGB10_PF_GATE_EARLY=1 --setenv DSGB10_PF_LEAN_MEM=1 \
-  --setenv DSGB10_FUSE_MIX_AR=1 --setenv DSGB10_ATTN_SPLITS_AUTO=1 --setenv DSGB10_WIDE_ATTN_SPLITS=1 \
-  --setenv DSGB10_WQA_NORM_P=1 --setenv DSGB10_DEC_ATTN_V2=1 --setenv DSGB10_DEC_CSA2=1 --setenv DSGB10_ATTN_ELIDE=127 \
-  --setenv DSGB10_HC_RES_EARLY=1 --setenv DSGB10_AR_BULK_DISCARD=1 --setenv DSGB10_TARGET_MT2=225 \
-  --setenv DSGB10_HEAD4_MAX_R=256 --setenv DSGB10_TOP2=1 --setenv DSGB10_MARKOV_FIXED=1 --setenv DSGB10_MARKOV_WIDE=1 \
-  --setenv DSGB10_SOLO_NET=1 --setenv DSGB10_DSPARK_SKIP_ZERO=1 --setenv DSGB10_BATCH_ACC=1 --setenv DSGB10_ENGRAM_PREFETCH=1 \
-  --setenv DSGB10_FUSED_SNAP=1 --setenv DSGB10_REUSE_ROWS=${DSGB10_REUSE_ROWS:-24} --setenv DSGB10_VERIFIED_PUBLISH=2 --setenv DSGB10_VERIFIED_PUBLISH_MIN=1 --setenv DSGB10_VERIFIED_PUBLISH_T_MS=${DSGB10_VERIFIED_PUBLISH_T_MS:-0} \
-  --setenv DSGB10_DDTREE=3 --setenv DSGB10_DDTREE_THRESH=0.55 --setenv DSGB10_DDTREE_MARGIN=1.08 --setenv DSGB10_DDTREE_D2CHILD=0 \
-  --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_DYN=4 --setenv DSGB10_DRAFT_MAXB=7 \
-  --setenv DSGB10_REUSE_EXACT=1 \
-  --setenv DSGB10_HEADG=2 \
-  --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 \
-  --setenv DSGB10_GATE_SEP=1 \
-  --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_LOG=0 --setenv DSGB10_COPY_ENTER=32 \
-  --setenv DSGB10_COPY_SAM=1 --setenv DSGB10_COPY_SELF=1 --setenv DSGB10_COPY_TAILFILL=1 \
-  --setenv DSGB10_COPY_SHARED=${DSGB10_COPY_SHARED:-128} --setenv DSGB10_COPY_ROWS=${DSGB10_COPY_ROWS:-128} \
-  --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 \
-  --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 ${EXTRA_ENGINE_ARGS:-}"
+  --setenv DSGB10_ENGRAM_PREFETCH=1 --setenv DSGB10_ENGRAM_S3FIFO=1 --setenv DSGB10_ENGRAM_HOT_MIB=1536 --setenv DSGB10_ENGRAM_QD=512 --setenv DSGB10_ENGRAM_STREAM_SCAN=1 \
+  --setenv DSGB10_SPILL_PEER_RAM=1 --setenv DSGB10_SPILL_PEER_MIB=512 \
+  --setenv DSGB10_FUSED_AR_MHC=1 --setenv DSGB10_FUSED_AR_MHC_WIDE=0 --setenv DSGB10_KV_L2_PREFETCH=1 \
+  --setenv DSGB10_PD_POLICY_FILE=${DSGB10_PD_POLICY_FILE} --setenv DSGB10_PF_YIELD_CHUNK=8192 --setenv DSGB10_PF_YIELD_STEPS=1 \
+  --setenv DSGB10_BATCH_PREFILL=1024,2 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=14,8,45 --setenv DSGB10_BATCH_PREFILL_MINTOK=128 \
+  --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=${DSGB10_WIDE:-896} --setenv DSGB10_WIDE_THRESH=0.05 \
+  --setenv DSGB10_WIDE_ROWS_MAXR=64 --setenv DSGB10_WIDE_ROWS_BITS=79 --setenv DSGB10_PF_FP8_BM32_MAXM=64 \
+  --setenv DSGB10_WIDE_MOE_BM=auto --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_WIDE_PINGPONG=0 \
+  --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=2 --setenv DSGB10_WIDE_PIPE_BLOCKS=12 --setenv DSGB10_WIDE_PIPE_MIN=64 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=64 \
+  --setenv DSGB10_DRAFT_FP4=127 --draft-head4 --draft-markov8 --setenv DSGB10_HEAD4_C1=1 --setenv DSGB10_DRAFT_HEAD4_K128=1 --setenv DSGB10_DRAFT_ASYNC_MH=1 \
+  --setenv DSGB10_CF_MLP=${CF_MLP_PATH} --setenv DSGB10_CF_ALPHA=1.0 --setenv DSGB10_CF_MLP_BATCH=1 \
+  --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_GCOUPLE_CFB=1.0,0.0 --setenv DSGB10_CF_TAIL=0.355,0.473 \
+  --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_CERT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_HEAD_GEMM=1 \
+  --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 --setenv DSGB10_GATE_SEP=1 \
+  --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_MAXB=5 --setenv DSGB10_DRAFT_WIDE_ND=64:5,176:4,224:3 --setenv DSGB10_DRAFT_DYN=2 \
+  --spec-gate ratio --spec-row-ms 17.50,20.30,23.20,25.90,28.40,30.80,33.20,36.20 \
+  --setenv DSGB10_WIDE_COST=19.0,2.53,68.4,0.483,320,0.205,0.030 \
+  --setenv DSGB10_THINK_EXACT=7 --setenv DSGB10_DSML_EXACT=1 --setenv DSGB10_THINK_EXACT_WIDE_MAXR=0 --setenv DSGB10_REUSE_EXACT=1 \
+  --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 \
+  --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_SELF=1 --setenv DSGB10_COPY_SAM=1 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_COPY_SHARED=64 --setenv DSGB10_COPY_N0=31 --setenv DSGB10_COPY_RESET=1 --setenv DSGB10_COPY_MODE=1 --setenv DSGB10_COPY_MATCH=6 --setenv DSGB10_COPY_ENTER=10 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
+  --setenv DSGB10_DEC_FP4=0 --setenv DSGB10_DEC_FP4_SKIP=0 --setenv DSGB10_DEC_GATE=0 --setenv DSGB10_WIDE_FP4=0 \
+  --setenv DSGB10_FP4_MSE=0 --setenv DSGB10_DEC_HADAMARD=0 --setenv DSGB10_FP8X=1 --setenv DSGB10_GATE_BF16X=1 --setenv DSGB10_L2_PIN=0 \
+  --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 --setenv DSGB10_PF_DOWN_REG_FP8=0 \
+  --setenv DSGB10_PF_MOE_AT_BF16=0 --setenv DSGB10_PF_MOE_BF16RS=0 --setenv DSGB10_WIDE_BF16RS=0 --setenv DSGB10_WIDE_WOA_FP8=0 \
+  --setenv DSGB10_ECOSPEC=0 --setenv DSGB10_OEA_CONF_EXACT=0 --setenv DSGB10_STRUCT_EXACT=0 \
+  ${EXTRA_ENGINE_ARGS:-}"
 
 export DSGB10_FRONT_ARGS="--tokenizer ${CKPT}/tokenizer.json \
   --encoding ${DSGB10_ENCODING} \

@@ -35,7 +35,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -44,7 +48,7 @@ namespace srv {
 struct CopyKnobs {
   int on = 0, rows = 16, shared = 16, match = 8, n0 = 15, reset = 0, mode = 0, enter = 16, exit = 24, log = 0, backoff = 1;
   int mintok = 0;
-  int sw = 0, delta = 0, self = 0, sam = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E True O(1) SAM)
+  int sw = 0, delta = 0, self = 0, sam = 0, repo_seed = 0;  // copy drafts (+ Wave 2 self-gen + Wave 1E SAM + Wave 5C repo seed)
   static int env(const char* k, int d) {
     const char* v = getenv(k);
     return v && *v ? atoi(v) : d;
@@ -81,6 +85,7 @@ struct CopyKnobs {
       c.delta = env("DSGB10_COPY_DELTA", 0) > 0;
       c.self = env("DSGB10_COPY_SELF", 0) > 0;
       c.sam = env("DSGB10_COPY_SAM", 0) > 0;
+      c.repo_seed = env("DSGB10_COPY_REPO_SEED", 0) > 0;
       return c;
     }();
     return k;
@@ -438,45 +443,237 @@ struct CopyCorpus {
   }
 };
 
-// One request's copy state: its sources (the prompt and, when the client sent one, the prediction), where the copy
-// stands, how wide it may be, and its figures.
+// Forward declaration for hash helper used by CopyRepoSeed.
+inline uint64_t copy_hist_hash(const int32_t* t, int n);
+
+// Wave 5 Track C (DSGB10_COPY_REPO_SEED=1): Immutable process-wide read-only shared corpus/repo suffix
+// automaton. Built once from a public/repo token buffer and NEVER mutated by any session: every concurrent
+// session holds only a `const CopyCorpus*` and its own private `CopySam::Cursor`, guaranteeing zero
+// cross-session private data leakage by construction.
+class CopyRepoSeed {
+ public:
+  CopyRepoSeed() {
+    if (CopyKnobs::get().repo_seed) {
+      if (const char* path = std::getenv("DSGB10_COPY_REPO_SEED_PATH"); path && *path) (void)load_file(path);
+    }
+  }
+  static CopyRepoSeed& global() {
+    static CopyRepoSeed inst;
+    return inst;
+  }
+
+  void load_tokens(const int32_t* tokens, int n) {
+    auto next = std::make_shared<CopyCorpus>();
+    if (tokens && n > 0) {
+      next->c.assign(tokens, tokens + n);
+      next->sam.extend(next->c.data(), n);
+      next->ix.extend(next->c.data(), n);
+    }
+    const uint64_t h = (tokens && n > 0) ? copy_hist_hash(tokens, n) : 0ull;
+    std::lock_guard<std::mutex> lk(mu_);
+    corpus_ = std::move(next);
+    hash_ = h;
+  }
+
+  // Binary format: optional 8-byte magic "DSRS   " + uint32_t count + int32_t[count], or raw int32_t[].
+  bool load_file(const char* path) {
+    if (!path || !*path) return false;
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+      std::fclose(f);
+      return false;
+    }
+    const long fsz = std::ftell(f);
+    std::rewind(f);
+    if (fsz < 4 || fsz > (64l << 20)) {
+      std::fclose(f);
+      return false;
+    }
+    constexpr char kMagic[8] = {'D', 'S', 'R', 'S', 0, 0, 0, 1};
+    std::vector<int32_t> toks;
+    if (fsz >= 12) {
+      char hdr[8];
+      if (std::fread(hdr, 1, 8, f) == 8 && std::memcmp(hdr, kMagic, 8) == 0) {
+        uint32_t cnt = 0;
+        if (std::fread(&cnt, sizeof(cnt), 1, f) != 1 || (long)(12 + (size_t)cnt * 4) > fsz) {
+          std::fclose(f);
+          return false;
+        }
+        toks.resize(cnt);
+        if (cnt > 0 && std::fread(toks.data(), sizeof(int32_t), cnt, f) != cnt) {
+          std::fclose(f);
+          return false;
+        }
+        std::fclose(f);
+        load_tokens(toks.data(), (int)toks.size());
+        return true;
+      }
+      std::rewind(f);
+    }
+    const size_t cnt = (size_t)fsz / sizeof(int32_t);
+    toks.resize(cnt);
+    const size_t got = std::fread(toks.data(), sizeof(int32_t), cnt, f);
+    std::fclose(f);
+    if (got != cnt) return false;
+    load_tokens(toks.data(), (int)toks.size());
+    return true;
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    corpus_.reset();
+    hash_ = 0ull;
+  }
+
+  // Returns an immutable snapshot (shared ownership keeps memory live even if reloaded).
+  std::shared_ptr<const CopyCorpus> snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return corpus_;
+  }
+  const CopyCorpus* corpus() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return corpus_ && !corpus_->c.empty() ? corpus_.get() : nullptr;
+  }
+  bool active() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return corpus_ && !corpus_->c.empty();
+  }
+  int size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return corpus_ ? (int)corpus_->c.size() : 0;
+  }
+  uint64_t content_hash() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return hash_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::shared_ptr<const CopyCorpus> corpus_;
+  uint64_t hash_ = 0ull;
+};
+
+// Wave 5 Phase H: Per-slot hot jump-forward forced-span draft queue (fe::kJumpForward = 0x05).
+// High-priority lossless draft hints from the front-end FSM (JSON/DSML constrained decoding):
+//   - Always verified 100% losslessly by the target model.
+//   - On match, advances past verified tokens; on ANY divergence, flushes remaining stale tokens immediately.
+constexpr int kMaxJumpForwardTokens = 64;
+
+struct JumpForwardQueue {
+  std::deque<int32_t> q;
+  int32_t anchor_pos = -1;  // decode pos of the last committed token before q[0] (-1 = unanchored)
+  uint32_t flags = 0;       // fe::JumpForwardFlags (e.g., kJfDraft)
+  uint64_t pushed = 0;
+  uint64_t injected = 0;
+  uint64_t matched = 0;
+  uint64_t flushed = 0;
+
+  bool empty() const { return q.empty(); }
+  int size() const { return (int)q.size(); }
+  void clear() { q.clear(), anchor_pos = -1, flags = 0; }
+
+  bool push(const int32_t* toks, int n, int vocab_size, int32_t pos = -1, uint32_t fl = 1u) {
+    if (!toks || n < 1 || n > kMaxJumpForwardTokens) return false;
+    for (int i = 0; i < n; ++i)
+      if (toks[i] < 0 || toks[i] >= vocab_size) return false;
+    q.assign(toks, toks + n);
+    anchor_pos = pos;
+    flags = fl;
+    ++pushed;
+    return true;
+  }
+
+  bool ready_at(int32_t cur_pos = -1) const {
+    if (q.empty()) return false;
+    return anchor_pos < 0 || cur_pos < 0 || anchor_pos == cur_pos;
+  }
+
+  int peek(int32_t* out, int max_draft, int32_t cur_pos = -1) {
+    if (!out || max_draft <= 0 || !ready_at(cur_pos)) return 0;
+    const int n = std::min((int)q.size(), max_draft);
+    for (int i = 0; i < n; ++i) out[i] = q[(size_t)i];
+    injected += (uint64_t)n;
+    return n;
+  }
+
+  // Advance queue after target emits verified token `emitted_tok` at position `new_pos`.
+  // Matches head -> pop; diverges -> flush stale remainder immediately so target's true token always wins!
+  bool on_emit(int32_t emitted_tok, int32_t new_pos = -1) {
+    if (q.empty()) return false;
+    if (q.front() == emitted_tok) {
+      q.pop_front();
+      ++matched;
+      if (q.empty()) anchor_pos = -1;
+      else if (new_pos >= 0) anchor_pos = new_pos;
+      else if (anchor_pos >= 0) ++anchor_pos;
+      return true;
+    }
+    q.clear();
+    anchor_pos = -1;
+    ++flushed;
+    return false;
+  }
+};
+
+// One request's copy state: its sources (prompt, prediction, optional self_gen, optional read-only repo_seed),
+// where the copy stands, how wide it may be, and its figures.
 struct CopySrc {
   const CopyCorpus* prompt = nullptr;
   CopyCorpus pred;
   CopyCorpus self_gen;        // Wave 2 (DSGB10_COPY_SELF): rolling generated tokens (captures <think>->answer & code repeats)
+  std::shared_ptr<const CopyCorpus> repo_pin;  // Wave 5C: immutable shared repo-seed snapshot (zero cross-session writes)
+  const CopyCorpus* repo = nullptr;            // read-only shared repo seed pointer (source 3)
   std::vector<int32_t> tail;  // the last tokens of the sequence (kBack at most are read)
-  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction, 2 self_gen) and the index predicted next
+  int src = -1, sp = -1;      // the copy: source (0 prompt, 1 prediction, 2 self_gen, 3 repo_seed) and next index
   int mlen = 0;               // tokens in a row that matched behind it
-  int near[3] = {-1, -1, -1}; // where the last copy of each source stood
-  CopySam::Cursor cur_[2];    // O(1) incremental SAM cursors for static prompt (0) and pred (1)
+  int near[4] = {-1, -1, -1, -1}; // where the last copy of each source stood
+  CopySam::Cursor cur_[3];    // O(1) incremental SAM cursors for prompt (0), pred (1), and read-only repo_seed (2)
   int width = 0;              // drafts of the next copy step
   int idle = 0;               // steps without a copy since the last one
   int fails = 0;              // copies in a row that were not accepted whole (CopyKnobs::backoff)
   int steps = 0, rows = 0, acc = 0, whole = 0;  // copy steps, their drafts, the accepted ones, steps accepted whole
   int visit0 = 0;             // copy drafts: acc when the request's current visit to copy steps began
+  JumpForwardQueue* jf = nullptr;  // Wave 5 Phase H: optional high-priority jump-forward queue (nullptr: 0 overhead)
 
   // hist: the sequence before this run (n tokens: the prompt and what was generated before); first: the token the
-  // run starts from (at position n); pr: the prediction's tokens (may be empty)
-  void init(const CopyCorpus* p, const int32_t* hist, int n, int32_t first, const std::vector<int32_t>& pr) {
+  // run starts from (at position n); pr: the prediction's tokens (may be empty);
+  // repo_override: optional explicit immutable repo corpus (defaults to CopyRepoSeed::global() if DSGB10_COPY_REPO_SEED=1).
+  void init(const CopyCorpus* p, const int32_t* hist, int n, int32_t first, const std::vector<int32_t>& pr,
+            const CopyCorpus* repo_override = nullptr) {
     prompt = p;
     pred.c.clear(), pred.ix.clear(), pred.sam.clear();
     self_gen.c.clear(), self_gen.ix.clear(), self_gen.sam.clear();
+    if (repo_override) {
+      repo_pin.reset();
+      repo = !repo_override->c.empty() ? repo_override : nullptr;
+    } else if (CopyKnobs::get().repo_seed) {
+      repo_pin = CopyRepoSeed::global().snapshot();
+      repo = (repo_pin && !repo_pin->c.empty()) ? repo_pin.get() : nullptr;
+    } else {
+      repo_pin.reset();
+      repo = nullptr;
+    }
     if (!pr.empty()) pred.set(pr.data(), (int)pr.size());
     const int t = std::min(n, (int)CopyIndex::kBack);
     tail.assign(hist + n - t, hist + n);
     src = sp = -1, mlen = 0, idle = 0, fails = 0;
-    near[0] = near[1] = near[2] = -1;
+    near[0] = near[1] = near[2] = near[3] = -1;
     cur_[0] = CopySam::Cursor{};
     cur_[1] = CopySam::Cursor{};
+    cur_[2] = CopySam::Cursor{};
     if (CopyKnobs::get().sam) {
       if (prompt) prompt->sam.sync_cursor(cur_[0], tail.data(), (int)tail.size());
       if (!pred.c.empty()) pred.sam.sync_cursor(cur_[1], tail.data(), (int)tail.size());
     }
+    if (repo && repo->sam.size() > 0) repo->sam.sync_cursor(cur_[2], tail.data(), (int)tail.size());
     width = CopyKnobs::get().n0;
     feed(first);
   }
-  const CopyCorpus* corpus(int s) const { return s == 1 ? &pred : (s == 2 ? &self_gen : prompt); }
-  // a token the model wrote
+  const CopyCorpus* corpus(int s) const {
+    return s == 1 ? &pred : (s == 2 ? &self_gen : (s == 3 ? repo : prompt));
+  }
+  // a token the model wrote (NEVER mutates `repo`: zero cross-session private data leakage!)
   void feed(int32_t t) {
     const bool use_self = CopyKnobs::get().self;
     const int prev_self_n = (int)self_gen.c.size();
@@ -485,8 +682,8 @@ struct CopySrc {
     bool cont = false;
     if (sp >= 0) {
       const CopyCorpus* c = corpus(src);
-      const int lim = (src == 2) ? prev_self_n : (int)c->c.size();
-      if (sp < lim && c->c[sp] == t) {
+      const int lim = (src == 2) ? prev_self_n : (c ? (int)c->c.size() : 0);
+      if (c && sp < lim && c->c[sp] == t) {
         ++sp, ++mlen;
         if (sp < lim && c->c[sp] >= 0) cont = true;  // the copy goes on
       }
@@ -497,6 +694,7 @@ struct CopySrc {
       if (prompt) prompt->sam.advance(cur_[0], t, tail.data(), n);
       if (!pred.c.empty()) pred.sam.advance(cur_[1], t, tail.data(), n);
     }
+    if (repo && repo->sam.size() > 0) repo->sam.advance(cur_[2], t, tail.data(), n);
     if (use_self) {
       self_gen.c.push_back(t);
       if (use_sam) self_gen.sam.extend(self_gen.c.data(), (int)self_gen.c.size());
@@ -520,9 +718,9 @@ struct CopySrc {
     }
     if (sp >= 0) near[src] = sp;
     src = sp = -1, mlen = 0;
-    int l0 = 0, l1 = 0, l2 = 0;
+    int l0 = 0, l1 = 0, l2 = 0, l3 = 0;
     const int self_below = std::max(0, prev_self_n - CopyIndex::kGram);
-    int a = -1, b = -1, g = -1;
+    int a = -1, b = -1, g = -1, d = -1;
     if (use_sam) {
       a = prompt ? prompt->sam.lookup_state(cur_[0].p, cur_[0].l, (int)prompt->c.size(), &l0, near[0]) : -1;
       b = pred.c.empty() ? -1 : pred.sam.lookup_state(cur_[1].p, cur_[1].l, (int)pred.c.size(), &l1, near[1]);
@@ -534,8 +732,13 @@ struct CopySrc {
               ? self_gen.ix.find(self_gen.c.data(), tail.data(), n, self_below, &l2, near[2])
               : -1;
     }
+    if (repo) {
+      d = (repo->sam.size() > 0)
+              ? repo->sam.lookup_state(cur_[2].p, cur_[2].l, (int)repo->c.size(), &l3, near[3])
+              : repo->ix.find(repo->c.data(), tail.data(), n, (int)repo->c.size(), &l3, near[3]);
+    }
     // Dual-horizon longest-suffix selection: longest exact match wins; on equal length >= match, prefer
-    // prediction > local forward prompt rewrite > recent self-gen output > prompt skeleton fallback.
+    // prediction > local forward prompt rewrite > recent self-gen output > prompt skeleton > shared repo seed.
     const int min_match = CopyKnobs::get().match;
     const bool prompt_local = (a >= 0 && near[0] >= 0 && a >= near[0] && a - near[0] <= 256);
     int best_l = 0;
@@ -543,8 +746,10 @@ struct CopySrc {
     if (a >= 0 && l0 > best_l) src = 0, sp = a, mlen = best_l = l0;
     if (g >= 0 && (l2 > best_l || (l2 == best_l && l2 >= min_match && src == 0 && !prompt_local)))
       src = 2, sp = g, mlen = best_l = l2;
+    if (d >= 0 && l3 > best_l) src = 3, sp = d, mlen = best_l = l3;
   }
   bool ready(int min_match) const { return sp >= 0 && mlen >= (min_match << (CopyKnobs::get().backoff ? std::min(fails, 3) : 0)); }
+  bool has_jf(int32_t cur_pos = -1) const { return jf && jf->ready_at(cur_pos); }
   // the tokens predicted next, at most cap of them: how many
   int window(int32_t* out, int cap) const {
     if (sp < 0) return 0;
@@ -554,12 +759,23 @@ struct CopySrc {
     for (; n < cap && sp + n < lim && c->c[sp + n] >= 0; ++n) out[n] = c->c[sp + n];
     return n;
   }
+  // High-priority draft selection: checks pending JumpForwardQueue BEFORE normal CopySam sources.
+  int window_priority(int32_t* out, int cap, int32_t cur_pos = -1, bool* is_jf = nullptr) const {
+    if (jf && jf->ready_at(cur_pos)) {
+      const int n = jf->peek(out, cap, cur_pos);
+      if (n > 0) {
+        if (is_jf) *is_jf = true;
+        return n;
+      }
+    }
+    if (is_jf) *is_jf = false;
+    return window(out, cap);
+  }
   // a copy step of `drafts` drafts ended with `accepted` of them accepted
   void copied(int drafts, int accepted, int max_width) {
     const CopyKnobs& k = CopyKnobs::get();
     ++steps, rows += drafts, acc += accepted, idle = 0;
     if (accepted >= drafts) ++whole, fails = 0, width = std::min(2 * width + 1, max_width);
-    else if (accepted >= 6) fails = 0, width = std::max(k.n0, accepted + 4);
     else ++fails, width = k.reset ? std::max(k.n0, width / 2) : k.n0;
     width = std::max(1, std::min(width, max_width));
   }

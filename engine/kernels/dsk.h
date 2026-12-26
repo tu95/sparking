@@ -28,6 +28,9 @@ constexpr int row_budget(int M) { return M <= kLowRows ? kLowRows : kMaxRows; }
 
 // bf16 x [M][K] -> e4m3 q [M][K] + ue8m0 s [M][K/32], bit-exact with the reference's act_quant.
 void act_quant(const __nv_bfloat16* x, int M, int K, uint8_t* q, uint8_t* s, cudaStream_t st);
+// Wave 6 Phase N4g: exact 0-ULP fusion of attn::q_norm + dsk::act_quant for N=1280 (kQLora).
+void rmsnorm_1280_fp8_p(const __nv_bfloat16* qa, const __nv_bfloat16* w, int rows, float eps,
+                        uint8_t* q, uint8_t* s, cudaStream_t st);
 
 // Launch shape of the GEMV kernels: n-tiles of 8 rows per warp (template-selected: 1, 2 or 4),
 // warps along N and along K per CTA.
@@ -111,13 +114,13 @@ void gemv_fp8(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, con
 // Several matrices with the same input and K in one launch (e.g. wq_a + wkv, w1 + w3).
 // Every N must be a multiple of the rows per CTA (8 * mt * wn).
 void gemv_fp8_multi(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                    cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
+                    cudaStream_t st);
 // With the RMSNorm in front fused in: every CTA normalises bf16 x [M][K] (K a multiple of 256) with
 // weight norm_w and quantises it into shared memory while its first weights load (no separate norm
 // or act_quant launch). Optionally CTA 0 also writes the normed bf16 (y_out) and its act_quant.
 void gemv_fp8_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const Fp8Seg* segs, int nseg,
                    int K, GemvCfg cfg, cudaStream_t st, __nv_bfloat16* y_out = nullptr, uint8_t* q_out = nullptr,
-                   uint8_t* qs_out = nullptr, const uint8_t* skip_seg1 = nullptr);
+                   uint8_t* qs_out = nullptr);
 // The same on CUDA cores (fp32 FMAs), for comparison.
 void gemv_fp8_cc(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
                  __nv_bfloat16* y, cudaStream_t st);
@@ -144,22 +147,39 @@ uint64_t bf16x_check(const uint8_t* X, const uint8_t* W, int N, int K, cudaStrea
 void gemv_bf16x(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, __nv_bfloat16* yb, GemvCfg cfg,
                 cudaStream_t st);
 void gemv_bf16x_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N, int K,
-                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st);
-// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 16, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
-// byte of mask is non-zero (or zero when invert != 0): those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
+                     float* yf, __nv_bfloat16* yb, GemvCfg cfg, cudaStream_t st, uint8_t* q_out = nullptr,
+                     uint8_t* qs_out = nullptr);
+// stack4 (the certified head): gemv_bf16x_norm (mt 2, M <= 8, fp32 out) for the CTAs (cfg.wn * 16 output rows each) whose
+// byte of mask is non-zero: those outputs are gemv_bf16x_norm's bits; the other CTAs touch nothing.
 void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* X, int N,
-                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st, uint8_t invert = 0,
-                            const int* M_ptr = nullptr, bool force_r16 = false);
-// Pre-normed variant (NORM=false) for DSGB10_CERT_REUSE_HFIN=1: reads pre-normed bf16 x [M][K] (bit-exact with
-// gemv_bf16x_norm_masked when x was produced by rmsnorm with threads = 32 * cfg.wn * cfg.wk).
-void gemv_bf16x_masked(const __nv_bfloat16* x, int M, const uint8_t* X, int N, int K, float* yf, GemvCfg cfg,
-                       const uint8_t* mask, cudaStream_t st, uint8_t invert = 0, const int* M_ptr = nullptr,
-                       bool force_r16 = false);
+                            int K, float* yf, GemvCfg cfg, const uint8_t* mask, cudaStream_t st);
 // wide64, the coded-head GEMM: gemv_bf16x_norm (coded) / gemv_bf16_norm over M <= 64 rows, fp32 out, the weights read
 // once for every group of 16 rows; the bits of calls of 16 rows in row order (M <= 16: that call).
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
                          __nv_bfloat16* pre = nullptr);
+// Wave 8A: single-read tiled BF16X LM-head GEMM for wide steps (M <= 576, 64 vocab cols/CTA, shared sA).
+void gemm_bf16x_head(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                     int N, int K, float* yf, __nv_bfloat16* pre, cudaStream_t st);
+// Wave 1F: Wide CERT=2 exact LM-head pruning (R = 17..640) using 244-TFLOPS FP8xFP8 coarse GEMM +
+// rigorous Cauchy-Schwarz bounds + 2D (16-row-group, 8-vocab-tile) bitmask + masked exact BF16X head.
+struct CertWideRow {
+  float xn;       // ||x||_2 * 1.001 * bscale * invT * 1.0005
+  float xd;       // ||x - x8||_2 * 1.001 * bscale * invT * 1.0005
+  float invT;     // 1.f (greedy) or 1.f / T (Gumbel-max)
+  float eps;      // rounding slack (1e-3 or max(2e-3, 2e-3 * invT))
+  uint64_t base;  // Gumbel seed hash base
+  uint32_t flags; // bit 0: use_gum, bit 1: fallback_all (trunc / n_top>0 / forced / non-finite)
+  uint32_t pad;
+};
+void rmsnorm_5120_cert_fp8(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, float bscale,
+                           __nv_bfloat16* yb, uint8_t* q, uint8_t* qs, float* xn, float* xd, cudaStream_t st);
+void gemm_fp8_cert_coarse(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W8, const uint8_t* S8,
+                          int N, int K, int vocab0, const float* Bw, const float* Bw8,
+                          const CertWideRow* row_meta, uint64_t* cand64, float* htile, float* clog_out,
+                          cudaStream_t st);
+void gemm_bf16x_head_masked2d(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K,
+                              const uint64_t* mask2d, float* yf, cudaStream_t st);
 // (pre: a buffer [M][K]; the rows are then normalised once into it by a small kernel instead of in every
 // CTA of the head kernel: the same bits)
 // wo_a: FP8 W [N][K] with [N/32][K/32] scales, widened to bf16 (exact; block scales <= 2^7);
@@ -173,30 +193,51 @@ void gemv_woa(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
 // for bit. M <= 16: that call. gemv_fp8_rows = gemv_fp8_multi; gemv_bf16_rows = gemv_bf16 (fp32 out, tensor cores,
 // mt 1); gemv_woa_rows = gemv_woa (mt 1).
 void gemv_fp8_rows(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                   cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
-// 9..16 rows, tiled weights, MT=2 (2 tiles of 8 weight rows per warp, zero-spill row-group G=1, bit-exact with r16).
-void gemv_fp8_r16_mt2(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, GemvCfg cfg,
-                      cudaStream_t st, const uint8_t* skip_seg1 = nullptr);
+                   cudaStream_t st);
 void gemv_bf16_rows(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st);
 void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                    __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q = nullptr, uint8_t* qs = nullptr);
 // The same widening with one group (every row reads all of x [M][K]) and fp32 out: DSpark's FP8 head.
 void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// Wave 10E: fused RMSNorm + FP8-weight fp32 GEMV (ffn_norm + gate_8, CTA 0 also writes act_quant q_out/qs_out).
+void gemv_fp8w_f32_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                        const uint8_t* S, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
+                        uint8_t* q_out = nullptr, uint8_t* qs_out = nullptr);
 // ---- gemv_fp4.cu: the same with MXFP4 weights (DSpark's head as MXFP4, dspark::head_fp4): W e2m1 [N/8][K/128]
 // [8 rows][4][16 B] (lane (g, t) of a tile: row g's k = 128j + 16t + i, then 128j + 64 + 16t + i, i = 0..15, low
-// nibble first), S ue8m0 [N/8][K/128][8 rows][4] (per row, one per 32 values; at most 128). M <= 32, mt 1, 2 or
+// nibble first), S ue8m0 [N/8][K/128][8 rows][4] (per row, one per 32 values; at most 128). M <= 8, mt 1, 2 or
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
-// Native sm_121a FP8-act x L3-MXFP4-weight -> BF16 GEMV (for DSpark drafter weights; target model stays untouched).
-// W4/S4 in tile_fp4 L3 layout ([N/16][K/64][32 lanes][16 B], [N/16][K/64][8][4 B]); M <= 16, N % (16 * mt * wn) == 0,
-// K % 64 == 0.
-void quant_fp8_l1_to_mxfp4_l3(const uint8_t* w8, const uint8_t* s8, int N, int K, uint8_t* w4, uint8_t* s4,
-                              cudaStream_t st);
-void quant_bf16_l2_to_fp8_l1(const uint8_t* w_l2, int N, int K, uint8_t* w8, uint8_t* s8, cudaStream_t st);
-void gemv_fp8x4_bf16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
-                     __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+// Wave 10A: Single-read tiled MXFP4-weight x BF16-act -> fp32 GEMM (for w_.head4 across M = 1..576).
+void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                     cudaStream_t st);
+// Wave 4C (DSGB10_DEC_FP4): MSE-optimal FP8-L1 -> MXFP4-L3 quantizer + MXFP8xMXFP4 decode GEMVs (M <= kLowRows).
+void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uint8_t* S4, int N, int K,
+                          cudaStream_t st);
+void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+               __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+// Wave 10E: fused RMSNorm + act_quant + MXFP4 decode GEMV (M <= kLowRows, e.g. q_norm + wqb_4; CTA 0 optionally writes q_out/qs_out).
+void gemv_mxf4_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W4,
+                    const uint8_t* S4, int N, int K, __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st,
+                    uint8_t* q_out = nullptr, uint8_t* qs_out = nullptr);
+void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                   int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
+// Wave 5C: BF16-L2 -> FP8-L1 startup quantizer (for DSGB10_DEC_GATE=1).
+void quant_bf16_l2_to_fp8_l1(const uint8_t* W16, uint8_t* W8, uint8_t* S8, int N, int K, cudaStream_t st);
+// Wave 5B: 488-TFLOPS Blackwell MXFP4 x MXFP4 prefill GEMM (linear-nibble xq4 + L3 MXFP4 weights).
+void gemm_mxf4_k64_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                     __nv_bfloat16* y, cudaStream_t st);
+void gemm_mxf4_k64_f32_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N,
+                         int K, float* yf, cudaStream_t st);
+// Wave 6A / Wave 4S: 488-TFLOPS MXFP4 block-diagonal wo_a (quantizing output to MXFP4) and fused SwiGLU shared expert.
+// tma_mode: -1 = auto (pf_tma_mode(); woa M>=512, swiglu M>=128), 0 = LDGSTS, 1 = TMA (A2D + W4D + S3D).
+void gemm_mxf4_woa_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                     int group_rows, uint8_t* oq4, uint8_t* os4, cudaStream_t st, int tma_mode = -1);
+void gemm_mxf4_swiglu_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W1, const uint8_t* S1,
+                        const uint8_t* W3, const uint8_t* S3, int N, int K, uint8_t* hq4, uint8_t* hs4,
+                        cudaStream_t st, int tma_mode = -1);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
@@ -204,32 +245,11 @@ void gemv_fp8x4_bf16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t*
 // threads (exact; 0: D / 8): the CTA's threads, a multiple of 32 up to 1024. A row's sum of squares is added in an
 // order set by the thread count (common.cuh rmsnorm_scale), so with the thread count of a fused kernel (32 * wn * wk of
 // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.
-// Wide CERT=2 exact LM-head pruning (R > 16) using FP8xFP8 coarse GEMM +
-// rigorous Cauchy-Schwarz bounds + 2D bitmask + masked exact BF16X head.
-struct CertWideRow {
-  float xn;       // ||x||_2 * 1.001 * bscale * invT * 1.0005
-  float xd;       // ||x - x8||_2 * 1.001 * bscale * invT * 1.0005
-  float invT;     // 1.f (greedy) or 1.f / T (Gumbel-max)
-  float eps;      // rounding slack (1e-3 or max(2e-3, 2e-3 * invT))
-  uint64_t base;  // Gumbel seed hash base
-  uint32_t flags; // bit 0: use_gum, bit 1: fallback_all (trunc / n_top>0 / forced / non-finite)
-  uint32_t pad;
-};
-void rmsnorm_5120_cert_fp8(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, float bscale,
-                           __nv_bfloat16* yb, uint8_t* q, uint8_t* qs, float* xn, float* xd, cudaStream_t st);
-
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st, int threads = 0);
-// Precomputed sorted union of M <= kMaxRows (16) rows' top-kTopK (6) router picks,
-// optionally read directly by moe_up / moe_down (PreUnion=true, skipping per-CTA build_union).
-struct alignas(16) RouteUnion {
-  int n;
-  int id[kMaxUnion];
-  uint32_t rows[kMaxUnion];          // bit m: row m picked union expert u
-  uint64_t ord_pk[kMaxUnion];        // 4 bits per row m (bits [4m..4m+3]): ascending-ID ordinal 0..5 of u in row m
-  float rw[kMaxUnion][kMaxRows];     // routing weight of union expert u for row m
-};
-
+// Wave 10B: 1-read 160-thread RMSNorm(D=1280) fused with lane-matched MXFP4 quant (and optional simultaneous FP8).
+void rmsnorm_1280_mxf4(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, uint8_t* q4, uint8_t* s4,
+                       uint8_t* q8, uint8_t* s8, cudaStream_t st);
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
 // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,
@@ -237,7 +257,9 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
-                     int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
+                     int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr,
+                     const int32_t* tok = nullptr, const int32_t* pos = nullptr, const int32_t* slot = nullptr,
+                     const int32_t* state = nullptr, int max_units = 0);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
 // ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
@@ -246,6 +268,12 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
 // [N][K/32] -> wt [N/16][K/64][32 lanes][16 B], st [N/16][K/64][8][4 B]. Lane (g, t) of a 16-row
 // tile holds, per 64 k-values, the 8 values k = 8t..8t+7 of blocks 2p and 2p+1 for rows g and g+8.
 void tile_fp4(const uint8_t* w, const uint8_t* s, uint8_t* wt, uint8_t* st, int N, int K, cudaStream_t stream);
+// Wave 6J: repack from Pico L3 layout to ALDRISE 16U4_ALIGN16B W73 layout
+// (credited to Aldrise/aldrise-dsv41-spark, Apache-2.0). dst/sdst must not alias src.
+void repack_l3_to_w73_w13(const uint8_t* w_l3, const uint8_t* s_l3, uint8_t* w_dst, uint8_t* s_dst,
+                          int E, int N, int K, cudaStream_t st);
+void repack_l3_to_w73_w2(const uint8_t* w_l3, const uint8_t* s_l3, uint8_t* w_dst, uint8_t* s_dst,
+                         int E, int H, int I, cudaStream_t st);
 
 // The 1-bit code of a tiled (L3) expert scale tensor, made at load time by scale_code: nearly every
 // block scale of a layer's experts is one of two neighbours {b, b + 1}, so per 32-scale group (a tile's
@@ -276,6 +304,14 @@ struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
+  // Wave 4C (DSGB10_DEC_FP4 bit 1): optional decode-only L3 MXFP4 copies of the shared expert (M <= kLowRows)
+  const uint8_t *sh_w1_4 = nullptr, *sh_s1_4 = nullptr, *sh_w3_4 = nullptr, *sh_s3_4 = nullptr;
+  const uint8_t *sh_w2_4 = nullptr, *sh_s2_4 = nullptr;
+  ScaleCode sh_c1{}, sh_c3{}, sh_c2{};
+  // Wave 6J: when true, routed w1/w3/w2/s1/s3/s2 use ALDRISE 16U4_ALIGN16B W73 layout
+  // (credited to Aldrise/aldrise-dsv41-spark, Apache-2.0); shared expert stays in L3.
+  bool w73 = false;
+  int w73_E = 0;
 };
 
 struct MoeCfg {
@@ -288,24 +324,7 @@ struct MoeCfg {
                          // measured the same as the static schedule in the decode chain (docs/engine.md).
   int up16 = 4, down16 = 2;  // 9..16 rows: variants from moe.cu's run_moe16 lists (tensor cores only); the
                              // fastest pair at 9, 12 and 16 rows (README, 9-16 rows)
-  bool compact = false;      // true: main-model top-6 distinct experts (7-slot single-fold k_moe_down_compact)
-  bool compact3 = false;     // true: DSpark top-3 distinct experts (4-slot single-fold k_moe_down_compact)
-  const RouteUnion* route_u = nullptr;  // optional precomputed union (PreUnion=true)
-  int up_pred = -1;          // -1: DSGB10_MOE_UP_PRED (default 0), 0: off, 1: predicated activation loads
-  int down_geom = -1;        // -1: DSGB10_DOWN_GEOM (default 0,0,0), 0: off, 1: R=7 (M=5..8/r16), 2: R=7 all M>=2
-  int fused_r16 = -1;        // -1: DSGB10_FUSED_MOE (default 12), 0: force separate, 1: force fused
 };
-
-// Per-device attribute setup for compact MoE kernels (safe to call ahead of CUDA graph capture).
-void moe_init();
-
-// Parsed DSGB10_DOWN_GEOM=small,r16,wide (default 0,0,0).
-struct DownGeomCfg {
-  int small = 0;
-  int r16 = 0;
-  int wide = 0;
-};
-DownGeomCfg moe_down_geom();
 
 size_t moe_workspace_bytes();
 // The workspace of a call of M rows, with RB = row_budget(M) (tests read moe_up's output from it): hq
@@ -326,14 +345,29 @@ void moe(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const floa
 // (c1 / c3, c2; the same bits either way).
 size_t moe_rows_workspace_bytes();
 void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, const MoeWeights& w, void* ws,
-              float* y, cudaStream_t st, int gq = 0, int down_rg32 = -1, int down_geom_wide = -1);
+              float* y, cudaStream_t st, int gq = 0);
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st,
                 int* idx_out = nullptr, float* wts_out = nullptr, const int* oea_sess = nullptr,
-                const int* oea_rows = nullptr, int oea_row0 = 0);
+                const int* oea_rows = nullptr, int oea_row0 = 0, const int32_t* dsml_tokens = nullptr,
+                const int32_t* dsml_pos_in = nullptr, const int32_t* dsml_slot_in = nullptr,
+                const int32_t* dsml_sess_in = nullptr, const int32_t* dsml_state = nullptr, int dsml_max_units = 0);
+// Wave 5K: Shared-expert Walsh-Hadamard H_32 helpers (0 ABI change to MoeWeights/MoeCfg/moe_routed).
+void silu_mul_mxf4_had(const float* gs, const float* us, int M, int inter, bool had, uint8_t* hq, uint8_t* hs,
+                       cudaStream_t st);
+void moe_sh_had(const uint8_t* xq, const uint8_t* xs, const uint8_t* sh_xq, const uint8_t* sh_xs, int M,
+                const int* idx, const float* wts, const MoeWeights& w, void* ws, float* y, MoeCfg cfg,
+                cudaStream_t st);
+void moe_routed_sh_had(const uint8_t* xq, const uint8_t* xs, const uint8_t* sh_xq, const uint8_t* sh_xs, int M,
+                       const float* logits, const float* bias, int E, float route_scale, const MoeWeights& w,
+                       void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out = nullptr,
+                       float* wts_out = nullptr, const int* oea_sess = nullptr, const int* oea_rows = nullptr,
+                       int oea_row0 = 0, const int32_t* dsml_tokens = nullptr, const int32_t* dsml_pos_in = nullptr,
+                       const int32_t* dsml_slot_in = nullptr, const int32_t* dsml_sess_in = nullptr,
+                       const int32_t* dsml_state = nullptr, int dsml_max_units = 0);
 // exact: oea_sess / oea_rows (device memory: the step's row -> session table [rows] and its row count, read when the
 // kernel runs): DSGB10_OEA's re-routing then applies only to a call whose rows (the step's rows oea_row0 ..) are of
 // two or more sessions. Null: to every call of MINROWS rows, as before.
@@ -344,17 +378,23 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
 // FP8 x FP8 block-scaled GEMM: y = bf16(act_quant(x) W^T) per segment (several matrices sharing
 // the input, e.g. wq_a + wkv). Every N must be a multiple of 64, K of 64. Weights tiled by tile_fp8.
 void gemm_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K, cudaStream_t st);
+// Wave 4P: Blackwell sm_121a TMA (UTMALDG + mbarrier + stmatrix) dispatch flag.
+// DSGB10_PF_TMA: 0 = force LDGSTS, 1 = force TMA (eligible shapes), unset (-1) = auto (FP8 M>=1024, MXFP4 M>=128).
+int pf_tma_mode();
+void set_pf_tma_override(int mode);  // -1: env, 0: off, 1: force on
+bool gemm_fp8_tma_variant_p(const uint8_t* xq, const uint8_t* xs, int M, const Fp8Seg* segs, int nseg, int K,
+                            cudaStream_t st, int variant);  // 0 = LDGSTS, 1 = TMA (A2D + B4D + STSM)
 // out = bf16(((p0 + p1) + p2) + p3), fp32 sums of the bf16 partials p_k = part + k * slot (n elements
 // each, n a multiple of 8), rounded once: the reduce-scatter's sum, for partials made on one rank.
 void sum4_bf16_p(const __nv_bfloat16* part, size_t slot, size_t n, __nv_bfloat16* out, cudaStream_t st);
-// Fused 4-rank wo_b GEMM + rank-order bf16 sum4 (bit-exact with 4x gemm_fp8_p + sum4_bf16_p; zero p.part DRAM).
-void gemm_fp8_sum4_p(const uint8_t* xq0, const uint8_t* xs0, size_t xq_rank_stride, size_t xs_rank_stride,
-                     int M, const uint8_t* W0, const uint8_t* S0, size_t w_rank_stride, size_t s_rank_stride,
-                     int N, int K, __nv_bfloat16* out, cudaStream_t st, int variant = 0);
 // The shared expert's w1/w3 (each [N][K], N a multiple of 64) with SwiGLU, bf16 rounding and act_quant
 // fused: hq [M][N] e4m3, hs [M][N/32] ue8m0, ready for w2's gemm_fp8_p.
 void gemm_fp8_swiglu_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
                        const uint8_t* w3, const uint8_t* s3, int N, int K, uint8_t* hq, uint8_t* hs, cudaStream_t st);
+// Wave 6 Phase N4g: slice-mapped SwiGLU FP8 GEMM (reads w1/w3 once across interleaved AG slices).
+void gemm_fp8_swiglu_sliced_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* w1, const uint8_t* s1,
+                              const uint8_t* w3, const uint8_t* s3, int N, int K, uint8_t* hq, uint8_t* hs,
+                              int a_slice_rows, int a_slice_stride, cudaStream_t st);
 // bf16 x bf16 GEMM, fp32 out: y [M][N] = x W^T, W in the bf16 GEMV layout (N a multiple of 32).
 void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, float* y, cudaStream_t st);
 // The same on plain row-major bf16 weights (attn::gemv_bf16's contract, e.g. the compressor's wkv /
@@ -362,26 +402,12 @@ void gemm_bf16_p(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K, 
 // per pipeline stage as gemm_bf16_p; round_bf16 rounds the outputs to bf16 values. N0, N multiples of 64.
 void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, const uint16_t* W1, int N0, int N,
                       float* y0, float* y1, bool round_bf16, cudaStream_t st);
-// Pure-FP8 block-diagonal wo_a consuming pre-quantized FP8 attention output (o8q/o8s -> oq/os).
-void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
-                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st);
-// Pre-quantized block-diagonal FP8 wo_a (128x256 tile when N%256==0 && group_rows%256==0 && M>=256, else 128x128).
-void gemm_woa_fp8_pq_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
-                       int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st);
-// Single-launch 4-rank pre-quantized block-diagonal FP8 wo_a (2 CTAs/SM 16w/SM pipelined K-loop, 0-bit identical).
-void gemm_woa_fp8_pq_multi_p(const uint8_t* xq0, const uint8_t* xs0, size_t xq_rk_stride, size_t xs_rk_stride, int M,
-                             const uint8_t* const* W, const uint8_t* const* S, int n_ranks, int N, int K,
-                             int group_rows, uint8_t* q0, uint8_t* qs0, size_t q_rk_stride, size_t qs_rk_stride,
-                             cudaStream_t st);
 // wo_a as in gemv_woa (FP8 widened exactly to bf16, block-diagonal, bf16 MMA): y bf16 [M][N] and/or
 // act_quant(y) into q/qs. N and group_rows multiples of 128.
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
-// Split-half wo_a: computes 4 * split_h rows (rows [r*split_q + split_off, +split_h) for r=0..3) packed
-// contiguously into q/qs so alltoall_rows overlaps with the second half of wo_a.
-void gemm_woa_split_p(const __nv_bfloat16* x, int split_q, int split_off, int split_h, int M_total,
-                      const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
-                      uint8_t* q, uint8_t* qs, cudaStream_t st);
+void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st, bool fp4_out = false);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.
@@ -393,6 +419,7 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
 // pick's output rounded to bf16, then per row summed in expert-id order in fp32, shared expert last.
 // ws: moe_prefill_workspace_bytes(M, E) bytes (no initialisation needed).
 size_t moe_prefill_workspace_bytes(int M, int E);
+__nv_bfloat16* moe_prefill_shout(void* ws, int M, int E);
 // Benchmark hook: tile-configuration variants of the prefill kernels (0 = the defaults; down: 1 =
 // separate combine kernel, 2 = combine fused into the down kernel, 0 = by size; l2: the MoE's L2
 // eviction priorities as bits, see MoePArgs::l2 in prefill.cu, -1 = the default).
@@ -421,12 +448,16 @@ struct MoePCfg {
   int phases = 31;               // 1 bucketing, 2 shared expert, 4 routed up, 8 routed down, 16 combine
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
-  bool l2down = false;           // true when caller follows with moe_down_l2 + moe_l2_combine_rs
-  bool hq_perm = false;          // true when k_moe_up_96x192 writes ldmatrix-permuted hq for k_moe_down_p24a
-  bool decode_wide = true;       // false in prefill so M<=64 prompt prefill stays 0-bit WK=1 identical
+  bool fp4_act = false;          // DSGB10_PF_MOE_FP4: xq/hq in lane-matched MXFP4 (488-TFLOPS mxf4 MMA)
+  const uint8_t* sh_xq4 = nullptr;  // Wave 6A: MXFP4 shared-expert activations (uses w.sh_w1_4/w3_4/w2_4)
+  const uint8_t* sh_xs4 = nullptr;
+  int tile_rows = 0;                // Wave 11C: 16 or 32 for small-bucket wide decode MoE (0: default 64)
+  int w2_rq = 0;                    // Wave 6 Phase N4i: per-rank Q for multi-part W73 W2 RS bucketing (0: flat)
 };
-void moe_shared_rows(const uint8_t* xq, const uint8_t* xs, int row0, int nrows, int M, int E,
-                     const MoeWeights& w, void* ws, cudaStream_t st);
+void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
+// Direct launcher for k_gemm_mxf4_k128_p / k_gemm_mxf4_k128_tma (tma_mode: -1 = auto [M>=128], 0 = LDGSTS, 1 = TMA A2D+W4D+S3D).
+void gemm_mxf4_k128_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4,
+                      int N, int K, __nv_bfloat16* y, cudaStream_t st, int tma_mode = -1);
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
@@ -438,71 +469,26 @@ bool moe_prefill_fuses(int M);
 // reduce_scatter_rows_f32 and an fp32 -> bf16 rounding, without the fp32 outputs' trip through
 // memory. One kernel of `blocks` blocks of 256 threads on st, every rank in the same order.
 void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
-// L2-resident column-grouped MoE down + reduce-scatter (reuses the start of moe_ws's dout, 0 extra VRAM).
-// mode 1: ping-pong 2 buffers in persisting L2; mode 2: single persisting L2 buffer + staged DRAM RS.
-int moe_l2_group_cols(int M, int mode, size_t max_persist_bytes);
-float* moe_l2_accum_buf(void* ws, int M, int E);
-void moe_down_l2(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, float* y_grp, cudaStream_t st);
-// Explicit 128-row MoE up / L2-down test hooks (also controlled via DSGB10_PF_UP128 env in moe_prefill/moe_down_l2).
-void moe_prefill_128(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
-                     const MoeWeights& w, void* ws, cudaStream_t st, int phases = 1 | 4, int tord = 0);
-void moe_down_l2_128(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, float* y_grp, cudaStream_t st);
-int moe_up128_mode();
-int moe_down_v2_mode();
-int moe_up_v2_mode();
-void moe_prefill_upv2(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
-                      const MoeWeights& w, void* ws, cudaStream_t st, int phases = 1 | 4, int tord = -1);
-void moe_down_l2_v2(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, void* y_grp, bool fp16_y, cudaStream_t st);
-void moe_l2_stage_bf16_f16(void* ws, int M, int E, int col0, int cols, void* y_grp, __nv_bfloat16* y_stage,
-                           size_t ld_stage, cudaStream_t st);
-void moe_l2_pack_post_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                           void* y_grp, bool fp16_y, cudaStream_t st, int blocks = 48);
-void moe_rs_recv_bf16(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
-                      __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
-void moe_l2_pack_only_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                           void* y_grp, bool fp16_y, uint32_t seq_off, cudaStream_t st, int blocks = 48);
-void moe_rs_post_only_bf16(const comm::DevChannel& ch, int rq, int cols, uint32_t seq_off, cudaStream_t st);
-void moe_rs_wait_bf16(const comm::DevChannel& ch, uint32_t seq_off, cudaStream_t st);
-void moe_rs_reduce_bf16(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
-                        __nv_bfloat16* out, size_t ld_out, uint32_t seq_off, bool do_finish,
-                        cudaStream_t st, int blocks = 16);
-// Wave-2 5B: configurable y_mode (0=FP32 exact, 1=FP16, 2=native Blackwell BF16 atomic) + gcols=320/512 + sub-row direct RS
-void moe_down_l2_v2_ym(const MoeWeights& w, void* ws, int M, int E, int col0, int cols, void* y_grp, int y_mode, cudaStream_t st);
-void moe_l2_stage_bf16_bf16(void* ws, int M, int E, int col0, int cols, void* y_grp, __nv_bfloat16* y_stage,
-                            size_t ld_stage, cudaStream_t st);
-void moe_l2_pack_post_bf16_ym(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                              void* y_grp, int y_mode, cudaStream_t st, int blocks = 48, int r_beg = 0, int r_cnt = 0);
-void moe_l2_pack_only_bf16_ym(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                              void* y_grp, int y_mode, uint32_t seq_off, cudaStream_t st, int blocks = 48,
-                              int r_beg = 0, int r_cnt = 0);
-void moe_rs_reduce_bf16_sub(const comm::DevChannel& ch, int M, int rq, int col0, int cols,
-                            __nv_bfloat16* out, size_t ld_out, uint32_t seq_off, bool do_finish,
-                            cudaStream_t st, int blocks = 16, int r_beg = 0, int r_cnt = 0);
-void moe_l2_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                       float* y_grp, bool last_use, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
-void moe_l2_stage_zero(void* ws, int M, int E, int col0, int cols, float* y_grp, bool last_use, float* y_stage,
-                       size_t ld_stage, cudaStream_t st);
-void moe_stage_rs(const comm::DevChannel& ch, const float* y_stage, size_t ld_stage, int M, int rq, int col0,
-                  int cols, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
-void moe_l2_stage_bf16(void* ws, int M, int E, int col0, int cols, float* y_grp, __nv_bfloat16* y_stage,
-                       size_t ld_stage, cudaStream_t st);
-void moe_stage_rs_bf16(const comm::DevChannel& ch, const __nv_bfloat16* y_stage, size_t ld_stage, int M, int rq,
-                       int col0, int cols, __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 16);
-void moe_combine_rs_bf16(const comm::DevChannel& ch, void* ws, int M, int E, int rq, int col0, int cols,
-                         __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32);
-// Persistent Banded Ordered-Ticket W2 + Direct-MR Reduce-Scatter (DSGB10_PF_W2_DMR=1, default 0).
-bool moe_up96_enabled();
-bool moe_down_p24a_dmr_can(const comm::DevChannel& ch, int M, int rq);
-bool moe_down_p24a_dmr(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
-                       __nv_bfloat16* out, size_t ld_out, cudaStream_t st, cudaStream_t cs, int rs_blocks,
-                       bool ab_remap = false, bool hq_perm = false);
-// Offline verification hooks: direct k_moe_down_p24a (DMR=false -> FP32 y) and k_moe_up_96x192.
-void moe_down_p24a_nodmr(void* ws, int M, int E, const MoeWeights& w, float* y, cudaStream_t st,
-                         bool use_tma = true, bool hq_perm = true, bool w2_l2reuse = true, int B = 1);
-void moe_up_96x192_test(const uint8_t* xq, const uint8_t* xs, int M, int E, const MoeWeights& w, void* ws,
-                        cudaStream_t st, bool use_tma, bool hq_perm);
-void moe_prefill_ws_ptrs(void* ws, int M, int E, uint8_t** hq, uint8_t** hs, __nv_bfloat16** shout);
+                    __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
+                    const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
+void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
+                         int cols, cudaStream_t st, bool fp4_act = false);
+void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
+                  const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
+                  size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks = 32);
+// Wave 6 Phase K: W73 (16U4_ALIGN16B + ldmatrix.m8n16.x4.b4x16_p64) prefill MoE down + optional
+// fused DevChannel Reduce-Scatter (Apache-2.0 kernel design credited to Aldrise/aldrise-dsv41-spark).
+void moe_prefill_w73_down_flat(void* ws, int M, int E, const MoeWeights& w, const __nv_bfloat16* ws_shout,
+                               __nv_bfloat16* out, cudaStream_t st);
+struct W73HcPost {
+  const __nv_bfloat16* mid = nullptr;  // [n_own][4 * 5120] residual stream before FFN post
+  const float* f_post = nullptr;       // [n_own][4]
+  const float* f_comb = nullptr;       // [n_own][16] (row-major [k][j] matching hc_boundary_r4_smem)
+  __nv_bfloat16* x_out = nullptr;      // [n_own][4 * 5120] output residual stream (if non-null, fuse hc_post_comb!)
+};
+void moe_prefill_w73_down_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, const MoeWeights& w,
+                             const __nv_bfloat16* sh_sub, bool add_ws_shout, __nv_bfloat16* out, size_t ld_out,
+                             cudaStream_t st, W73HcPost hc_post = {});
 
 // ---- the decode step's L2 prefetch (l2pf.cu) ------------------------------------------------------
 // While a collective, or the attention, leaves DRAM idle, a side stream prefetches into L2 the weights the
@@ -525,8 +511,7 @@ struct L2pfState {  // device memory: how far a layer's windows got (they run in
 // 4 its all-reduce. arrived, finished: the ring's counters (comm::DevChannel::ready and ::seq), which end the
 // prefetch once the window's collective has arrived; nullptr for the attention.
 void l2pf_window(const L2pfTarget (&t)[kL2pfTargets], int layer, int window, int R, const unsigned long long* arrived,
-                 const unsigned long long* finished, L2pfState* state, cudaStream_t s, int n_colls = 1,
-                 const uint8_t* skip_ix = nullptr);
+                 const unsigned long long* finished, L2pfState* state, cudaStream_t s);
 // DSGB10_L2PF=SPEC or @FILE (unset: the kernel and launches above, unchanged). With it, every window
 // launches k_l2pf2, which takes its plan (targets) and budgets by row class from device memory, so a running engine
 // can be switched (a paired measurement in one engine start): l2pf_tune_poll() re-reads FILE when it changes.
@@ -547,5 +532,30 @@ void l2pf_tune_env(int rank);
 void l2pf_tune_poll();
 void l2pf_tune_tick();  // every 8th call polls (a decode step's launch, on every rank)
 bool l2pf_tuned();
+
+
+// ---- Wave 5 Track C: Bit-exact lossless FP8 (e4m3) dense weight codec (w5c_codec.cuh + gemv_fp8.cu) ----
+// Encodes tile_fp8-laid-out W [N][K] (N % 8 == 0, K % 64 == 0) into a compressed buffer X (cudaMalloc'd,
+// *bytes; *raw verbatim fallback tiles; synchronous). fp8x_check counts 16-byte lane segments where decoded
+// X differs from W (0 = bit-exact). gemv_fp8x_f32 computes gemv_fp8w_f32's exact fp32 bits while streaming X.
+uint8_t* fp8x_encode(const uint8_t* W, int N, int K, size_t* bytes, int* raw, cudaStream_t st);
+uint64_t fp8x_check(const uint8_t* X, const uint8_t* W, int N, int K, cudaStream_t st);
+void gemv_fp8x_f32(const __nv_bfloat16* x, int M, const uint8_t* X, const uint8_t* S, int N, int K, float* yf,
+                   GemvCfg cfg, cudaStream_t st);
+// Wave 5L: Wide lossless FP8X MXFP8 x FP8X -> BF16 GEMM (0-bit diff vs gemm_fp8_p for M = 9..128).
+struct Fp8xWideSeg {
+  const uint8_t* X;
+  const uint8_t* S;
+  __nv_bfloat16* y;
+  int N;
+  int ld = 0;  // 0 => N
+};
+void gemm_fp8x_bf16(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* X, const uint8_t* S,
+                    __nv_bfloat16* y, int N, int K, cudaStream_t st, int ld = 0);
+void gemm_fp8x_multi_bf16(const uint8_t* xq, const uint8_t* xs, int M, const Fp8xWideSeg* segs, int nseg, int K,
+                          cudaStream_t st);
+int wide_fp8x_max_m();
+bool wide_fp8x_enabled(int M);
+void set_wide_fp8x_override(int mode);  // -1: env, 0: off, 1: force on up to wide_fp8x_max_m()
 
 }  // namespace dsk

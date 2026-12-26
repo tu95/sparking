@@ -2,8 +2,8 @@
 // docs/engram.md). For each Engram layer, rank r gets its quarter of the layer's table, the rows
 // [rows*r/4, rows*(r+1)/4), as 264-byte records (the row's 256 e4m3 weight bytes, then its 8 ue8m0
 // scale bytes) behind a 4096-byte header: six little-endian u64 (the magic "DSV41EN1", the layer, lo,
-// hi (exclusive), the table's rows, 264), then zeros. That is the standard TP=4 shard layout,
-// producing deterministic byte-exact shards for each rank.
+// hi (exclusive), the table's rows, 264), then zeros. That is the MiaAI kit's shard layout (its
+// scripts/pack_engram.py with --tp 4), and the output is byte for byte the kit's shards.
 //
 //   engram_pack <checkpoint-dir> <out-dir> <rank> [--layer L] [--rows A:B]
 //

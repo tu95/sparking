@@ -22,7 +22,7 @@ __device__ __forceinline__ void mma_e4m3_e4m3(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
-// Hardware ue8m0 scale byte selector {BID, 0} for both A and B (eliminates shift+mask & WAR stalls).
+// Wave 13: Hardware ue8m0 scale byte selector {BID, 0} (eliminates SHF.R.U32.HI + WAR stall bubbles).
 template <int BID>
 __device__ __forceinline__ void mma_e4m3_e4m3_b(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
@@ -86,23 +86,73 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
-// Same with hardware byte_id selectors for packed 4-byte ue8m0 scales (zero shift/mask per MMA).
-template <uint16_t BID_A, uint16_t BID_B>
-__device__ __forceinline__ void mma_e4m3_e2m1_bid(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                                  uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
-  asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
-      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(BID_A), "h"((uint16_t)0),
-        "r"(sfb), "h"(BID_B), "h"((uint16_t)0));
+// Hardware ue8m0 scale byte selector {0,0} for A and {BID,0} for B (e4m3 x e2m1, eliminates shift+mask on packed B scales).
+template <int BID>
+__device__ __forceinline__ void mma_e4m3_e2m1_b(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  if constexpr (BID == 0) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 1) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{1,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else if constexpr (BID == 2) {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{2,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  } else {
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{3,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  }
 }
 
-// Eight packed e2m1 nibbles (32 bits) -> two 4-byte registers b0, b1 with values in bits 5:2 (4 insns vs 10).
-__device__ __forceinline__ void e2m1x8_expand(uint32_t pk, uint32_t& b0, uint32_t& b1) {
-  const uint32_t lo = (pk & 0x0F0F0F0Fu) << 2;
-  const uint32_t hi = (pk & 0xF0F0F0F0u) >> 2;
-  b0 = __byte_perm(lo, hi, 0x5140u);
-  b1 = __byte_perm(lo, hi, 0x7362u);
+// Blackwell native 488-TFLOPS MXFP4 x MXFP4 (m16n8k64, scale_vec::2X, ue8m0 block-32 scales).
+__device__ __forceinline__ void mma_mxf4_k64(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+
+__device__ __forceinline__ uint32_t e2m1x2_pack(float lo, float hi) {
+  uint32_t q;
+  asm("{.reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b;}" : "=r"(q) : "f"(hi), "f"(lo));
+  return q;
+}
+
+__device__ __forceinline__ uint32_t act_scale_byte_fp4(float amax) {
+  float v = fmaxf(amax, 1e-6f) * (1.0f / 6.0f);
+  uint32_t b = __float_as_uint(v);
+  uint32_t e = ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0);
+  return e < 1u ? 1u : (e > 254u ? 254u : e);
+}
+
+// Quantize 32 floats across one warp into 4 uint32_t packed e2m1 words matching MoE B-weight L3 layout:
+// word[t] (t=0..3) holds linear nibbles [8t..8t+7], plus 1 ue8m0 scale byte.
+__device__ __forceinline__ void warp_quant_mxf4_perm(float v, uint32_t* out4, uint8_t* out_sc) {
+  const int lane = threadIdx.x & 31;
+  float amax = fabsf(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const uint32_t ex = act_scale_byte_fp4(amax);
+  const float inv = __uint_as_float((254u - ex) << 23);
+  const float qv = v * inv;
+  const float qv_hi = __shfl_xor_sync(0xffffffffu, qv, 1);
+  const uint32_t p2 = e2m1x2_pack(qv, qv_hi);
+  const uint32_t b0 = __shfl_sync(0xffffffffu, p2, 8 * lane + 0);
+  const uint32_t b1 = __shfl_sync(0xffffffffu, p2, 8 * lane + 2);
+  const uint32_t b2 = __shfl_sync(0xffffffffu, p2, 8 * lane + 4);
+  const uint32_t b3 = __shfl_sync(0xffffffffu, p2, 8 * lane + 6);
+  if (lane < 4) out4[lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  if (lane == 0) *out_sc = (uint8_t)ex;
 }
 
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
@@ -119,13 +169,25 @@ __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
   uint32_t p = __byte_perm(v16, 0, 0x1100);  // bytes: b0 b0 b1 b1
   return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
 }
-__device__ __forceinline__ uint32_t e2m1x4_expand_hi(uint32_t v32) {
-  uint32_t p = __byte_perm(v32, 0, 0x3322);  // bytes: b2 b2 b3 b3 (zero shift!)
-  return ((p << 2) & 0x003C003Cu) | ((p >> 2) & 0x3C003C00u);
-}
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).
 __device__ __forceinline__ float ue8m0_to_f32(uint32_t e) { return __uint_as_float(e << 23); }
+
+__device__ __forceinline__ float e4m3_to_f32(uint32_t b8) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t)(b8 & 0xFFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
+
+__device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
+  uint32_t h2;
+  asm("{ .reg .b8 b, z; mov.b16 {b, z}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(h2) : "h"((uint16_t)(nib & 0xFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
 
 // The reference's per-32 activation scale: 2^ceil(log2(amax / 448)) with amax clamped at 1e-4,
 // computed from fp32 bits like the tilelang kernel. Returns the ue8m0 byte.
@@ -143,11 +205,11 @@ __device__ __forceinline__ uint32_t quant_e4m3(float x, uint32_t e) {
   return (uint32_t)__nv_cvt_float_to_fp8(q, __NV_SATFINITE, __NV_E4M3);
 }
 
-// Vectorized hardware 4x float -> 4x e4m3 pack (100% bit-exact with quant_e4m3).
+// Wave 13: Vectorized hardware 4x float -> 4x e4m3 pack (100% bit-exact with quant_e4m3).
 __device__ __forceinline__ uint32_t e4m3x4_hw(float a, float b, float c, float d, float inv) {
   uint16_t lo, hi;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(__fmul_rn(b, inv)), "f"(__fmul_rn(a, inv)));
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(__fmul_rn(d, inv)), "f"(__fmul_rn(c, inv)));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b * inv), "f"(a * inv));
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(d * inv), "f"(c * inv));
   return (uint32_t)lo | ((uint32_t)hi << 16);
 }
 
@@ -197,7 +259,7 @@ __device__ __forceinline__ uint32_t ldg_stream32_sel(uint32_t flags, uint32_t ma
 }
 __device__ __forceinline__ uint4 ldg_stream128(const void* p) {
   uint4 r;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                : "l"(p));
   return r;
@@ -209,31 +271,9 @@ __device__ __forceinline__ uint64_t l2_policy_ef() {
 }
 __device__ __forceinline__ uint4 ldg_ef128(const void* p, uint64_t pol) {
   uint4 r;
-  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+  asm volatile("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                : "l"(p), "l"(pol));
-  return r;
-}
-__device__ __forceinline__ uint4 ldg_routed128(const void* p) {
-  return ldg_ef128(p, l2_policy_ef());
-}
-__device__ __forceinline__ uint32_t ldg_routed32(const void* p) {
-  uint32_t r;
-  const uint64_t pol = l2_policy_ef();
-  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-               : "=r"(r)
-               : "l"(p), "l"(pol));
-  return r;
-}
-__device__ __forceinline__ uint32_t ldg_routed32_sel(uint32_t flags, uint32_t mask, const void* a, const void* b) {
-  uint32_t r;
-  const uint64_t pol = l2_policy_ef();
-  asm volatile(
-      "{\n .reg .pred q;\n .reg .b32 m;\n and.b32 m, %1, %2;\n setp.ne.b32 q, m, 0;\n mov.u32 %0, 0;\n"
-      " @q ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%3], %5;\n"
-      " @!q ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%4], %5;\n}"
-      : "=r"(r)
-      : "r"(flags), "r"(mask), "l"(a), "l"(b), "l"(pol));
   return r;
 }
 __device__ __forceinline__ float ldg_ef32(const void* p, uint64_t pol) {
@@ -467,7 +507,7 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
 // keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
 __device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
                                                const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
-  constexpr int kPer = 16, kMaxP = 16;
+  constexpr int kPer = 16;
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
 #pragma unroll
@@ -483,10 +523,10 @@ __device__ __forceinline__ void router_row_oea(const float* logits, const float*
       sc[j] = sqrtf(l > 20.f ? l : log1pf(expf(l)));
       key[j] = sc[j] + key[j];
     }
-  int ids[kMaxP];
-  float scs[kMaxP];
-  for (int k = 0; k < kMaxP; ++k) {
-    if (k >= kp) break;
+  // Store top-kp in warp lanes 0..kp-1 (zero thread-local stack, bit-exact with ids[kMaxP]/scs[kMaxP]).
+  int my_id = 0;
+  float my_sc = 0.f;
+  for (int k = 0; k < kp; ++k) {
     float bv = -INFINITY;
     int bj = 0;
 #pragma unroll
@@ -499,29 +539,46 @@ __device__ __forceinline__ void router_row_oea(const float* logits, const float*
       const int oe = __shfl_xor_sync(0xffffffffu, be, o);
       if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
     }
-    ids[k] = be;
     float s = 0.f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j)
       if (lane + 32 * j == be) s = sc[j], key[j] = -INFINITY;
-    scs[k] = __shfl_sync(0xffffffffu, s, be & 31);
+    const float sb = __shfl_sync(0xffffffffu, s, be & 31);
+    if (lane == k) my_id = be, my_sc = sb;
   }
-  int cid[kTopK];
-  float cs[kTopK];
-  int n = 0;
-  uint32_t used = 0;
-  for (int k = 0; k < k0; ++k) cid[n] = ids[k], cs[n] = scs[k], ++n, used |= 1u << k;
-  for (int k = k0; k < kp && n < kTopK; ++k) {
-    const int e = ids[k];
-    if (e < E && (cmask[e >> 5] >> (e & 31) & 1u)) cid[n] = e, cs[n] = scs[k], ++n, used |= 1u << k;
+  const bool in_core =
+      (lane >= k0) && (lane < kp) && (my_id < E) && (((cmask[my_id >> 5] >> (my_id & 31)) & 1u) != 0u);
+  const uint32_t core_mask = __ballot_sync(0xffffffffu, in_core);
+  const uint32_t rem_mask = __ballot_sync(0xffffffffu, (lane >= k0) && (lane < kp) && !in_core);
+  const int n_core = min(kTopK - k0, __popc(core_mask));
+  int slot = -1;
+  if (lane < k0) {
+    slot = lane;
+  } else if (in_core) {
+    const int cr = __popc(core_mask & ((1u << lane) - 1u));
+    if (k0 + cr < kTopK) slot = k0 + cr;
+  } else if (lane < kp) {
+    const int nr = __popc(rem_mask & ((1u << lane) - 1u));
+    if (k0 + n_core + nr < kTopK) slot = k0 + n_core + nr;
   }
-  for (int k = k0; k < kp && n < kTopK; ++k)
-    if (!(used >> k & 1u)) cid[n] = ids[k], cs[n] = scs[k], ++n;
-  const float sum = (((cs[0] + cs[4]) + cs[2]) + ((cs[1] + cs[5]) + cs[3])) + 1e-20f;
-  id_out = 0, w_out = 0.f;
+  int cid_l = 0;
+  float cs_l = 0.f;
 #pragma unroll
-  for (int k = 0; k < kTopK; ++k)
-    if (lane == k) id_out = cid[k], w_out = cs[k] / sum * route_scale;
+  for (int k = 0; k < kTopK; ++k) {
+    const int src = __ffs(__ballot_sync(0xffffffffu, slot == k)) - 1;
+    const int sid = __shfl_sync(0xffffffffu, my_id, src);
+    const float ssc = __shfl_sync(0xffffffffu, my_sc, src);
+    if (lane == k) cid_l = sid, cs_l = ssc;
+  }
+  const float c0 = __shfl_sync(0xffffffffu, cs_l, 0);
+  const float c1 = __shfl_sync(0xffffffffu, cs_l, 1);
+  const float c2 = __shfl_sync(0xffffffffu, cs_l, 2);
+  const float c3 = __shfl_sync(0xffffffffu, cs_l, 3);
+  const float c4 = __shfl_sync(0xffffffffu, cs_l, 4);
+  const float c5 = __shfl_sync(0xffffffffu, cs_l, 5);
+  const float sum = (((c0 + c4) + c2) + ((c1 + c5) + c3)) + 1e-20f;
+  id_out = lane < kTopK ? ((unsigned)cid_l < (unsigned)E ? cid_l : lane) : 0;
+  w_out = lane < kTopK ? cs_l / sum * route_scale : 0.f;
 }
 
 }  // namespace dsk

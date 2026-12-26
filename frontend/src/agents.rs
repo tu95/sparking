@@ -1930,9 +1930,11 @@ impl RawGen {
                             continue;
                         }
                         self.kept = self.ids.len();
-                        let tb = self.app.tok.token_bytes(id);
-                        self.gen_bytes.extend_from_slice(tb);
-                        self.gen_ends.push(self.gen_bytes.len());
+                        if self.app.cfg.loop_guard.is_some() {
+                            let tb = self.app.tok.token_bytes(id);
+                            self.gen_bytes.extend_from_slice(tb);
+                            self.gen_ends.push(self.gen_bytes.len());
+                        }
                         if self.stop_ids.contains(&id) {
                             let mut rest = String::new();
                             self.dec.finish(&mut rest);
@@ -2030,9 +2032,11 @@ async fn openai_completions(State(app): State<Arc<App>>, headers: HeaderMap, bod
         Err(e) => return bad_request(format!("Invalid JSON: {e}")),
     };
     drop(body);
-    let c = match parse_raw_completion(&app, &raw) {
-        Ok(c) => c,
-        Err(e) => return bad_request(e),
+    let app_c = app.clone();
+    let c = match tokio::task::spawn_blocking(move || parse_raw_completion(&app_c, &raw)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return bad_request(e),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("tokenize task failed: {e}")),
     };
 
     let pass = match app.gate.enter(&app.engine).await {
@@ -2249,7 +2253,7 @@ async fn get_server_info(State(app): State<Arc<App>>, headers: HeaderMap) -> Res
     let (running, waiting) = app.gate.load();
     let body = json!({
         "engine": "sparking",
-        "version": "v0.2.1-cpp",
+        "version": "v0.4.0-cpp",
         "served_model_name": app.cfg.model_name,
         "max_slots": 16,
         "max_context": max_ctx,
@@ -2283,27 +2287,33 @@ async fn sglang_tokenize(State(app): State<Arc<App>>, headers: HeaderMap, body: 
         Err(e) => return bad_request(format!("Invalid JSON: {e}")),
     };
     let max_len = app.engine.info().map(|i| i.max_context).unwrap_or(1_048_576);
-    let ids = if raw.get("messages").and_then(Value::as_array).is_some() {
-        let p = match prepare(&app.cfg, &raw) {
-            Ok(p) => p,
-            Err(e) => return bad_request(e),
-        };
-        app.tok.encode_prompt(
-            &EncodedPrompt { text: p.prompt, special_spans: p.special_spans },
-            app.cfg.tokenize_threads,
-        )
-    } else {
-        let text = raw
-            .get("prompt")
-            .and_then(Value::as_str)
-            .or_else(|| raw.get("text").and_then(Value::as_str))
-            .unwrap_or("");
-        let add_sp = raw.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(true);
-        if add_sp {
-            app.tok.encode_parallel(text, app.cfg.tokenize_threads)
+    let app_c = app.clone();
+    let ids = match tokio::task::spawn_blocking(move || -> Result<Vec<u32>, String> {
+        if raw.get("messages").and_then(Value::as_array).is_some() {
+            let p = prepare(&app_c.cfg, &raw)?;
+            Ok(app_c.tok.encode_prompt(
+                &EncodedPrompt { text: p.prompt, special_spans: p.special_spans },
+                app_c.cfg.tokenize_threads,
+            ))
         } else {
-            app.tok.encode_plain_parallel(text, app.cfg.tokenize_threads)
+            let text = raw
+                .get("prompt")
+                .and_then(Value::as_str)
+                .or_else(|| raw.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            let add_sp = raw.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(true);
+            Ok(if add_sp {
+                app_c.tok.encode_parallel(text, app_c.cfg.tokenize_threads)
+            } else {
+                app_c.tok.encode_plain_parallel(text, app_c.cfg.tokenize_threads)
+            })
         }
+    })
+    .await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(e)) => return bad_request(e),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("tokenize task failed: {e}")),
     };
     let resp = json!({
         "tokens": ids,
@@ -2342,7 +2352,11 @@ async fn sglang_detokenize(State(app): State<Arc<App>>, headers: HeaderMap, body
         }
         ids.push(id);
     }
-    let text = app.tok.decode(&ids);
+    let app_c = app.clone();
+    let text = match tokio::task::spawn_blocking(move || app_c.tok.decode(&ids)).await {
+        Ok(t) => t,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("detokenize task failed: {e}")),
+    };
     (StatusCode::OK, [("content-type", "application/json")], json!({"text": text}).to_string()).into_response()
 }
 

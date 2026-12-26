@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace fe {
 
@@ -14,12 +15,16 @@ enum MsgType : uint16_t {
   // front-end -> rank 0
   kHello = 0x01,    // HelloFe
   kSubmit = 0x02,   // SubmitHeader, uint32 stop_ids[n_stop_ids], uint32 prompt[n_prompt]
-  kCancel = 0x03,   // Cancel
-  kRelease = 0x04,  // Release
+  kCancel = 0x03,       // Cancel
+  kRelease = 0x04,      // Release
+  kJumpForward = 0x05,  // JumpForwardHeader, uint32 tokens[n_tokens]
+  kTokenMask = 0x06,    // TokenMaskHeader, uint32 words[n_words] (0 = clear, 4040 = 129280-vocab bitset)
+  kPrewarm = 0x07,      // Prewarm (8 bytes LE: session_id)
   // rank 0 -> front-end
   kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
   kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
   kDone = 0x83,         // DoneHeader, char error[error_len]
+  kPromptLogprobs = 0x84,  // PromptLogprobsHeader, float logprobs[count]
 };
 
 struct FrameHeader {
@@ -44,6 +49,12 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  // Wave 11: force exact sampling (disable RELAX_P) for structured JSON (response_format: json_object/json_schema).
+  kFlagExact = 32,
+  // Wave 12: opt-in R5-A@300 recurrent-depth looping (d=2; default d=1 untouched).
+  kFlagLoop = 64,
+  // Exact teacher-forced prompt token logprobs during cold non-CED prefill (emits kPromptLogprobs).
+  kFlagPromptLogprobs = 128,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -84,6 +95,32 @@ struct Release {
   uint64_t session_id;
 };
 
+enum JumpForwardFlags : uint32_t {
+  kJfDraft = 1,  // advisory lossless multi-token draft hint (target verifies every token!)
+};
+
+constexpr uint32_t kMaxJumpForwardTokens = 64;
+
+struct JumpForwardHeader {
+  uint64_t req_id;
+  uint32_t n_tokens;  // 1..64
+  uint32_t flags;     // JumpForwardFlags
+};
+
+// Wave 5 Track N: real-time vocab bitset token mask (0x06) and multi-turn session prewarm (0x07).
+constexpr uint32_t kVocabMaskSize = 129280u;
+constexpr uint32_t kTokenMaskWords = (kVocabMaskSize + 31u) / 32u;  // 4040 words (16160 bytes)
+
+struct TokenMaskHeader {
+  uint64_t req_id;
+  uint32_t n_words;  // 0 = clear mask, 4040 = full 129280-vocab allowed-token bitset
+  uint32_t flags;    // reserved (0)
+};
+
+struct Prewarm {
+  uint64_t session_id;
+};
+
 struct HelloEngine {
   uint32_t version;
   uint32_t max_context;   // prompt + output tokens per request
@@ -107,6 +144,12 @@ struct TokensHeader {
 struct TopLogprob {
   uint32_t id;
   float logprob;
+};
+
+struct PromptLogprobsHeader {
+  uint64_t req_id;
+  uint32_t offset;  // starting prompt token index (>= 1; token 0 has no prior context)
+  uint32_t count;   // number of float logprobs following this header
 };
 
 enum DoneReason : uint32_t {
@@ -138,8 +181,70 @@ static_assert(offsetof(SubmitHeader, n_prompt) == 64);
 static_assert(sizeof(HelloEngine) == 24);
 static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
+static_assert(sizeof(PromptLogprobsHeader) == 16);
 static_assert(sizeof(ImageSpan) == 16);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
+static_assert(sizeof(JumpForwardHeader) == 16);
+static_assert(offsetof(JumpForwardHeader, req_id) == 0);
+static_assert(offsetof(JumpForwardHeader, n_tokens) == 8);
+static_assert(offsetof(JumpForwardHeader, flags) == 12);
+static_assert(kTokenMaskWords == 4040u);
+static_assert(sizeof(TokenMaskHeader) == 16);
+static_assert(offsetof(TokenMaskHeader, req_id) == 0);
+static_assert(offsetof(TokenMaskHeader, n_words) == 8);
+static_assert(offsetof(TokenMaskHeader, flags) == 12);
+static_assert(sizeof(Prewarm) == 8);
+static_assert(offsetof(Prewarm, session_id) == 0);
+
+// Validate and decode a kJumpForward frame payload (bytes after FrameHeader).
+// Checks exact payload size == sizeof(JumpForwardHeader) + n_tokens * 4, 1 <= n_tokens <= 64,
+// and every token id < vocab_size. Returns false on malformed/OOB frames without writing outputs.
+inline bool decode_jump_forward(const void* payload, size_t payload_size, uint32_t vocab_size,
+                                JumpForwardHeader* out_hdr, int32_t* out_tokens) {
+  if (!payload || !out_hdr || !out_tokens || payload_size < sizeof(JumpForwardHeader)) return false;
+  JumpForwardHeader hdr{};
+  std::memcpy(&hdr, payload, sizeof(hdr));
+  if (hdr.n_tokens < 1 || hdr.n_tokens > kMaxJumpForwardTokens) return false;
+  const size_t expected = sizeof(JumpForwardHeader) + (size_t)hdr.n_tokens * sizeof(uint32_t);
+  if (payload_size != expected) return false;
+  const char* tok_bytes = static_cast<const char*>(payload) + sizeof(JumpForwardHeader);
+  for (uint32_t i = 0; i < hdr.n_tokens; ++i) {
+    uint32_t tid = 0;
+    std::memcpy(&tid, tok_bytes + (size_t)i * sizeof(uint32_t), sizeof(uint32_t));
+    if (tid >= vocab_size) return false;
+    out_tokens[i] = static_cast<int32_t>(tid);
+  }
+  *out_hdr = hdr;
+  return true;
+}
+
+// Validate and decode a kTokenMask (0x06) frame payload (bytes after FrameHeader).
+// Accepts only n_words == 0 (clear) or n_words == kTokenMaskWords (4040) with exact payload length.
+// When n_words == kTokenMaskWords and out_words != nullptr, copies 4040 uint32 words (LE).
+inline bool decode_token_mask(const void* payload, size_t payload_size, TokenMaskHeader* out_hdr,
+                              uint32_t* out_words = nullptr) {
+  if (!payload || !out_hdr || payload_size < sizeof(TokenMaskHeader)) return false;
+  TokenMaskHeader hdr{};
+  std::memcpy(&hdr, payload, sizeof(hdr));
+  if (hdr.n_words != 0u && hdr.n_words != kTokenMaskWords) return false;
+  const size_t expected = sizeof(TokenMaskHeader) + (size_t)hdr.n_words * sizeof(uint32_t);
+  if (payload_size != expected) return false;
+  if (hdr.n_words != 0u && out_words != nullptr) {
+    const char* word_bytes = static_cast<const char*>(payload) + sizeof(TokenMaskHeader);
+    std::memcpy(out_words, word_bytes, (size_t)hdr.n_words * sizeof(uint32_t));
+  }
+  *out_hdr = hdr;
+  return true;
+}
+
+// Validate and decode a kPrewarm (0x07) frame payload (bytes after FrameHeader).
+inline bool decode_prewarm(const void* payload, size_t payload_size, Prewarm* out) {
+  if (!payload || !out || payload_size != sizeof(Prewarm)) return false;
+  Prewarm pw{};
+  std::memcpy(&pw, payload, sizeof(pw));
+  *out = pw;
+  return true;
+}
 
 }  // namespace fe

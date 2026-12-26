@@ -37,7 +37,7 @@ inline constexpr size_t kMaxMonitorToolCalls = 32;
 struct ClusterInfo {
     std::string engine_name = "sparking";
     std::string model_name = "deepseek-v4.1-flash";
-    std::string version = "v0.2.1";
+    std::string version = "v0.4.0";
     std::string commit;
     std::string gpu_name = "4× NVIDIA GB10 (SM121)";
     std::string cuda_version = "13.5";
@@ -273,6 +273,7 @@ public:
     std::string render_prometheus(bool engine_up) const;
 
     // ---- Pricing & Totals ----
+    void set_totals_path(std::string path);
     void set_pricing(double in_per_m, double out_per_m,
                      std::optional<double> cw_per_m, std::optional<double> ch_per_m);
     void reset_totals();
@@ -400,9 +401,11 @@ private:
 
     void sampler_loop();
     void cluster_probe_loop();
-    static NodeGpuSample probe_node_gpu(const ClusterNode& node);
+    static NodeGpuSample probe_node_gpu(const ClusterNode& node, const std::atomic<bool>* stop_flag = nullptr);
     void poll_log_tail(TailState& ts);
-    void parse_engine_log_line(const std::string& line);
+    void parse_engine_log_line(const std::string& line, bool count_completions = true);
+    void load_totals_locked();
+    void persist_totals();
     void probe_static_hardware();
     SysSample read_sys_sample();
 
@@ -503,12 +506,20 @@ private:
     uint64_t state_seq_ = 0;
 
     // Background sampler & cluster hardware probe threads
+    std::mutex lifecycle_mu_;
     std::atomic<bool> sampler_stop_{false};
     std::thread sampler_thread_;
     std::thread cluster_probe_thread_;
     TailState rank_tail_;
     TailState front_tail_;
     std::mutex tail_cfg_mu_;
+
+    // Persistent cumulative totals state (atomic 0600 JSON)
+    std::string totals_path_;
+    bool totals_loaded_from_disk_ = false;
+    uint64_t persisted_rank_log_inode_ = 0;
+    uint64_t persisted_rank_log_offset_ = 0;
+    std::mutex totals_io_mu_;
 };
 
 }  // namespace dswebui

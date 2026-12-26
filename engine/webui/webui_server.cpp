@@ -36,6 +36,8 @@ constexpr const char* kPromContentType = "text/plain; version=0.0.4; charset=utf
 constexpr size_t kMaxStaticFileBytes = 4ULL * 1024 * 1024;    // 4 MiB max per static asset
 constexpr size_t kMaxControlBodyBytes = 2ULL * 1024 * 1024;   // 2 MiB max WebUI control POST body
 constexpr size_t kMaxGatewayBodyBytes = 64ULL * 1024 * 1024;  // 64 MiB max /v1/* multimodal API body
+constexpr size_t kMaxTotalInflightProxyBodyBytes = 256ULL * 1024 * 1024;  // 256 MiB aggregate cap across concurrent proxy workers
+constexpr size_t kMaxEventLogBodyBytes = 2ULL * 1024 * 1024;  // 2 MiB cap for /api/event_logging/batch
 constexpr size_t kMaxBenchPromptBytes = 12ULL * 1024 * 1024;  // 12 MiB hard cap per bench prompt (covers 1M ctx)
 constexpr size_t kMaxSseLineBytes = 256ULL * 1024;            // 256 KiB cap on upstream SSE line buffer
 constexpr size_t kMaxUpstreamMetricsBytes = 64ULL * 1024;     // 64 KiB cap on scraped /metrics
@@ -136,7 +138,8 @@ bool read_regular_file_bounded(const std::filesystem::path& p, size_t max_bytes,
 
 bool is_valid_api_key_value(std::string_view k) {
     if (k.size() < 8 || k.size() > 128) return false;
-    for (unsigned char c : k) {
+    for (char ch : k) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < 0x21 || c > 0x7E) return false;
     }
     return true;
@@ -343,7 +346,7 @@ bool atomic_write_pd_policy_file(const std::string& path, const PdPolicyData& p,
         "mode=%s\npiggy_max=%d\nmin_steps=%d\nmax_pause_ms=%d\nburst_steps=%d\n",
         p.mode.c_str(), p.piggy_max, p.min_steps, p.max_pause_ms, p.burst_steps);
     size_t off = 0;
-    const size_t total = len > 0 ? static_cast<size_t>(len) : 0;
+    const size_t total = (len > 0) ? std::min<size_t>(static_cast<size_t>(len), sizeof(buf) - 1) : 0;
     while (off < total) {
         ssize_t n = ::write(fd, buf + off, total - off);
         if (n < 0) {
@@ -418,13 +421,79 @@ void send_error(httplib::Response& res, int status, const std::string& msg,
     send_json(res, status, ojson{{"error", std::move(err)}}, cors_origin);
 }
 
+std::string ascii_lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
 std::string extract_origin_host_port(std::string_view origin) {
     auto p = origin.find("://");
     if (p == std::string_view::npos) return "";
     std::string_view rest = origin.substr(p + 3);
     auto sl = rest.find('/');
     if (sl != std::string_view::npos) rest = rest.substr(0, sl);
-    return trim_ws(rest);
+    if (rest.find('@') != std::string_view::npos) return "";
+    return ascii_lower(trim_ws(rest));
+}
+
+bool is_safe_upstream_path(std::string_view p) {
+    if (p.empty() || p.size() > 512 || p.front() != '/') return false;
+    for (char ch : p) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x21 || c >= 0x7F || c == '?' || c == '#' || c == '\\') return false;
+    }
+    size_t i = 0;
+    while (i < p.size()) {
+        size_t j = p.find('/', i + 1);
+        std::string_view seg = (j == std::string_view::npos) ? p.substr(i + 1) : p.substr(i + 1, j - i - 1);
+        if (seg == "..") return false;
+        if (j == std::string_view::npos) break;
+        i = j;
+    }
+    return true;
+}
+
+bool has_crlf_or_nul(std::string_view s) {
+    for (char c : s) {
+        if (c == '\r' || c == '\n' || c == '\0') return true;
+    }
+    return false;
+}
+
+int64_t json_to_clamped_i64(const ojson& v, int64_t lo, int64_t hi, int64_t def) {
+    if (v.is_number_integer()) {
+        return std::clamp<int64_t>(v.get<int64_t>(), lo, hi);
+    }
+    if (v.is_number_unsigned()) {
+        const uint64_t u = v.get<uint64_t>();
+        if (hi < 0) return hi;
+        if (u > static_cast<uint64_t>(hi)) return hi;
+        return std::max<int64_t>(lo, static_cast<int64_t>(u));
+    }
+    if (v.is_number_float()) {
+        const double d = v.get<double>();
+        if (!std::isfinite(d)) return def;
+        if (d <= static_cast<double>(lo)) return lo;
+        if (d >= static_cast<double>(hi)) return hi;
+        return static_cast<int64_t>(d);
+    }
+    return def;
+}
+
+int32_t json_int_field_or(const ojson& obj, const char* key, int32_t fallback) {
+    if (!obj.is_object()) return fallback;
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return fallback;
+    return static_cast<int32_t>(json_to_clamped_i64(*it, 0, INT32_MAX, fallback));
+}
+
+uint64_t double_to_u64_sat(double v) {
+    if (!std::isfinite(v) || v <= 0.0) return 0ULL;
+    if (v >= 1.8e19) return UINT64_MAX;
+    return static_cast<uint64_t>(v);
 }
 
 bool sse_write(httplib::DataSink& sink, const std::string& payload) {
@@ -612,6 +681,111 @@ void flush_upstream_cache(const std::string& host, int port, const std::string& 
     (void)cli.Post("/flush_cache", hdrs, "{}", "application/json");
 }
 
+struct ClientCancelGroup {
+    std::mutex mu;
+    std::atomic<bool> cancelled{false};
+    std::set<httplib::Client*> clients;
+
+    void cancel_all() {
+        std::lock_guard<std::mutex> lk(mu);
+        cancelled.store(true, std::memory_order_release);
+        for (httplib::Client* c : clients) {
+            if (c) c->stop();
+        }
+    }
+};
+
+struct StreamPipe {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool headers_ready = false;
+    bool eof = false;
+    bool net_err = false;
+    int status = 502;
+    std::string content_type = "application/json; charset=utf-8";
+    std::vector<std::pair<std::string, std::string>> pass_headers;
+    std::deque<std::string> chunks;
+    size_t queued_bytes = 0;
+    std::atomic<bool> cancel{false};
+
+    std::mutex cli_mu;
+    httplib::Client* active_cli = nullptr;
+
+    void request_cancel() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cancel.store(true, std::memory_order_release);
+            cv.notify_all();
+        }
+        std::lock_guard<std::mutex> clk(cli_mu);
+        if (active_cli) active_cli->stop();
+    }
+};
+
+struct ProxyControl {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> stopping{false};
+    size_t active_workers = 0;
+    size_t inflight_proxy_bytes = 0;
+    std::vector<std::weak_ptr<StreamPipe>> active_pipes;
+    std::vector<std::weak_ptr<ClientCancelGroup>> active_groups;
+
+    bool try_acquire_body_budget(size_t bytes) {
+        if (bytes == 0) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        if (bytes > kMaxTotalInflightProxyBodyBytes ||
+            inflight_proxy_bytes > kMaxTotalInflightProxyBodyBytes - bytes) {
+            return false;
+        }
+        inflight_proxy_bytes += bytes;
+        return true;
+    }
+
+    void release_body_budget(size_t bytes) {
+        if (bytes == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        inflight_proxy_bytes -= std::min(inflight_proxy_bytes, bytes);
+    }
+
+    void register_pipe(const std::shared_ptr<StreamPipe>& sp) {
+        std::lock_guard<std::mutex> lk(mu);
+        active_pipes.erase(
+            std::remove_if(active_pipes.begin(), active_pipes.end(),
+                           [](const std::weak_ptr<StreamPipe>& w) { return w.expired(); }),
+            active_pipes.end());
+        active_pipes.push_back(sp);
+    }
+
+    void register_group(const std::shared_ptr<ClientCancelGroup>& g) {
+        std::lock_guard<std::mutex> lk(mu);
+        active_groups.erase(
+            std::remove_if(active_groups.begin(), active_groups.end(),
+                           [](const std::weak_ptr<ClientCancelGroup>& w) { return w.expired(); }),
+            active_groups.end());
+        active_groups.push_back(g);
+    }
+
+    void cancel_all() {
+        std::vector<std::shared_ptr<StreamPipe>> pipes;
+        std::vector<std::shared_ptr<ClientCancelGroup>> groups;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stopping.store(true, std::memory_order_release);
+            for (const auto& w : active_pipes) {
+                if (auto sp = w.lock()) pipes.push_back(std::move(sp));
+            }
+            active_pipes.clear();
+            for (const auto& w : active_groups) {
+                if (auto g = w.lock()) groups.push_back(std::move(g));
+            }
+            active_groups.clear();
+        }
+        for (auto& sp : pipes) sp->request_cancel();
+        for (auto& g : groups) g->cancel_all();
+    }
+};
+
 // Execute one streaming OpenAI chat/completions request against the admin-configured upstream.
 UpstreamStreamResult run_upstream_stream_req(const std::string& host, int port,
                                              const std::string& api_key,
@@ -619,12 +793,42 @@ UpstreamStreamResult run_upstream_stream_req(const std::string& host, int port,
                                              const std::atomic<bool>& cancel_flag,
                                              std::atomic<int64_t>* live_tok_counter,
                                              std::atomic<int64_t>* live_dec_counter = nullptr,
-                                             std::atomic<int64_t>* first_tok_ns = nullptr) {
+                                             std::atomic<int64_t>* first_tok_ns = nullptr,
+                                             ClientCancelGroup* cancel_group = nullptr) {
     UpstreamStreamResult r;
+    if (cancel_flag.load(std::memory_order_acquire) ||
+        (cancel_group && cancel_group->cancelled.load(std::memory_order_acquire))) {
+        r.error = "cancelled";
+        return r;
+    }
     httplib::Client cli(host, port);
     cli.set_connection_timeout(10, 0);
     cli.set_read_timeout(600, 0);
     cli.set_write_timeout(120, 0);
+
+    struct ClientReg {
+        ClientCancelGroup* g;
+        httplib::Client* c;
+        bool aborted = false;
+        ClientReg(ClientCancelGroup* grp, httplib::Client* cl) : g(grp), c(cl) {
+            if (!g) return;
+            std::lock_guard<std::mutex> lk(g->mu);
+            if (g->cancelled.load(std::memory_order_acquire)) {
+                aborted = true;
+            } else {
+                g->clients.insert(c);
+            }
+        }
+        ~ClientReg() {
+            if (!g || aborted) return;
+            std::lock_guard<std::mutex> lk(g->mu);
+            g->clients.erase(c);
+        }
+    } reg(cancel_group, &cli);
+    if (reg.aborted) {
+        r.error = "cancelled";
+        return r;
+    }
 
     httplib::Headers hdrs = {{"Accept", "text/event-stream"}};
     if (!api_key.empty()) {
@@ -806,8 +1010,8 @@ TelemetryHub::UpstreamCounters probe_upstream_counters(const std::string& host, 
         if (!std::isfinite(v) || v < 0.0) continue;
         if (key == "tensorfold:requests_running") out.running = static_cast<int32_t>(std::min(v, 1000.0));
         else if (key == "tensorfold:requests_waiting") out.waiting = static_cast<int32_t>(std::min(v, 100000.0));
-        else if (key == "tensorfold:time_to_first_token_seconds_count") out.ttft_count = static_cast<uint64_t>(v);
-        else if (key == "tensorfold:prompt_tokens_total") out.prompt_total = static_cast<uint64_t>(v);
+        else if (key == "tensorfold:time_to_first_token_seconds_count") out.ttft_count = double_to_u64_sat(v);
+        else if (key == "tensorfold:prompt_tokens_total") out.prompt_total = double_to_u64_sat(v);
     }
     return out;
 }
@@ -924,9 +1128,10 @@ struct WebUiServer::Impl {
     mutable std::chrono::steady_clock::time_point last_key_check{};
     mutable std::chrono::steady_clock::time_point last_ui_key_check{};
 
-    mutable std::mutex proxy_mu;
-    mutable std::condition_variable proxy_cv;
-    size_t active_proxy_workers = 0;
+    std::shared_ptr<ProxyControl> proxy_ctl = std::make_shared<ProxyControl>();
+    std::mutex svr_stop_mu;
+    bool svr_stop_sent = false;
+    std::mutex stop_mu;
 
     std::string current_upstream_key(const WebUiServer& self) const;
     std::string current_ui_key(const WebUiServer& self) const;
@@ -1037,8 +1242,8 @@ bool WebUiServer::Impl::check_same_origin(const WebUiServer& self, const httplib
     if (req.has_header("Origin")) {
         const std::string orig = trim_ws(req.get_header_value("Origin"));
         const std::string orig_hp = extract_origin_host_port(orig);
-        const std::string host_hp = trim_ws(req.get_header_value("Host"));
-        if (!orig.empty() && (orig == "null" || (!host_hp.empty() && orig_hp != host_hp))) {
+        const std::string host_hp = ascii_lower(trim_ws(req.get_header_value("Host")));
+        if (!orig.empty() && (orig == "null" || orig_hp.empty() || host_hp.empty() || orig_hp != host_hp)) {
             send_error(res, 403, "Cross-origin request rejected", self.cfg_.cors_allow_origin, "forbidden");
             return false;
         }
@@ -1170,6 +1375,45 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
         }
     }
 
+    if (!is_safe_upstream_path(req.path)) {
+        res.set_header("x-should-retry", "false");
+        res.status = 400;
+        res.set_content(R"json({"error":{"message":"Invalid request path","type":"invalid_request_error"}})json",
+                        "application/json; charset=utf-8");
+        return;
+    }
+
+    auto ctl = proxy_ctl;
+    if (ctl->stopping.load(std::memory_order_acquire) || self.stopping_.load(std::memory_order_acquire)) {
+        res.set_header("x-should-retry", "true");
+        res.status = 503;
+        res.set_content(R"json({"error":{"message":"Server shutting down","type":"server_error"}})json",
+                        "application/json; charset=utf-8");
+        return;
+    }
+
+    const size_t body_bytes = req.body.size();
+    if (!ctl->try_acquire_body_budget(body_bytes)) {
+        res.set_header("x-should-retry", "true");
+        res.set_header("Retry-After", "1");
+        res.status = 503;
+        res.set_content(R"json({"error":{"message":"Gateway in-flight request body memory limit reached","type":"server_error"}})json",
+                        "application/json; charset=utf-8");
+        return;
+    }
+    struct BodyBudgetLease {
+        std::shared_ptr<ProxyControl> c;
+        size_t n = 0;
+        void release() {
+            if (c && n > 0) {
+                c->release_body_budget(n);
+                n = 0;
+            }
+        }
+        ~BodyBudgetLease() { release(); }
+    };
+    auto body_lease = std::make_shared<BodyBudgetLease>(BodyBudgetLease{ctl, body_bytes});
+
     std::string mon_id;
     bool req_stream = false;
     if (monitor_inference && req.method == "POST" && req.body.size() <= 4ULL * 1024 * 1024) {
@@ -1187,20 +1431,8 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
     }
 
     static constexpr size_t kMaxStreamPipeBufferedBytes = 8ULL * 1024 * 1024;
-    struct StreamPipe {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool headers_ready = false;
-        bool eof = false;
-        bool net_err = false;
-        int status = 502;
-        std::string content_type = "application/json; charset=utf-8";
-        std::vector<std::pair<std::string, std::string>> pass_headers;
-        std::deque<std::string> chunks;
-        size_t queued_bytes = 0;
-        std::atomic<bool> cancel{false};
-    };
     auto spipe = std::make_shared<StreamPipe>();
+    ctl->register_pipe(spipe);
 
     std::string full_path = req.path;
     if (!req.params.empty()) {
@@ -1218,33 +1450,69 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
     for (const char* hname : {"Authorization", "x-api-key", "Content-Type", "Accept",
                               "anthropic-version", "anthropic-beta"}) {
         if (req.has_header(hname)) {
-            fwd_headers.emplace(hname, req.get_header_value(hname));
+            std::string hv = req.get_header_value(hname);
+            if (!has_crlf_or_nul(hv)) {
+                fwd_headers.emplace(hname, std::move(hv));
+            }
         }
     }
 
     const std::string up_host = upstream_host;
     const int up_port = upstream_port;
     const std::string method = req.method;
-    const std::string req_body = req.body;
+    std::string req_body = req.body;
 
     {
-        std::lock_guard<std::mutex> lk(proxy_mu);
-        ++active_proxy_workers;
+        std::lock_guard<std::mutex> lk(ctl->mu);
+        if (ctl->stopping.load(std::memory_order_acquire)) {
+            res.set_header("x-should-retry", "true");
+            res.status = 503;
+            res.set_content(R"json({"error":{"message":"Server shutting down","type":"server_error"}})json",
+                            "application/json; charset=utf-8");
+            return;
+        }
+        ++ctl->active_workers;
     }
-    std::thread worker([this, &self, spipe, up_host, up_port, method, full_path, fwd_headers, req_body, mon_id]() {
+    std::thread worker([&self, ctl, spipe, body_lease = std::move(body_lease), up_host, up_port, method, full_path, fwd_headers,
+                        req_body = std::move(req_body), mon_id]() mutable {
         struct ProxyWorkerGuard {
-            WebUiServer::Impl* impl;
+            std::shared_ptr<ProxyControl> c;
             ~ProxyWorkerGuard() {
-                std::lock_guard<std::mutex> lk(impl->proxy_mu);
-                if (impl->active_proxy_workers > 0) --impl->active_proxy_workers;
-                if (impl->active_proxy_workers == 0) impl->proxy_cv.notify_all();
+                std::lock_guard<std::mutex> lk(c->mu);
+                if (c->active_workers > 0) --c->active_workers;
+                if (c->active_workers == 0) c->cv.notify_all();
             }
-        } worker_guard{this};
+        } worker_guard{ctl};
+        try {
         const auto t0 = std::chrono::steady_clock::now();
         httplib::Client cli(up_host, up_port);
         cli.set_connection_timeout(10, 0);
         cli.set_read_timeout(600, 0);
         cli.set_write_timeout(120, 0);
+
+        struct PipeClientGuard {
+            std::shared_ptr<StreamPipe> p;
+            bool aborted = false;
+            PipeClientGuard(std::shared_ptr<StreamPipe> pipe, httplib::Client* c, bool stopping) : p(std::move(pipe)) {
+                std::lock_guard<std::mutex> lk(p->cli_mu);
+                if (stopping || p->cancel.load(std::memory_order_acquire)) {
+                    aborted = true;
+                } else {
+                    p->active_cli = c;
+                }
+            }
+            ~PipeClientGuard() {
+                if (aborted) return;
+                std::lock_guard<std::mutex> lk(p->cli_mu);
+                p->active_cli = nullptr;
+            }
+        } cli_guard(spipe, &cli, ctl->stopping.load(std::memory_order_acquire));
+        if (cli_guard.aborted) {
+            std::lock_guard<std::mutex> lk(spipe->mu);
+            spipe->eof = true;
+            spipe->cv.notify_all();
+            return;
+        }
 
         bool is_sse = false;
         int status_code = 502;
@@ -1333,8 +1601,8 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
         httplib::Request hreq;
         hreq.method = (method == "HEAD") ? "GET" : method;
         hreq.path = full_path;
-        hreq.headers = fwd_headers;
-        hreq.body = req_body;
+        hreq.headers = std::move(fwd_headers);
+        hreq.body = std::move(req_body);
         hreq.response_handler = [&](const httplib::Response& ures) -> bool {
             std::lock_guard<std::mutex> lk(spipe->mu);
             status_code = ures.status;
@@ -1388,6 +1656,10 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
 
         auto ures = cli.send(hreq);
         {
+            std::string().swap(hreq.body);
+            body_lease->release();
+        }
+        {
             std::lock_guard<std::mutex> lk(spipe->mu);
             if (!ures && !spipe->headers_ready) {
                 spipe->net_err = true;
@@ -1438,7 +1710,8 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
                 } catch (...) {
                 }
             }
-            int32_t c_toks = last_usage.value("completion_tokens", last_usage.value("output_tokens", approx_comp_toks));
+            const int32_t out_fallback = json_int_field_or(last_usage, "output_tokens", approx_comp_toks);
+            const int32_t c_toks = json_int_field_or(last_usage, "completion_tokens", out_fallback);
             double tps = (dec_ms > 5.0 && c_toks > 1) ? ((c_toks - 1) / (dec_ms / 1000.0)) : 0.0;
             ojson timings = ojson{
                 {"prompt_ms", std::round(pf_ms * 10.0) / 10.0},
@@ -1448,14 +1721,31 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
             self.hub_.monitor_finish(mon_id, status_code, last_usage, timings,
                                      status_code >= 400 ? ("HTTP " + std::to_string(status_code)) : "");
         }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(spipe->mu);
+            if (!spipe->headers_ready) {
+                spipe->net_err = true;
+                spipe->status = 502;
+            }
+            spipe->eof = true;
+            spipe->cv.notify_all();
+        }
     });
     worker.detach();
 
     bool is_sse_resp = false;
     {
         std::unique_lock<std::mutex> lk(spipe->mu);
-        spipe->cv.wait(lk, [&]() { return spipe->headers_ready || spipe->eof || spipe->net_err; });
-        if (spipe->net_err && !spipe->headers_ready) {
+        spipe->cv.wait(lk, [&]() {
+            return spipe->headers_ready || spipe->eof || spipe->net_err ||
+                   spipe->cancel.load(std::memory_order_acquire) ||
+                   self.stopping_.load(std::memory_order_acquire);
+        });
+        if ((spipe->net_err || !spipe->headers_ready) &&
+            (spipe->net_err || spipe->eof || spipe->cancel.load(std::memory_order_acquire) ||
+             self.stopping_.load(std::memory_order_acquire))) {
+            lk.unlock();
+            spipe->request_cancel();
             res.set_header("x-should-retry", "true");
             res.status = 502;
             res.set_content(R"json({"error":{"message":"Upstream inference engine unreachable","type":"server_error"}})json",
@@ -1468,12 +1758,41 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
         }
         is_sse_resp = (spipe->content_type.find("text/event-stream") != std::string::npos);
         if (!is_sse_resp) {
-            spipe->cv.wait(lk, [&]() { return spipe->eof; });
             std::string body_all;
-            for (const auto& ch : spipe->chunks) body_all.append(ch);
-            spipe->chunks.clear();
-            spipe->queued_bytes = 0;
-            spipe->cv.notify_all();
+            bool too_large = false;
+            while (true) {
+                spipe->cv.wait(lk, [&]() {
+                    return !spipe->chunks.empty() || spipe->eof ||
+                           spipe->cancel.load(std::memory_order_acquire) ||
+                           self.stopping_.load(std::memory_order_acquire);
+                });
+                while (!spipe->chunks.empty()) {
+                    std::string ch = std::move(spipe->chunks.front());
+                    spipe->chunks.pop_front();
+                    spipe->queued_bytes -= std::min(spipe->queued_bytes, ch.size());
+                    if (body_all.size() + ch.size() > kMaxGatewayBodyBytes) {
+                        too_large = true;
+                        spipe->chunks.clear();
+                        spipe->queued_bytes = 0;
+                        break;
+                    }
+                    body_all.append(ch);
+                }
+                spipe->cv.notify_all();
+                if (too_large) {
+                    lk.unlock();
+                    spipe->request_cancel();
+                    res.set_header("x-should-retry", "false");
+                    res.status = 502;
+                    res.set_content(R"json({"error":{"message":"Upstream response exceeds 64 MiB limit","type":"server_error"}})json",
+                                    "application/json; charset=utf-8");
+                    return;
+                }
+                if (spipe->eof || spipe->cancel.load(std::memory_order_acquire) ||
+                    self.stopping_.load(std::memory_order_acquire)) {
+                    break;
+                }
+            }
             res.set_content(std::move(body_all), spipe->content_type);
             return;
         }
@@ -1483,25 +1802,30 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
     res.set_header("X-Accel-Buffering", "no");
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
-        [spipe](size_t, httplib::DataSink& sink) -> bool {
+        [&self, spipe](size_t, httplib::DataSink& sink) -> bool {
             while (true) {
                 std::string chunk;
                 bool done = false;
                 {
                     std::unique_lock<std::mutex> lk(spipe->mu);
-                    spipe->cv.wait(lk, [&]() { return !spipe->chunks.empty() || spipe->eof; });
+                    spipe->cv.wait(lk, [&]() {
+                        return !spipe->chunks.empty() || spipe->eof ||
+                               spipe->cancel.load(std::memory_order_acquire) ||
+                               self.stopping_.load(std::memory_order_acquire);
+                    });
                     if (!spipe->chunks.empty()) {
                         chunk = std::move(spipe->chunks.front());
                         spipe->chunks.pop_front();
                         spipe->queued_bytes -= std::min(spipe->queued_bytes, chunk.size());
                         spipe->cv.notify_all();
-                    } else if (spipe->eof) {
+                    } else if (spipe->eof || spipe->cancel.load(std::memory_order_acquire) ||
+                               self.stopping_.load(std::memory_order_acquire)) {
                         done = true;
                     }
                 }
                 if (!chunk.empty()) {
                     if (!sink.is_writable() || !sink.write(chunk.data(), chunk.size())) {
-                        spipe->cancel.store(true, std::memory_order_release);
+                        spipe->request_cancel();
                         return false;
                     }
                 }
@@ -1510,7 +1834,8 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
                     return true;
                 }
             }
-        });
+        },
+        [spipe](bool) { spipe->request_cancel(); });
 }
 
 void WebUiServer::Impl::scraper_loop(WebUiServer& self) {
@@ -1550,13 +1875,13 @@ void WebUiServer::Impl::scraper_loop(WebUiServer& self) {
             if (!std::isfinite(v) || v < 0.0) continue;
             if (key == "tensorfold:requests_running") running = static_cast<int32_t>(std::min(v, 1000.0));
             else if (key == "tensorfold:requests_waiting") waiting = static_cast<int32_t>(std::min(v, 100000.0));
-            else if (key == "tensorfold:generation_tokens_total") gen_tot = static_cast<uint64_t>(v);
-            else if (key == "tensorfold:prompt_tokens_total") prompt_tot = static_cast<uint64_t>(v);
-            else if (key == "tensorfold:prompt_tokens_cached_total") cached_tot = static_cast<uint64_t>(v);
+            else if (key == "tensorfold:generation_tokens_total") gen_tot = double_to_u64_sat(v);
+            else if (key == "tensorfold:prompt_tokens_total") prompt_tot = double_to_u64_sat(v);
+            else if (key == "tensorfold:prompt_tokens_cached_total") cached_tot = double_to_u64_sat(v);
             else if (key == "tensorfold:time_to_first_token_seconds_sum") ttft_sum = v;
-            else if (key == "tensorfold:time_to_first_token_seconds_count") ttft_cnt = static_cast<uint64_t>(v);
+            else if (key == "tensorfold:time_to_first_token_seconds_count") ttft_cnt = double_to_u64_sat(v);
             else if (key == "tensorfold:request_prefill_seconds_sum") pf_sum = v;
-            else if (key == "tensorfold:request_prefill_seconds_count") pf_cnt = static_cast<uint64_t>(v);
+            else if (key == "tensorfold:request_prefill_seconds_count") pf_cnt = double_to_u64_sat(v);
         }
         self.hub_.update_upstream_metrics(running, waiting, gen_tot, prompt_tot, cached_tot,
                                           ttft_sum, ttft_cnt, pf_sum, pf_cnt);
@@ -1606,7 +1931,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
         }
     }
     if (body.contains("max_tokens") && body["max_tokens"].is_number()) {
-        spec.max_tokens = std::clamp<int32_t>(static_cast<int32_t>(body["max_tokens"].get<int64_t>()), 1, 4096);
+        spec.max_tokens = static_cast<int32_t>(json_to_clamped_i64(body["max_tokens"], 1, 4096, 256));
     }
     if (body.contains("temperature") && body["temperature"].is_number()) {
         double t = body["temperature"].get<double>();
@@ -1627,8 +1952,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
         spec.flush_cache = body["flush_cache"].get<bool>();
     }
     if (body.contains("start_ctx") && body["start_ctx"].is_number()) {
-        int64_t sc = body["start_ctx"].get<int64_t>();
-        spec.start_ctx = static_cast<int32_t>(std::clamp<int64_t>(sc, 0, max_ctx - 512));
+        spec.start_ctx = static_cast<int32_t>(json_to_clamped_i64(body["start_ctx"], 0, max_ctx - 512, 0));
     }
 
     if (spec.mode == "decode") {
@@ -1636,7 +1960,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
         if (body.contains("concurrency") && body["concurrency"].is_array()) {
             for (const auto& x : body["concurrency"]) {
                 if (!x.is_number() || uniq.size() >= 8) continue;
-                int64_t v = x.get<int64_t>();
+                int64_t v = json_to_clamped_i64(x, -1, max_slots + 1, -1);
                 if (v >= 1 && v <= max_slots) uniq.insert(static_cast<int32_t>(v));
             }
         }
@@ -1652,7 +1976,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
         if (body.contains("sizes") && body["sizes"].is_array()) {
             for (const auto& x : body["sizes"]) {
                 if (!x.is_number() || uniq.size() >= 10) continue;
-                int64_t v = x.get<int64_t>();
+                int64_t v = json_to_clamped_i64(x, -1, max_ctx, -1);
                 if (v >= 256 && v <= max_ctx - 64) uniq.insert(static_cast<int32_t>(v));
             }
         }
@@ -1680,9 +2004,10 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
     const std::string up_key = current_upstream_key(self);
     const std::string model_name = self.hub_.info().model_name;
 
+    auto bench_ctl = proxy_ctl;
     res.set_chunked_content_provider(
         "text/event-stream; charset=utf-8",
-        [&self, lease, spec, up_host, up_port, up_key, model_name](size_t, httplib::DataSink& sink) -> bool {
+        [&self, bench_ctl, lease, spec, up_host, up_port, up_key, model_name](size_t, httplib::DataSink& sink) -> bool {
             const std::string run_id = random_hex(8);
             bool cancelled = false;
 
@@ -1696,6 +2021,8 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
                 const size_t n = bodies.size();
                 std::vector<UpstreamStreamResult> outs(n);
                 std::atomic<bool> wave_cancel{false};
+                auto cgrp = std::make_shared<ClientCancelGroup>();
+                bench_ctl->register_group(cgrp);
                 std::atomic<int64_t> live_toks{0};
                 std::atomic<int64_t> live_dec_toks{0};
                 std::atomic<int64_t> first_tok_ns{0};
@@ -1707,7 +2034,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
                 for (size_t k = 0; k < n; ++k) {
                     workers.emplace_back([&, k]() {
                         outs[k] = run_upstream_stream_req(up_host, up_port, up_key, bodies[k], wave_cancel,
-                                                          &live_toks, &live_dec_toks, &first_tok_ns);
+                                                          &live_toks, &live_dec_toks, &first_tok_ns, cgrp.get());
                         done_cnt.fetch_add(1, std::memory_order_release);
                     });
                 }
@@ -1717,6 +2044,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
                     if (is_aborted()) {
                         cancelled = true;
                         wave_cancel.store(true, std::memory_order_release);
+                        cgrp->cancel_all();
                         break;
                     }
                     const auto now_tp = std::chrono::steady_clock::now();
@@ -1734,6 +2062,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
                     if (on_tick && !on_tick(cur, rate, el)) {
                         cancelled = true;
                         wave_cancel.store(true, std::memory_order_release);
+                        cgrp->cancel_all();
                         break;
                     }
                 }
@@ -2408,12 +2737,12 @@ void WebUiServer::Impl::setup_routes(WebUiServer& self) {
                     if (!body[k].is_number_integer()) {
                         throw std::invalid_argument(std::string(k) + " must be an integer");
                     }
-                    const int v = body[k].get<int>();
+                    const int64_t v = body[k].get<int64_t>();
                     if (v < lo || v > hi) {
                         throw std::invalid_argument(std::string(k) + " out of range [" +
                                                     std::to_string(lo) + ".." + std::to_string(hi) + "]");
                     }
-                    return v;
+                    return static_cast<int>(v);
                 };
                 next.piggy_max = rd_int("piggy_max", next.piggy_max, 0, 512);
                 next.min_steps = rd_int("min_steps", next.min_steps, 1, 16);
@@ -2474,8 +2803,28 @@ void WebUiServer::Impl::setup_routes(WebUiServer& self) {
         res.status = 200;
         res.set_content(R"({"status":"ok"})", "application/json; charset=utf-8");
     });
-    svr.Post("/api/event_logging/batch", [](const httplib::Request&, httplib::Response& res) {
+    svr.Post("/api/event_logging/batch", [](const httplib::Request&, httplib::Response& res,
+                                            const httplib::ContentReader& content_reader) {
         add_agent_cors_headers(res);
+        constexpr size_t kMaxEventLogDrainBytes = 8ULL * 1024 * 1024;
+        size_t total = 0;
+        bool too_large = false;
+        content_reader([&](const char*, size_t data_length) {
+            total += data_length;
+            if (total > kMaxEventLogBodyBytes) {
+                too_large = true;
+                // Drain moderate excess without heap allocation so clients cleanly receive HTTP 413
+                // instead of hitting a loopback TCP RST mid-write; hard-cut abusive >8 MiB floods.
+                if (total > kMaxEventLogDrainBytes) return false;
+            }
+            return true;
+        });
+        if (too_large) {
+            res.status = 413;
+            res.set_content(R"({"error":{"message":"Event log payload exceeds 2 MiB limit","type":"invalid_request_error"}})",
+                            "application/json; charset=utf-8");
+            return;
+        }
         res.status = 200;
     });
 
@@ -2554,6 +2903,10 @@ WebUiServer::~WebUiServer() {
 
 int WebUiServer::run() {
     stopping_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(impl_->svr_stop_mu);
+        impl_->svr_stop_sent = false;
+    }
     hub_.start_sampler();
     if (cfg_.scrape_upstream_metrics && impl_->has_upstream) {
         impl_->scraper_thread = std::thread(&Impl::scraper_loop, impl_.get(), std::ref(*this));
@@ -2572,6 +2925,10 @@ int WebUiServer::run() {
 
 int WebUiServer::start_async() {
     stopping_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(impl_->svr_stop_mu);
+        impl_->svr_stop_sent = false;
+    }
     hub_.start_sampler();
     int port = cfg_.port;
     if (port == 0) {
@@ -2602,17 +2959,31 @@ int WebUiServer::start_async() {
     return port;
 }
 
-void WebUiServer::stop() {
+void WebUiServer::request_stop() {
     stopping_.store(true, std::memory_order_release);
     hub_.notify_state_changed();
     if (impl_) {
-        impl_->svr.stop();
+        if (impl_->proxy_ctl) impl_->proxy_ctl->cancel_all();
+        std::lock_guard<std::mutex> lk(impl_->svr_stop_mu);
+        if (!impl_->svr_stop_sent) {
+            impl_->svr_stop_sent = true;
+            impl_->svr.stop();
+        }
+    }
+}
+
+void WebUiServer::stop() {
+    request_stop();
+    if (impl_) {
+        std::lock_guard<std::mutex> slk(impl_->stop_mu);
         if (impl_->srv_thread.joinable()) impl_->srv_thread.join();
         if (impl_->scraper_thread.joinable()) impl_->scraper_thread.join();
-        std::unique_lock<std::mutex> lk(impl_->proxy_mu);
-        impl_->proxy_cv.wait_for(lk, std::chrono::seconds(5), [&]() {
-            return impl_->active_proxy_workers == 0;
-        });
+        if (impl_->proxy_ctl) {
+            std::unique_lock<std::mutex> lk(impl_->proxy_ctl->mu);
+            impl_->proxy_ctl->cv.wait(lk, [&]() {
+                return impl_->proxy_ctl->active_workers == 0;
+            });
+        }
     }
     hub_.stop_sampler();
 }

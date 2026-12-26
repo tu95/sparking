@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
+#include <vector>
 #include <cuda_runtime.h>
 
 #include "attn/attn.h"
@@ -24,24 +26,26 @@ class WeightFile;
 namespace dspark {
 
 inline constexpr int kBlocks = 3;   // mtp.0 .. mtp.2
-inline constexpr int kDraft = 28;   // block rows a pass can run AT MOST (buffers, ids [32], conf [64])
-inline constexpr int kIdsStride = 32;
-inline constexpr int kConfStride = 64;
+inline constexpr int kDraft = 7;    // block rows a pass can run AT MOST (buffers, ids [8], conf [16], a session's 8 rows)
+// blk7: the rows a pass really runs are set at start: draft_rows() for one-session draft() (DSGB10_DRAFT_MAX),
+// draft_rows_batch() for the batch passes (DSGB10_DRAFT_MAXB); both default to kDraftModel, the checkpoint's
+// dspark_block_size (5 = the behaviour before this change), and may go up to kDraft: the block then holds more
+// noise rows than the drafter was trained with (every draft is verified, so only the speed can change).
 inline constexpr int kDraftModel = 5;
 int draft_rows();        // 5..kDraft
 int draft_rows_batch();  // 5..kDraft
-inline int batch_ents() { const int d = draft_rows_batch(); return d > 16 ? 1 : 16 / d; }  // entries of a narrow pass (<=16 rows)
-inline int batch_rows() { const int d = draft_rows_batch(); return d > 16 ? 16 : batch_ents() * d; }  // its rows
+inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
+inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 256;  // rows of a main_hidden buffer, at most: a batch spec step's (wide256)
+inline constexpr int kMaxHidden = 896;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 3B: up to 896 rows)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
-inline constexpr int kMaxEnts = 16;  // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
+inline constexpr int kMaxEnts = 224; // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
 // wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
-inline constexpr int kWideEnts = 16, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
+inline constexpr int kWideEnts = 224, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
@@ -55,6 +59,8 @@ inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCf
 // One block's tensors on this rank (docs/layout.md: names, cuts and tile layouts).
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
+  const uint8_t *wq_b_4 = nullptr, *wq_b_4s = nullptr, *wo_a_4 = nullptr, *wo_a_4s = nullptr, *wo_b_4 = nullptr,
+                *wo_b_4s = nullptr;  // Wave 5C: L3 MXFP4 drafter dense weights (DSGB10_DRAFT_FP4)
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;                               // [16]: this rank's heads
   const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream
@@ -68,17 +74,11 @@ struct BlockW {
   // their 9 collectives.
   const float *attn_fn_all = nullptr, *ffn_fn_all = nullptr;
   const uint8_t* gate_all = nullptr;
-  // Optional drafter-only quantized copies (DSGB10_DRAFT_FP4): target model stays 100% untouched.
-  const uint8_t *wq_a_fp4 = nullptr, *wq_a_fp4_s = nullptr;
-  const uint8_t *wkv_fp4 = nullptr, *wkv_fp4_s = nullptr;
-  const uint8_t *wq_b_fp4 = nullptr, *wq_b_fp4_s = nullptr;
-  const uint8_t *wo_b_fp4 = nullptr, *wo_b_fp4_s = nullptr;
-  const uint8_t *gate_fp8 = nullptr, *gate_fp8_s = nullptr;
 };
 struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
-  const uint8_t *main_proj_fp4 = nullptr, *main_proj_fp4_s = nullptr;  // optional MXFP4 L3 (DSGB10_DRAFT_FP4=2)
+  const uint8_t *main_proj_4 = nullptr, *main_proj_4s = nullptr;  // Wave 5C: L3 MXFP4 main_proj (DSGB10_DRAFT_FP4 bit 16)
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
@@ -95,11 +95,78 @@ struct Weights {
   // before head8 and head_coded, a quarter of the head's bytes; the Markov head as FP8 (markov_fp8()), half its
   // bytes. The drafts' arithmetic changes with them, the tokens cannot.
   const uint8_t *head4 = nullptr, *head4_s = nullptr;      // dsk::gemv_fp4w_f32's layouts, [32320][5120]
+  const uint8_t *head4_l3 = nullptr, *head4_l3s = nullptr;  // Wave 11C: L3 MXFP4 batch head (488T mma_mxf4_k64, DSGB10_DRAFT_FP4 bit 64)
   const uint8_t *markov8 = nullptr, *markov8_s = nullptr;  // e4m3 [32320][256] (markov_fp8()), ue8m0 [1010][8]
 };
 // This rank's tensors from loaded weight files (the first file holding a loaded tensor of a name wins): the
 // runner's rank file, or a test's subsets. Dies on a missing tensor or an unexpected size.
 Weights weights_from(std::initializer_list<const dsw::WeightFile*> files);
+
+// ---- DSDO v1 draft-only overlay (`DSGB10_DRAFT_OVERLAY`, Wave 5 Track O) -------------------------------------
+// Strictly `mtp.0..2`-only binary overlay: target weights on disk (`rank{0..3}.dsw`) and in memory remain 100%
+// read-only / untouched (guaranteed 0.0 nats target KL drift).
+//
+// Binary layout (little-endian):
+//   Header (64 bytes):
+//     [0..3]   magic[4] = "DSDO"
+//     [4..7]   uint32_t version = 1
+//     [8..11]  uint32_t n_tensors
+//     [12..15] uint32_t rank (0..3, or 0xFFFFFFFF for replicated rank-agnostic overlays)
+//     [16..23] uint64_t payload_bytes (exact byte length after header; file_bytes == 64 + payload_bytes)
+//     [24..55] uint8_t  sha256[32] (SHA-256 of payload section [64, 64 + payload_bytes))
+//     [56..63] uint64_t reserved = 0
+//   Payload (`payload_bytes` bytes starting at file offset 64):
+//     TOC (`n_tensors` entries back-to-back from payload offset 0):
+//       uint32_t name_len (1..255), uint32_t dtype (DsdoDType), uint64_t nbytes,
+//       uint64_t offset (relative to payload start; file byte = 64 + offset; 64-byte aligned, >= aligned TOC end),
+//       char name[name_len] (no null terminator)
+//     Zero padding up to 64-byte boundary (`toc_end_aligned`)
+//     Tensor data blobs (each 64-byte aligned, non-overlapping, within [toc_end_aligned, payload_bytes]).
+inline constexpr char kDsdoMagic[4] = {'D', 'S', 'D', 'O'};
+inline constexpr uint32_t kDsdoVersion = 1;
+inline constexpr uint32_t kDsdoRankAny = 0xFFFFFFFFu;
+inline constexpr uint64_t kDsdoAlign = 64;
+
+enum class DsdoDType : uint32_t {
+  FP8_E4M3 = 0,
+  BF16 = 1,
+  FP32 = 2,
+  U8_SCALE = 3,
+  MXFP4_E2M1X2 = 4,  // L3-tiled packed E2M1x2 bytes (mtp.{0..2}.ffn.experts.w{1,2,3}.weight)
+};
+
+struct DsdoHeader {
+  char magic[4];
+  uint32_t version;
+  uint32_t n_tensors;
+  uint32_t rank;
+  uint64_t payload_bytes;
+  uint8_t sha256[32];
+  uint64_t reserved;
+};
+static_assert(sizeof(DsdoHeader) == 64);
+
+struct DsdoSpec {
+  const char* name;
+  DsdoDType dtype;
+  uint64_t nbytes;
+  bool replicated;
+};
+
+struct OverlayInfo {
+  int tensors_applied = 0;
+  uint32_t header_rank = 0;
+  uint64_t payload_bytes = 0;
+  uint8_t sha256[32] = {};
+  uint32_t refresh_mask = 0;  // bit 3*b+{0:attn_fn,1:ffn_fn,2:gate}; bit 9: markov_head.head
+};
+
+std::string resolve_overlay_path(const char* pattern, int rank);
+bool is_allowed_mtp_tensor(const std::string& name);
+const std::vector<DsdoSpec>& dsdo_tensor_specs();
+void dsdo_sha256(const void* data, size_t n, uint8_t out[32]);
+bool apply_draft_overlay(Weights& w, int rank, const std::string& path, std::vector<void*>& owned_allocs,
+                         OverlayInfo* out = nullptr, cudaStream_t s = nullptr, std::string* err = nullptr);
 // Weights::head8 from the bf16 head slice: e4m3 with a power-of-two scale per 32x32 block (amax / 448 rounded
 // up, as act_quant), in the layouts dsk::gemv_fp8w_f32 reads. q: kVocabRank * kDim bytes, s: their / 1024.
 void head_fp8(const uint8_t* head, uint8_t* q, uint8_t* s, cudaStream_t st);
@@ -153,25 +220,13 @@ struct NoiseSamp {
 };
 inline constexpr int32_t kNoiseGumbel = 1 << 30;
 struct CoupleTd {
-  float inv[kDraft];  // 1 / Td per depth (kDraft entries)
+  float inv[7];  // 1 / Td per depth (kDraft entries)
 };
 
 // A rank's argmax candidate over its vocab slice (id: the global token id).
 struct Cand {
   float v;
   int id;
-};
-// Top-2 distinct (score, id) candidates across all 4 ranks (16 bytes = 1 uint4, 16-byte aligned).
-struct alignas(16) Cand2 {
-  float v1, v2;
-  int id1, id2;
-};
-// Conditional exact-Gumbel top-2 / top-8 draft switcher (DSGB10_TOP2): evaluates shared Gumbel noise ONLY on top candidates.
-// Draft-only (every draft is verified by the exact target sampler -> 100% target-lossless).
-struct Top2Cfg {
-  int on = 0;
-  float a_p95 = 1.6f, b_p95 = 0.8f, dmax_p95 = 2.0f;
-  float a_p10 = 1.3f, b_p10 = 0.2f, dmax_p10 = 3.0f;
 };
 // Several matrices gathered in one collective: every rank's rows of src (width bytes each) side by side in rank
 // order, dst + r * dst_ld + q * width <- rank q's src + r * src_ld (bytes; rows of the same r on every rank).
@@ -192,11 +247,6 @@ class Comm {
   virtual void all_gather(const GatherSeg* segs, int n, cudaStream_t s) = 0;
   // dst [n] = bf16(the fp32 sum over the ranks of src [n], in rank order); src bf16 (f32 false) or fp32 partials
   virtual void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) = 0;
-  // Optional fused all_reduce + hc_post (bit-identical to all_reduce + attn::hc_post); returns false if unsupported.
-  virtual bool all_reduce_hc(const void* src, bool f32, int R, const uint16_t* res, const float* post,
-                             const float* comb, uint16_t* dst, cudaStream_t s) {
-    return false;
-  }
   // dst = the largest candidate over the ranks (ties: the lowest id)
   virtual void argmax(const Cand* src, Cand* dst, cudaStream_t s) = 0;
   // The same for `rows` candidates at once (dst[r] from src[r] of every rank, rows independent; a batch pass's
@@ -204,10 +254,6 @@ class Comm {
   virtual void argmax_rows(const Cand* src, Cand* dst, int rows, cudaStream_t s) {
     for (int r = 0; r < rows; ++r) argmax(src + r, dst + r, s);
   }
-  virtual void argmax2(const Cand2* src, Cand2* dst, cudaStream_t s, Cand2* raw4 = nullptr) {
-    argmax2_rows(src, dst, 1, s, raw4);
-  }
-  virtual void argmax2_rows(const Cand2* src, Cand2* dst, int rows, cudaStream_t s, Cand2* raw4 = nullptr) = 0;
   // the one-session draft pass's L2 prefetch (dsk::l2pf_draft; DSGB10_L2PF "d:" budgets). At `site`
   // the pass names the weights it reads next; the runner may prefetch them on a side stream that starts when the
   // kernels launched on s so far have ended, while the pass's collectives and mHC fronts leave DRAM idle. It writes
@@ -266,6 +312,52 @@ struct Inject {
   const int* ids = nullptr;              // [6]: the Markov chain's tokens (ids[j] gives step j its embedding)
 };
 
+// Wave 5 Track C (DSGB10_ECOSPEC=1): Expert-Aware Speculative Sibling Tree configuration & top-2 sibling pair.
+struct EcoSpecCfg {
+  bool on = false;
+  int max_sib = 2;              // DSGB10_ECOSPEC_MAX_SIB (default 2)
+  bool traversal_verify = true; // DSGB10_TRAVERSAL_VERIFY (default 1)
+  float max_marginal_ms = 0.5f; // admit sibling only when marginal step cost < 0.5 ms
+  float min_sib_prob = 0.08f;   // minimum sibling probability to admit
+  float base_row_ms = 0.05f;    // dense/attention row overhead inside free row budget
+  float expert_ms = 0.075f;     // marginal LPDDR5X cost per newly activated MoE expert across layers
+  static const EcoSpecCfg& get();
+};
+
+struct EcoSibPair {
+  int tok1 = -1, tok2 = -1;
+  float logit1 = -1e30f, logit2 = -1e30f;
+  float prob1 = 0.f, prob2 = 0.f;
+};
+using EcoSiblingCand = EcoSibPair;
+
+// Per-rank partial top-2 + online softmax accumulator (32 bytes, GatherSeg-aligned).
+struct EcoRankTop2 {
+  float v1;
+  int32_t id1;
+  float v2;
+  int32_t id2;
+  float sum;
+  int32_t pad0;
+  float pad1;
+  int32_t pad2;
+};
+static_assert(sizeof(EcoRankTop2) == 32, "EcoRankTop2 must be 32 bytes for GatherSeg");
+
+inline constexpr int kEcoTop2Ctas = 32;
+
+// Wave 5 Phase H: Zero-extra-GEMM GPU depth-0 top-2 + exact softmax extractor from biased logits.
+void eco_extract_top2_local_gpu(const float* d_dl, int vrows, int vbase, EcoRankTop2* d_cta, unsigned* d_ctr,
+                                EcoRankTop2* d_rec, cudaStream_t s);
+void eco_merge_top2_gpu(const EcoRankTop2* d_grec, int n_ranks, const int* d_primary_id, EcoSibPair* d_out,
+                        cudaStream_t s);
+
+// Wave 5 Track C: Standalone GPU test launcher for hardened DSGB10_CF_MLP_BATCH=1 (markov_wide_kernel +
+// cf_mlp_batch_kernel) across m = 1..kWideEnts entries with zero NaNs/OOB.
+void run_cf_mlp_batch_test(int m, int ndb, int vrows, const int* d_ids, const int* d_ent, const uint16_t* d_membed,
+                           const uint8_t* d_mhead, const uint8_t* d_mscale, const float* d_logits, const float* d_cf_w,
+                           float* d_bconf, int* d_out_ids, cudaStream_t s);
+
 class Draft {
  public:
   // table: the RoPE table without YaRN (attn::rope_table_build(.., compressed = false)), positions up to the
@@ -284,11 +376,9 @@ class Draft {
   // then holds at least *row0 + *count rows). start_out (device, one int): where the anchor goes instead of
   // draft()'s (a batch step's entry k: batch_start() + k, which draft_batch() reads).
   void accept(const uint16_t* mh, const int* count, const int* pos0, cudaStream_t s, const int* slot = nullptr,
-              const int* row0 = nullptr, int* start_out = nullptr);
-  // Batched accept (DSGB10_BATCH_ACC): compacts up to max_rows (8 or 16) accepted positions across all batch sessions
-  // into 1 main_proj + 1 wkv pass instead of per-session sequential If-node accepts.
-  void accept_batch(const uint16_t* mh, const int* src_rows, const int* pos, const int* slot, const int* count,
-                    int max_rows, cudaStream_t s);
+              const int* row0 = nullptr, int* start_out = nullptr, bool mh_precomputed = false);
+  // Wave 5 Track C (DSGB10_DRAFT_ASYNC_MH=1): overlap local main_hidden quant + main_proj on aux_s with Layer 39 / LM-head.
+  void prep_main_hidden_async(const uint16_t* mh, int rows, cudaStream_t aux_s);
   // The draft after the anchor p: *token (the token at p + 1) and four noise tokens at positions p + 1 .. p + 5
   // through the blocks and the head; then tokens() holds d1..d5, greedy drafts for positions p + 2 .. p + 6.
   // `slot` as accept()'s (kDraft entries, all the anchor's session's).
@@ -312,15 +402,24 @@ class Draft {
     int n;             // entries in the pass, 1..kWideEnts (more than kBatchEnts: the wide pass)
     const int* tok;    // device: entry k's token at tok[k * tok_stride]
     int tok_stride;    // in ints
-    const int* slot;   // device [kDraft * n]: each row's session slot
+    const int* slot;   // device [nd * n]: each row's session slot
+    int nd = 0;        // Wave 12: dynamic batch draft rows (0 = draft_rows_batch(), else 1..draft_rows_batch())
   };
   void enable_batch();
+  // Wave 7A-4: one-pass wide accept over rows [0, rows) of main_hidden into each row's slot[r] at pos[r] (< 0 skipped).
+  void accept_wide(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t s,
+                   bool mh_precomputed = false);
+  // Wave 5 Track C (DSGB10_WIDE_PINGPONG=1): dual micro-batch ping-pong wide accept overlapping RoCEv2 collectives
+  // behind local compute on two priority streams (100% bit-identical to unsplit accept_wide).
+  void accept_wide_pingpong(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t main_s,
+                            cudaStream_t st_a, cudaStream_t st_b, cudaEvent_t ev_fork, cudaEvent_t ev_ca1,
+                            cudaEvent_t ev_cb1, cudaEvent_t ev_ca2, cudaEvent_t ev_join);
   void draft_batch(const BatchPass& p, cudaStream_t s);
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
   const int* batch_ids(int k) const;             // [6]
   const int* batch_tokens(int k) const { return batch_ids(k) + 1; }
-  const float* batch_confidence(int k) const;    // [kDraft]
-  const float* batch_survival(int k) const { return batch_confidence(k) + (kConfStride / 2); }
+  const float* batch_confidence(int k) const;    // [5]
+  const float* batch_survival(int k) const { return batch_confidence(k) + 8; }
   // Weights::head_coded from now on (the runner's head coded in place after the module was made); before any
   // draft() a graph captures.
   void set_head_coded(const uint8_t* hc) { w_.head_coded = hc; }
@@ -334,12 +433,6 @@ class Draft {
   // step's sessions' sampling (entry k's at samp[k]; draft() reads samp[0]), td [kDraft] the drafter temperature
   // factor per depth (> 0). Never called: the passes are today's (no kernel reads samp).
   void set_couple(const NoiseSamp* samp, const float* td);
-  // Draft-only top-8 (4 ranks x top-2) Gumbel draft switcher (DSGB10_TOP2, default off).
-  void set_top2(const NoiseSamp* samp, Top2Cfg cfg);
-  // DDTree (Phase 4B): expose Top-2 Markov candidates (gcand2) and optional 1-call depth-2 child for alt depth-1.
-  void enable_ddtree(bool d2child = false);
-  const Cand2* top2() const;
-  const Cand* d2child() const;
   const float* cf_raw() const { return cf_w_ ? cf_raw_ : nullptr; }  // device [16]: the MLP's inputs of the last draft()
 
   // EXPERIMENT, bench only (docs/engine.md, "Draft trees"; ProbeOut): enable_probe() once, before any capture
@@ -353,9 +446,11 @@ class Draft {
   // Results on the device, valid once draft()'s work is done; the same bits on every rank.
   const int* ids() const { return ids_; }              // [6]: the input token, then d1..d5
   const int* tokens() const { return ids_ + 1; }       // [5]: d1..d5
-  const float* confidence() const { return conf_; }    // [kDraft]: logit of P(d_j accepted | d_1 .. d_j-1 were)
-  const float* survival() const { return conf_ + (kConfStride / 2); }  // [kDraft]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
+  const float* confidence() const { return conf_; }    // [5]: logit of P(d_j accepted | d_1 .. d_j-1 were)
+  const float* survival() const { return conf_ + 8; }  // [5]: P(d_1 .. d_j all accepted) = prod sigmoid(conf)
   const float* logits() const;                         // [5][32320]: this rank's slice of the biased logits
+  // Wave 5 Phase H (DSGB10_ECOSPEC=1): device pointer to depth-0 top-2 candidate (tok1, p1, tok2, p2).
+  const EcoSibPair* eco_sib() const;
   attn::Window window(int b) const;  // block b's window KV in the current slot (ring slot = position & 255)
 
   Taps taps;
@@ -368,7 +463,7 @@ class Draft {
   // mix() over a batch pass's rows, in the batch buffers (hc_project's rows per CTA group and hc_mix's CTA per
   // row keep every row's arithmetic its own)
   void draft_batch_wide(const BatchPass& p, cudaStream_t s);        // wide64: more than kBatchEnts entries
-  void draft_batch_head(const BatchPass& p, int R, cudaStream_t s, int j0 = 0, int j1 = -1, bool compact_in = false);  // a pass's head, Markov chains, confidence
+  void draft_batch_head(const BatchPass& p, int R, int ndb, cudaStream_t s);  // a pass's head, Markov chains, confidence
   void bmix(const uint16_t* x, int rows, const float* fn, const float* fn_all, const float* scale, const float* base,
             const uint16_t* norm, cudaStream_t s);
   attn::Window win(int b, const int* slot) const;  // the current slot's, or through a step's table
@@ -382,35 +477,19 @@ class Draft {
   int vrows_ = kVocabRank;
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
+  bool cf_batch_on_ = false;  // Wave 1E Branch B (DSGB10_CF_MLP_BATCH): fuse CF-MLP into batch markov_wide_kernel
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
   CoupleTd cpl_td_{};
-  const NoiseSamp* top2_samp_ = nullptr;
-  Top2Cfg top2_cfg_{};
-  bool ddtree_on_ = false, ddtree_d2child_ = false;
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;
   float cf_tail_[2] = {1.f, 0.f};  // blk7 (DSGB10_CF_TAIL): the gate's logit of drafts past the MLP's depths, A c + B
+  bool solo_fp8_dense_ = false;    // Wave 10A (DSGB10_DRAFT_FP4 bit 5): keep solo draft() dense in FP8, batch in MXFP4
+  bool head4_k128_on_ = false;     // Wave 5C (DSGB10_DRAFT_HEAD4_K128=1): MXFP4 k128 batch head active
+  int last_ndb_ = 0;               // Wave 5C: track last g_ndb written to device to prevent stale dynamic ndb
   Buf* b_;
   int* ids_;
   float* conf_;
 };
-
-// Direct test entry points for Phase 3B zero-spill Markov batch verification (0-ULP parity vs markov_kernel).
-void run_markov_legacy_batch_fp8(int j, int n_ents, const int* ids, const Cand* gcand, const uint16_t* membed,
-                                 const uint8_t* mhead, const uint8_t* mscale, const float* logits, float* dl,
-                                 uint16_t* emb, Cand* cta, Cand* cand, unsigned* counter, int vbase, const int* ent,
-                                 const NoiseSamp* nz, const int* start, CoupleTd ctd, int vrows, cudaStream_t s);
-void run_markov_fixed_batch_fp8(int j, int Q, const int* ids, const Cand* gcand, const uint16_t* membed,
-                                const uint8_t* mhead, const uint8_t* mscale, const float* logits, float* dl,
-                                uint16_t* emb, Cand* cta, Cand* cand, unsigned* counter, int vbase, const int* ent,
-                                const NoiseSamp* nz, const int* start, CoupleTd ctd, int vrows, cudaStream_t s);
-void run_markov_fixed_top2_batch_fp8(int j, int Q, const int* ids, const Cand2* gcand, const Cand2* graw4,
-                                     const uint16_t* membed, const uint8_t* mhead, const uint8_t* mscale,
-                                     const float* logits, float* dl, uint16_t* emb, Cand2* cta, Cand2* cand,
-                                     unsigned* counter, int vbase, const int* ent, const NoiseSamp* nz,
-                                     const int* start, CoupleTd ctd, const NoiseSamp* t2_nz, Top2Cfg t2, int vrows,
-                                     cudaStream_t s);
-int head4_max_r_cfg();
 
 }  // namespace dspark

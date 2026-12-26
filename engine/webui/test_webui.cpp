@@ -413,7 +413,7 @@ void test_multi_node_cluster_gpu() {
         s.power_limit_w = 120.0;
         s.sm_mhz = 2400 + i * 5;
         s.mem_total = 128ULL << 30;
-        s.mem_used = (96ULL + static_cast<uint64_t>(i)) << 30;
+        s.mem_used = (uint64_t{96} + static_cast<uint64_t>(i)) << 30;
         s.has_nvidia_smi = true;
         s.online = true;
         hub.update_node_gpu_sample(i, s);
@@ -877,6 +877,289 @@ void test_honest_decode_and_prefill_statistics() {
      up_th.join();
  }
 
+void test_hardening_memory_concurrency_and_security() {
+    // 1. CSPRNG random_hex uniqueness & format
+    {
+        std::vector<std::string> seen;
+        bool all_hex = true;
+        bool all_uniq = true;
+        for (int i = 0; i < 32; ++i) {
+            std::string h = random_hex(32);
+            if (h.size() != 32) all_hex = false;
+            for (char c : h) {
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) all_hex = false;
+            }
+            for (const auto& prev : seen) {
+                if (prev == h) all_uniq = false;
+            }
+            seen.push_back(std::move(h));
+        }
+        CHECK(all_hex && all_uniq, "random_hex(32) generates 32 unique lowercase hex strings");
+    }
+
+    // 2. Bounded monitor tools extraction & usage sanitization
+    {
+        ClusterInfo info;
+        TelemetryHub hub(info);
+        ojson nested_type = {{"type", "string"}};
+        for (int d = 0; d < 3; ++d) {
+            ojson arr = ojson::array();
+            for (int k = 0; k < 4; ++k) arr.push_back(nested_type);
+            nested_type = {{"anyOf", std::move(arr)}};
+        }
+        ojson tools = ojson::array();
+        for (int t = 0; t < 64; ++t) {
+            ojson props = ojson::object();
+            for (int p = 0; p < 64; ++p) {
+                props["param_" + std::to_string(p)] = {
+                    {"type", "string"},
+                    {"description", std::string(300, 'D')},
+                };
+            }
+            props["nested_union"] = nested_type;
+            tools.push_back({
+                {"type", "function"},
+                {"function", {
+                    {"name", "tool_" + std::to_string(t)},
+                    {"description", std::string(300, 'T')},
+                    {"parameters", {{"type", "object"}, {"properties", std::move(props)}}},
+                }},
+            });
+        }
+        std::string mid = hub.monitor_begin("/v1/chat/completions", "deepseek",
+                                            ojson{{"model", "deepseek"}, {"tools", std::move(tools)}}, false);
+        ojson dirty_usage = {
+            {"prompt_tokens", 42},
+            {"completion_tokens", nullptr},
+            {"evil_blob", std::string(100000, 'E')},
+            {"prompt_tokens_details", {{"cached_tokens", 12}, {"bad_str", "nope"}}},
+        };
+        hub.monitor_finish(mid, 200, dirty_usage, ojson{{"prompt_ms", 10.5}, {"bad", "ignored"}});
+        ojson det = hub.monitor_snapshot(mid);
+        CHECK(det["tools"].dump().size() <= kMaxMonitorBytes * 2, "monitor tools extraction strictly bounded");
+        CHECK(det["usage"].contains("prompt_tokens") && det["usage"]["prompt_tokens"] == 42,
+              "monitor usage keeps valid numeric fields");
+        CHECK(!det["usage"].contains("evil_blob") && !det["usage"].contains("completion_tokens"),
+              "monitor usage strips non-numeric / string / null bloat");
+        CHECK(det["usage"]["prompt_tokens_details"]["cached_tokens"] == 12 &&
+                  !det["usage"]["prompt_tokens_details"].contains("bad_str"),
+              "monitor usage preserves nested cached_tokens while stripping strings");
+    }
+
+    // 3. Proxy hardening: >8MiB non-SSE drain, malformed usage (no std::terminate), path traversal,
+    //    event_logging/batch 2MiB cap, SSE early abort, and fast server.stop() with blocked upstream.
+    std::atomic<bool> release_slow{false};
+    httplib::Server mock_up;
+    mock_up.Get("/v1/models/large-non-sse", [](const httplib::Request&, httplib::Response& res) {
+        std::string payload(10ULL * 1024 * 1024, 'M');
+        res.status = 200;
+        res.set_content(std::move(payload), "application/json");
+    });
+    mock_up.Post("/v1/chat/completions", [](const httplib::Request& req, httplib::Response& res) {
+        if (req.body.find("malformed-usage") != std::string::npos) {
+            res.status = 200;
+            res.set_content(
+                R"({"choices":[{"message":{"content":"ok"}}],"usage":{"completion_tokens":null,"output_tokens":"bad"}})",
+                "application/json");
+            return;
+        }
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [](size_t, httplib::DataSink& sink) {
+                std::string chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"" +
+                                    std::string(32768, 'S') + "\"}}]}\n\n";
+                for (int i = 0; i < 600; ++i) {
+                    if (!sink.is_writable() || !sink.write(chunk.data(), chunk.size())) return false;
+                }
+                sink.done();
+                return true;
+            });
+    });
+    mock_up.Get("/v1/models/slow-hang", [&](const httplib::Request&, httplib::Response& res) {
+        for (int i = 0; i < 100 && !release_slow.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        res.status = 200;
+        res.set_content(R"({"id":"slow"})", "application/json");
+    });
+    int up_port = mock_up.bind_to_any_port("127.0.0.1");
+    CHECK(up_port > 0, "hardening mock upstream bound");
+    std::thread up_th([&]() { mock_up.listen_after_bind(); });
+
+    ClusterInfo info;
+    TelemetryHub hub(info);
+    WebUiConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.upstream_url = "http://127.0.0.1:" + std::to_string(up_port);
+    WebUiServer server(hub, cfg);
+    int port = server.start_async();
+    CHECK(port > 0, "hardening WebUiServer bound");
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(15, 0);
+
+    // 3a. Non-SSE > 8 MiB must NOT deadlock
+    auto r_big = cli.Get("/v1/models/large-non-sse");
+    CHECK(r_big && r_big->status == 200 && r_big->body.size() == 10ULL * 1024 * 1024,
+          "non-SSE 10 MiB (>8MiB pipe cap) proxies cleanly without deadlocking");
+
+    // 3b. Malformed upstream usage (null/string completion_tokens) must NOT crash server
+    auto r_badu = cli.Post("/v1/chat/completions",
+                           R"({"model":"deepseek","messages":[{"role":"user","content":"malformed-usage"}]})",
+                           "application/json");
+    CHECK(r_badu && r_badu->status == 200, "malformed upstream completion_tokens handled without std::terminate");
+
+    // 3c. Upstream path traversal / control-char / whitespace / CRLF injection rejected
+    auto r_trav = cli.Get("/v1/models/..%2fmetrics");
+    CHECK(r_trav && r_trav->status == 400, "upstream path traversal /v1/models/..%2fmetrics rejected with 400");
+    auto r_ctrl = cli.Get("/v1/models/foo%01bar");
+    CHECK(r_ctrl && r_ctrl->status == 400, "upstream path control-char injection rejected with 400");
+    auto r_sp = cli.Get("/v1/models/foo%20HTTP%2f1.1");
+    CHECK(r_sp && r_sp->status == 400, "upstream path space injection rejected with 400");
+    auto r_crlf = cli.Get("/v1/models/foo%0d%0aX-Injected:1");
+    CHECK(r_crlf && (r_crlf->status == 400 || r_crlf->status == 404),
+          "upstream path CRLF injection rejected with 400/404");
+
+    // 3d. /api/event_logging/batch accepts small payload and rejects > 2 MiB with 413
+    auto r_ev_ok = cli.Post("/api/event_logging/batch", R"({"events":[]})", "application/json");
+    CHECK(r_ev_ok && r_ev_ok->status == 200, "small /api/event_logging/batch returns 200");
+    std::string ev_big(3ULL * 1024 * 1024, 'X');
+    auto r_ev_413 = cli.Post("/api/event_logging/batch", ev_big, "application/json");
+    CHECK(r_ev_413 && r_ev_413->status == 413, "oversized >2MiB /api/event_logging/batch rejected with 413");
+
+    // 3e. SSE client disconnect under heavy backpressure completes without hanging
+    {
+        httplib::Client scli("127.0.0.1", port);
+        scli.set_read_timeout(5, 0);
+        int got_chunks = 0;
+        httplib::Request hreq;
+        hreq.method = "POST";
+        hreq.path = "/v1/chat/completions";
+        hreq.headers.emplace("Content-Type", "application/json");
+        hreq.body = R"({"model":"deepseek","stream":true,"messages":[{"role":"user","content":"stream"}]})";
+        hreq.content_receiver = [&](const char*, size_t, uint64_t, uint64_t) -> bool {
+            ++got_chunks;
+            return false;
+        };
+        (void)scli.send(hreq);
+        CHECK(got_chunks >= 1, "SSE client received chunk and disconnected cleanly");
+    }
+
+    // 3f. Active blocked upstream request during concurrent server.stop() cancels quickly with zero UAF / double-join hang
+    std::thread slow_client([port]() {
+        httplib::Client sc("127.0.0.1", port);
+        sc.set_read_timeout(10, 0);
+        (void)sc.Get("/v1/models/slow-hang");
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    auto t_stop0 = std::chrono::steady_clock::now();
+    std::thread stop_racer([&]() { server.stop(); });
+    server.stop();
+    stop_racer.join();
+    auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t_stop0)
+                       .count();
+    CHECK(stop_ms < 2500, "concurrent server.stop() cancels active proxy worker and finishes cleanly in <2.5s");
+
+    release_slow.store(true, std::memory_order_release);
+    slow_client.join();
+    mock_up.stop();
+    up_th.join();
+
+    // 4. Persistent cumulative totals JSON: legacy schema load, 0600 atomic save, reset, symlink & oversize guards
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path tmp_dir = fs::temp_directory_path() / ("dswebui_tot_" + random_hex(8));
+        fs::create_directories(tmp_dir, ec);
+        fs::path tot_file = tmp_dir / "telemetry-totals.json";
+
+        // 4a. Load legacy v1 totals file and accumulate new request on top
+        {
+            std::ofstream f(tot_file);
+            f << R"({"version":1,"since":1798032831.5,"requests":5613,"written":4381420,"decoded":4375807,"prompt":1268200756,"reused":1258001692,"prompt_ms":1641521.5,"decode_ms":42176053.1})";
+        }
+        ::chmod(tot_file.c_str(), 0600);
+        {
+            ClusterInfo ci;
+            TelemetryHub h1(ci);
+            h1.set_totals_path(tot_file.string());
+            ojson s1 = h1.build_state_json();
+            CHECK(s1["totals"]["requests"].get<uint64_t>() == 5613, "loaded legacy persisted requests count");
+            CHECK(s1["totals"]["prompt"].get<uint64_t>() == 1268200756ULL, "loaded legacy persisted prompt tokens");
+            CHECK(s1["totals"]["written"].get<uint64_t>() == 4381420ULL, "loaded legacy persisted written tokens");
+            CHECK(s1["totals"]["reused"].get<uint64_t>() == 1258001692ULL, "loaded legacy persisted reused tokens");
+
+            CompletedRequestInfo c;
+            c.req_id = 9999;
+            c.prompt_tokens = 1000;
+            c.reused_tokens = 400;
+            c.output_tokens = 51;
+            c.decoded_tokens = 50;
+            c.prompt_ms = 50.0;
+            c.decode_ms = 250.0;
+            h1.on_request_complete(c);
+            h1.set_pricing(0.25, 1.5, 0.25, 0.05);
+        }
+
+        // 4b. Reload into a brand-new TelemetryHub instance -> totals & pricing survive restart with 0600 perms
+        struct stat tst{};
+        CHECK(::lstat(tot_file.c_str(), &tst) == 0 && (tst.st_mode & 0777) == 0600,
+              "persisted telemetry-totals.json written atomically with 0600 permissions");
+        {
+            ClusterInfo ci;
+            TelemetryHub h2(ci);
+            h2.set_totals_path(tot_file.string());
+            ojson s2 = h2.build_state_json();
+            CHECK(s2["totals"]["requests"].get<uint64_t>() == 5614, "persisted requests survive hub restart");
+            CHECK(s2["totals"]["prompt"].get<uint64_t>() == 1268201756ULL, "persisted prompt tokens survive hub restart");
+            CHECK(s2["totals"]["written"].get<uint64_t>() == 4381471ULL, "persisted written tokens survive hub restart");
+            CHECK(std::abs(s2["totals"]["cost_input_per_million"].get<double>() - 0.25) < 1e-6,
+                  "persisted pricing survives hub restart");
+            h2.reset_totals();
+        }
+        {
+            ClusterInfo ci;
+            TelemetryHub h3(ci);
+            h3.set_totals_path(tot_file.string());
+            ojson s3 = h3.build_state_json();
+            CHECK(s3["totals"]["requests"].get<uint64_t>() == 0 && s3["totals"]["prompt"].get<uint64_t>() == 0,
+                  "reset_totals persists cleanly across restart");
+        }
+
+        // 4c. Symlink and oversized (>64KiB) totals files are refused safely
+        fs::path target_file = tmp_dir / "real_target.json";
+        {
+            std::ofstream f(target_file);
+            f << R"({"version":1,"requests":777,"prompt":888,"written":999})";
+        }
+        fs::path sym_file = tmp_dir / "sym_totals.json";
+        fs::create_symlink(target_file, sym_file, ec);
+        {
+            ClusterInfo ci;
+            TelemetryHub hsym(ci);
+            hsym.set_totals_path(sym_file.string());
+            ojson ss = hsym.build_state_json();
+            CHECK(ss["totals"]["requests"].get<uint64_t>() == 0, "symlink totals file refused on load");
+        }
+        fs::path huge_file = tmp_dir / "huge_totals.json";
+        {
+            std::ofstream f(huge_file);
+            f << std::string(70000, ' ');
+        }
+        {
+            ClusterInfo ci;
+            TelemetryHub hh(ci);
+            hh.set_totals_path(huge_file.string());
+            CHECK(hh.build_state_json()["totals"]["requests"].get<uint64_t>() == 0,
+                  "oversized >64KiB totals file refused safely");
+        }
+        fs::remove_all(tmp_dir, ec);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -887,6 +1170,7 @@ int main() {
     test_http_security_sse_and_bench();
     test_embedded_gateway_csrf_and_key_rotation();
     test_honest_decode_and_prefill_statistics();
+    test_hardening_memory_concurrency_and_security();
     std::printf("dswebui_test: %d passed, %d failed\n", g_pass.load(), g_fail.load());
     return g_fail.load() == 0 ? 0 : 1;
 }
