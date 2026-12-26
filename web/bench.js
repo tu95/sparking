@@ -4,7 +4,7 @@
    submits true concurrent batches (bypassing browser HTTP/1.1 connection caps
    and pre-warming KV slots cleanly when startCtx > 0), keeping hero charts & Slots live. */
 (function () {
-  const STORAGE_KEY = "ds41f-bench-history-v1";
+  const LEGACY_STORAGE_KEY = "ds41f-bench-history-v1";
   const MAX_HISTORY = 20;
 
   const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8, 12, 16];
@@ -51,18 +51,8 @@
     };
   }
 
-  function loadHistory() {
-    try {
-      const arr = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-      return Array.isArray(arr) ? arr : [];
-    } catch (_) {
-      return [];
-    }
-  }
-
-  function saveHistory(arr) {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(arr.slice(0, MAX_HISTORY))); } catch (_) {}
-  }
+  // Keep benchmark results in page memory only; purge any legacy localStorage history so reload starts clean.
+  try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch (_) {}
 
   const state = {
     mounted: false,
@@ -84,18 +74,18 @@
     prefillOptions: [...PREFILL_SIZES_DEFAULT],
     prefillSizes: [4096, 16384, 65536],
 
-    // Active / displayed run
+    // Active / displayed run (in-memory for current page session only; cleared on refresh)
     running: false,
     abortCtrl: null,
     statusText: "",
     liveText: "",
     progressPct: 0,
     activeJob: null,
-    history: loadHistory(),
+    history: [],
     copiedUntil: 0,
   };
 
-  // Keep earlier runs in storage without mixing incompatible results into this view.
+  // Keep only non-thinking decode and prefill runs from the current in-memory page session.
   function visibleHistory() {
     return state.history.filter(job => {
       if (job?.kind === "prefill") return true;
@@ -104,8 +94,6 @@
         (!cfg.thinkingLevel || cfg.thinkingLevel === "off");
     });
   }
-
-  state.activeJob = visibleHistory()[0] || null;
 
   async function runServerBench(payload, job, ctrl) {
     const res = await fetch("api/bench", {
@@ -255,7 +243,6 @@
       state.liveText = "";
       if (job.results.length) {
         state.history = [job, ...state.history.filter(x => x.id !== job.id)].slice(0, MAX_HISTORY);
-        saveHistory(state.history);
       }
       render();
     }
@@ -298,7 +285,6 @@
       state.liveText = "";
       if (job.results.length) {
         state.history = [job, ...state.history.filter(x => x.id !== job.id)].slice(0, MAX_HISTORY);
-        saveHistory(state.history);
       }
       render();
     }
@@ -587,7 +573,6 @@
     const clearBtn = root.querySelector("#bn-clear-hist");
     if (clearBtn) clearBtn.onclick = () => {
       state.history = [];
-      saveHistory([]);
       if (!state.running) state.activeJob = null;
       render();
     };

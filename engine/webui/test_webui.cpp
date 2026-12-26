@@ -534,8 +534,14 @@ void test_embedded_gateway_csrf_and_key_rotation() {
     auto r_bench_js = cli.Get("/web/bench.js");
     CHECK(r_bench_js && r_bench_js->status == 200 &&
               r_bench_js->body.find("SPARK_BENCH") != std::string::npos &&
+              r_bench_js->body.find("localStorage.setItem") == std::string::npos &&
+              r_bench_js->body.find("localStorage.getItem") == std::string::npos &&
+              r_bench_js->body.find("localStorage.removeItem(LEGACY_STORAGE_KEY)") != std::string::npos &&
+              r_bench_js->body.find("history: []") != std::string::npos &&
               !has_mixed_case_brand(r_bench_js->body),
-          "GET /web/bench.js uses SPARK_BENCH with lowercase sparking branding");
+          "GET /web/bench.js keeps results in page memory only and purges legacy localStorage history");
+    CHECK(r_home && r_home->body.find("web/bench.js?v=0234") != std::string::npos,
+          "GET / cache-busts web/bench.js?v=0234");
     auto r_app_js = cli.Get("/web/app.js");
     CHECK(r_app_js && r_app_js->status == 200 &&
               r_app_js->body.find("sparking.key") != std::string::npos &&
