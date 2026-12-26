@@ -1,0 +1,53 @@
+{
+  "$schema_version": 1,
+  "description": "Single source of truth shared between C++20 engine/webui and browser web/* assets. Edit this file and run `python3 tools/sync_ui_contract.py && python3 tools/embed_web_assets.py`.",
+  "brand": {
+    "canonical": "sparking",
+    "key_storage": "sparking.key",
+    "lang_storage": "sparking-lang",
+    "legacy_bench_storage": "ds41f-bench-history-v1",
+    "admin_header": "x-sparking-admin"
+  },
+  "size_format": {
+    "mib_threshold": 1048576,
+    "kib_threshold": 1024,
+    "test_vectors": [
+      [0, "0"],
+      [1, "1"],
+      [512, "512"],
+      [1023, "1023"],
+      [1024, "1K"],
+      [4096, "4K"],
+      [65536, "64K"],
+      [262144, "256K"],
+      [524288, "512K"],
+      [983040, "960K"],
+      [1048575, "1024K"],
+      [1048576, "1M"],
+      [1572864, "1.5M"],
+      [2097152, "2M"]
+    ]
+  },
+  "bench": {
+    "modes": ["decode", "prefill"],
+    "prompt_types": ["code", "structured", "prose", "json"],
+    "thinking_levels": ["off", "low", "high", "xhigh"],
+    "concurrency_options": [1, 2, 4, 6, 8, 12, 16],
+    "default_concurrency": [1, 4, 8, 16],
+    "prefill_sizes_default": [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 983040],
+    "default_prefill_sizes": [4096, 16384, 65536],
+    "start_ctx_presets": [0, 4096, 16384, 65536, 131072, 262144],
+    "max_tokens_min": 1,
+    "max_tokens_max": 4096,
+    "max_tokens_default": 256,
+    "sse_events": ["status", "result", "done"],
+    "sse_phases": ["flushing", "sizing", "warming", "running"],
+    "error_codes": {
+      "busy": "bench_busy"
+    }
+  },
+  "pd_policy": {
+    "modes": ["auto", "decode", "prefill", "custom"],
+    "default_mode": "decode"
+  }
+}

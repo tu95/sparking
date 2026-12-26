@@ -4,21 +4,27 @@
    submits true concurrent batches (bypassing browser HTTP/1.1 connection caps
    and pre-warming KV slots cleanly when startCtx > 0), keeping hero charts & Slots live. */
 (function () {
-  const LEGACY_STORAGE_KEY = "ds41f-bench-history-v1";
+  const CONTRACT = window.SPARK_CONTRACT || null;
+  const LEGACY_STORAGE_KEY = CONTRACT ? CONTRACT.brand.legacy_bench_storage : "ds41f-bench-history-v1";
   const MAX_HISTORY = 20;
 
-  const CONCURRENCY_OPTIONS = [1, 2, 4, 6, 8, 12, 16];
-  const PREFILL_SIZES_DEFAULT = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 983040];
-  const START_CTX_PRESETS = [0, 4096, 16384, 65536, 131072, 262144];
+  const CONCURRENCY_OPTIONS = CONTRACT ? CONTRACT.bench.concurrency_options : [1, 2, 4, 6, 8, 12, 16];
+  const PREFILL_SIZES_DEFAULT = CONTRACT ? CONTRACT.bench.prefill_sizes_default : [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 983040];
+  const START_CTX_PRESETS = CONTRACT ? CONTRACT.bench.start_ctx_presets : [0, 4096, 16384, 65536, 131072, 262144];
+  const KEY_STORAGE = CONTRACT ? CONTRACT.brand.key_storage : "sparking.key";
+  const BENCH_BUSY_CODE = CONTRACT ? CONTRACT.bench.error_codes.busy : "bench_busy";
 
   const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
   const t = (k, p) => (window.BTI18N ? window.BTI18N.t(k, p) : k);
 
   function fmtSize(n) {
+    if (CONTRACT && typeof CONTRACT.fmtSize === "function") {
+      return CONTRACT.fmtSize(n, t("bench.empty"));
+    }
     if (!n) return t("bench.empty");
     if (n >= 1048576) return `${+(n / 1048576).toFixed(1)}M`;
-    if (n >= 1024) return `${Math.round(n / 1024)}K`;
+    if (n >= 1024) return `${Math.floor((n + 512) / 1024)}K`;
     return String(n);
   }
 
@@ -44,7 +50,7 @@
 
   function authHeaders() {
     let k = "";
-    try { k = sessionStorage.getItem("sparking.key") || ""; } catch (_) {}
+    try { k = sessionStorage.getItem(KEY_STORAGE) || ""; } catch (_) {}
     return {
       "Content-Type": "application/json",
       ...(k ? { Authorization: `Bearer ${k}` } : {}),
@@ -106,7 +112,7 @@
       let msg = `HTTP ${res.status}`;
       try {
         const j = await res.json();
-        if (res.status === 409 || j.error?.code === "bench_busy") {
+        if (res.status === 409 || j.error?.code === BENCH_BUSY_CODE) {
           msg = t("bench.busy");
         } else if (j.error?.message) {
           msg = j.error.message;

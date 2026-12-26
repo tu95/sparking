@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """Generate engine/webui/embedded_assets.hpp from web/* so sparking_webui / dsgb10_webui
-is a 100% self-contained pure C++20 single binary with zero external static file dependencies."""
+is a 100% self-contained pure C++20 single binary with zero external static file dependencies.
+
+Usage:
+  python3 tools/embed_web_assets.py           # regenerate embedded_assets.hpp
+  python3 tools/embed_web_assets.py --check   # fail (exit 1) if embedded_assets.hpp is stale
+"""
+from __future__ import annotations
+
+import argparse
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,7 +29,7 @@ MIME = {
 }
 
 
-def main() -> None:
+def render_embedded_assets() -> tuple[str, int, int]:
     files = sorted(p for p in WEB.rglob("*") if p.is_file() and p.suffix.lower() in MIME)
     lines = [
         "#pragma once",
@@ -70,9 +79,27 @@ def main() -> None:
     lines.append("}")
     lines.append("}  // namespace dswebui")
     lines.append("")
-    OUT.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Embedded {len(entries)} assets ({sum(x[3] for x in entries)} bytes) -> {OUT}")
+    return "\n".join(lines), len(entries), sum(x[3] for x in entries)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--check", action="store_true", help="Fail if embedded_assets.hpp is out of sync with web/*")
+    args = ap.parse_args()
+
+    rendered, n_entries, total_bytes = render_embedded_assets()
+    if args.check:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != rendered:
+            print(f"[embed_web_assets] FAIL: {OUT.relative_to(ROOT)} is out of sync with web/*", file=sys.stderr)
+            print("Run: python3 tools/embed_web_assets.py", file=sys.stderr)
+            return 1
+        print(f"[embed_web_assets] OK: {n_entries} assets ({total_bytes} bytes) in sync")
+        return 0
+
+    OUT.write_text(rendered, encoding="utf-8")
+    print(f"Embedded {n_entries} assets ({total_bytes} bytes) -> {OUT}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,4 +1,5 @@
 #include "telemetry_hub.hpp"
+#include "ui_contract.hpp"
 #include "webui_server.hpp"
 
 #include "third_party/httplib.h"
@@ -540,10 +541,32 @@ void test_embedded_gateway_csrf_and_key_rotation() {
               r_bench_js->body.find("history: []") != std::string::npos &&
               !has_mixed_case_brand(r_bench_js->body),
           "GET /web/bench.js keeps results in page memory only and purges legacy localStorage history");
-    CHECK(r_home && r_home->body.find("web/bench.js?v=0234") != std::string::npos &&
+    auto r_contract_js = cli.Get("/web/ui-contract.js");
+    CHECK(r_contract_js && r_contract_js->status == 200 &&
+              r_contract_js->body.find("SPARK_CONTRACT") != std::string::npos &&
+              r_contract_js->body.find("1048576") != std::string::npos &&
+              !has_mixed_case_brand(r_contract_js->body),
+          "GET /web/ui-contract.js serves generated frontend/backend single-source-of-truth contract");
+    {
+        bool all_vec_ok = true;
+        for (const auto& v : dswebui::contract::kSizeFormatVectors) {
+            if (dswebui::contract::fmt_size_label(v.input) != v.expected) {
+                all_vec_ok = false;
+                std::fprintf(stderr, "Size vector mismatch: input=%d got=%s want=%s\n",
+                             v.input, dswebui::contract::fmt_size_label(v.input).c_str(), v.expected);
+            }
+        }
+        CHECK(all_vec_ok && dswebui::contract::fmt_size_label(983040) == "960K" &&
+                  dswebui::contract::fmt_size_label(1048576) == "1M" &&
+                  dswebui::contract::fmt_size_label(-42) == "0",
+              "C++ fmt_size_label matches all shared/ui_contract.json vectors (983040 -> 960K, 1048576 -> 1M)");
+    }
+    CHECK(r_home && r_home->body.find("web/ui-contract.js?v=0236") != std::string::npos &&
+              r_home->body.find("web/bench.js?v=0236") != std::string::npos &&
               r_home->body.find("web/app.css?v=0235") != std::string::npos &&
+              r_home->body.find("web/app.js?v=0236") != std::string::npos &&
               r_home->get_header_value("Cache-Control").find("no-store") != std::string::npos,
-          "GET / cache-busts web/bench.js?v=0234 & web/app.css?v=0235 with no-store HTML cache control");
+          "GET / cache-busts web/ui-contract.js, bench.js, app.css & app.js with no-store HTML cache control");
     auto r_app_css = cli.Get("/web/app.css");
     CHECK(r_app_css && r_app_css->status == 200 &&
               r_app_css->body.find("#n-slots { min-width: 6ch; }") != std::string::npos &&

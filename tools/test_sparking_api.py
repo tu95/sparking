@@ -40,8 +40,14 @@ def auth_headers(extra=None, use_x_api_key=False, key_override=None):
     return hdrs
 
 
+def _validate_http_url(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Refusing non-HTTP(S) URL: {url!r}")
+    return url
+
+
 def http_req(method: str, path: str, body=None, headers=None, timeout=90, auth=True, use_x_api_key=False, key_override=None):
-    url = BASE + path
+    url = _validate_http_url(BASE + path)
     hdrs = auth_headers(headers, use_x_api_key=use_x_api_key, key_override=key_override) if auth else dict(headers or {})
     data = None
     if body is not None:
@@ -59,7 +65,7 @@ def http_req(method: str, path: str, body=None, headers=None, timeout=90, auth=T
 
 
 def read_sse_events(method: str, path: str, body=None, max_events=400, timeout=180, use_x_api_key=False):
-    url = BASE + path
+    url = _validate_http_url(BASE + path)
     hdrs = auth_headers({"Accept": "text/event-stream"}, use_x_api_key=use_x_api_key)
     data = None
     if body is not None:

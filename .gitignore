@@ -1,5 +1,6 @@
 # Build outputs & toolchains
 .claude/
+.review-gate-build/
 build/
 build-*/
 target/

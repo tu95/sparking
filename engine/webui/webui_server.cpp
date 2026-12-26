@@ -3,6 +3,7 @@
 // zero-restart API key & P/D policy controls, and unified OpenAI / Anthropic / Codex / SGLang HTTP+SSE routes.
 #include "webui_server.hpp"
 #include "embedded_assets.hpp"
+#include "ui_contract.hpp"
 
 #include "third_party/httplib.h"
 
@@ -511,14 +512,7 @@ bool bench_sse_event(httplib::DataSink& sink, const char* event_name, const ojso
 }
 
 std::string fmt_size_label(int32_t n) {
-    if (n <= 0) return "0";
-    if (n >= 950000) {
-        char b[32];
-        std::snprintf(b, sizeof(b), "%.1fM", static_cast<double>(n) / 1048576.0);
-        return (n >= 980000 && n <= 1048576) ? "1M" : b;
-    }
-    if (n >= 1024) return std::to_string((n + 512) / 1024) + "K";
-    return std::to_string(n);
+    return contract::fmt_size_label(n);
 }
 
 // Standardized multi-concurrency Decode & Cold Prefill benchmark prompt builder:
@@ -1930,12 +1924,14 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
     }
     if (body.contains("prompt_type") && body["prompt_type"].is_string()) {
         std::string pt = body["prompt_type"].get<std::string>();
-        if (pt == "code" || pt == "structured" || pt == "prose" || pt == "json") {
+        if (contract::is_valid_prompt_type(pt)) {
             spec.prompt_type = std::move(pt);
         }
     }
     if (body.contains("max_tokens") && body["max_tokens"].is_number()) {
-        spec.max_tokens = static_cast<int32_t>(json_to_clamped_i64(body["max_tokens"], 1, 4096, 256));
+        spec.max_tokens = static_cast<int32_t>(
+            json_to_clamped_i64(body["max_tokens"], contract::kBenchMaxTokensMin,
+                                contract::kBenchMaxTokensMax, contract::kBenchMaxTokensDefault));
     }
     if (body.contains("temperature") && body["temperature"].is_number()) {
         double t = body["temperature"].get<double>();
@@ -1946,7 +1942,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
         for (char& ch : tl) {
             if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
         }
-        if (tl == "off" || tl == "low" || tl == "high" || tl == "xhigh") {
+        if (contract::is_valid_thinking_level(tl)) {
             spec.thinking_level = std::move(tl);
         }
     } else if (body.contains("thinking") && body["thinking"].is_boolean()) {
@@ -1969,7 +1965,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
             }
         }
         if (uniq.empty()) {
-            for (int32_t d : {1, 4, 8, 16}) {
+            for (int32_t d : contract::kBenchDefaultConcurrency) {
                 if (d <= max_slots) uniq.insert(d);
             }
             if (uniq.empty()) uniq.insert(1);
@@ -1985,7 +1981,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
             }
         }
         if (uniq.empty()) {
-            for (int32_t d : {4096, 16384, 65536}) {
+            for (int32_t d : contract::kBenchDefaultPrefillSizes) {
                 if (d <= max_ctx - 64) uniq.insert(d);
             }
         }
@@ -1995,7 +1991,7 @@ void WebUiServer::Impl::handle_api_bench(WebUiServer& self, const httplib::Reque
     auto lease = std::make_shared<BenchLease>(bench_busy);
     if (!lease->held) {
         send_error(res, 409, "Another benchmark run is already active",
-                   self.cfg_.cors_allow_origin, "conflict", "bench_busy");
+                   self.cfg_.cors_allow_origin, "conflict", std::string(contract::kBenchErrorBusy));
         return;
     }
 
@@ -2983,7 +2979,7 @@ void WebUiServer::stop() {
         if (impl_->srv_thread.joinable()) impl_->srv_thread.join();
         if (impl_->scraper_thread.joinable()) impl_->scraper_thread.join();
         if (impl_->proxy_ctl) {
-            std::unique_lock<std::mutex> lk(impl_->proxy_ctl->mu);
+            std::unique_lock<std::mutex> lk(impl_->proxy_ctl->mu);  // review-gate: allow (strict lock order: stop_mu -> proxy_ctl->mu)
             impl_->proxy_ctl->cv.wait(lk, [&]() {
                 return impl_->proxy_ctl->active_workers == 0;
             });
