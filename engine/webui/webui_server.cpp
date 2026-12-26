@@ -1314,7 +1314,9 @@ void WebUiServer::Impl::serve_static_asset(const WebUiServer& self, const std::f
             }
             std::string bytes;
             if (read_regular_file_bounded(candidate, kMaxStaticFileBytes, bytes)) {
-                res.set_header("Cache-Control", ext == ".woff2" ? "public, max-age=86400" : "no-cache");
+                res.set_header("Cache-Control",
+                               ext == ".woff2" ? "public, max-age=86400"
+                                               : (ext == ".html" ? "no-store, no-cache, must-revalidate" : "no-cache"));
                 res.status = 200;
                 res.set_content(std::move(bytes), mime_type_for(ext));
                 return;
@@ -1323,7 +1325,9 @@ void WebUiServer::Impl::serve_static_asset(const WebUiServer& self, const std::f
     }
 
     if (const EmbeddedAsset* emb = find_embedded_asset(rel.generic_string())) {
-        res.set_header("Cache-Control", ext == ".woff2" ? "public, max-age=86400" : "no-cache");
+        res.set_header("Cache-Control",
+                       ext == ".woff2" ? "public, max-age=86400"
+                                       : (ext == ".html" ? "no-store, no-cache, must-revalidate" : "no-cache"));
         res.status = 200;
         res.set_content(reinterpret_cast<const char*>(emb->data), emb->size, emb->mime_type);
         return;

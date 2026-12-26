@@ -195,11 +195,11 @@ body.mon-body main { flex: 1 1 0; overflow: hidden; }
 .tabs button[data-t].running { color: var(--accent); }
 .tabs button[data-t]::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: -1px; height: 2px; background: var(--accent); transform: scaleX(0); transition: transform .2s; }
 .tabs button[aria-selected="true"]::after { transform: scaleX(1); }
-.tabs em { display: inline-block; text-align: right; font: 400 12px/1 var(--font-mono); font-variant-numeric: tabular-nums; font-style: normal; color: var(--fg-3); overflow: hidden; white-space: nowrap; }
-#n-req { width: 4.4ch; }
-#n-slots { width: 5.4ch; }
-#n-gpu { width: 5.8ch; }
-#n-log { width: 4.4ch; }
+.tabs em { display: inline-block; text-align: right; font: 400 12px/1 var(--font-mono); font-variant-numeric: tabular-nums; font-style: normal; color: var(--fg-3); white-space: nowrap; }
+#n-req { min-width: 4.6ch; }
+#n-slots { min-width: 6ch; }
+#n-gpu { min-width: 6.5ch; }
+#n-log { min-width: 5.5ch; }
 .tabs em.hot { color: var(--accent); }
 .tabs em.warn { color: var(--warn); }
 .tog { display: flex; align-items: baseline; gap: 8px; font: 500 12.5px/1 var(--font-sans); color: var(--fg-3); }

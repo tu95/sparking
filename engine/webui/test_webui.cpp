@@ -540,8 +540,16 @@ void test_embedded_gateway_csrf_and_key_rotation() {
               r_bench_js->body.find("history: []") != std::string::npos &&
               !has_mixed_case_brand(r_bench_js->body),
           "GET /web/bench.js keeps results in page memory only and purges legacy localStorage history");
-    CHECK(r_home && r_home->body.find("web/bench.js?v=0234") != std::string::npos,
-          "GET / cache-busts web/bench.js?v=0234");
+    CHECK(r_home && r_home->body.find("web/bench.js?v=0234") != std::string::npos &&
+              r_home->body.find("web/app.css?v=0235") != std::string::npos &&
+              r_home->get_header_value("Cache-Control").find("no-store") != std::string::npos,
+          "GET / cache-busts web/bench.js?v=0234 & web/app.css?v=0235 with no-store HTML cache control");
+    auto r_app_css = cli.Get("/web/app.css");
+    CHECK(r_app_css && r_app_css->status == 200 &&
+              r_app_css->body.find("#n-slots { min-width: 6ch; }") != std::string::npos &&
+              r_app_css->body.find("#n-gpu { min-width: 6.5ch; }") != std::string::npos &&
+              r_app_css->body.find("#n-log { min-width: 5.5ch; }") != std::string::npos,
+          "GET /web/app.css prevents clipping on tab badges (#n-slots/#n-gpu/#n-log)");
     auto r_app_js = cli.Get("/web/app.js");
     CHECK(r_app_js && r_app_js->status == 200 &&
               r_app_js->body.find("sparking.key") != std::string::npos &&
