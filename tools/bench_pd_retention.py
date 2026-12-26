@@ -19,10 +19,10 @@ import concurrent.futures
 import json
 import math
 import os
-import statistics
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -116,6 +116,13 @@ def load_tokenizer_fn(tok_path: str):
         return None
 
 
+def validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
+    return url.rstrip("/")
+
+
 def stream_chat(
     url: str,
     key: str,
@@ -125,6 +132,7 @@ def stream_chat(
     on_first_tok=None,
     timeout: float = 300.0,
 ):
+    base_url = validate_http_url(url)
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -134,10 +142,13 @@ def stream_chat(
         "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"thinking": False},
     }
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
-        f"{url.rstrip('/')}/v1/chat/completions",
+        f"{base_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        headers=headers,
     )
     t0 = time.perf_counter()
     t_first = None
@@ -153,6 +164,8 @@ def stream_chat(
             if data == "[DONE]":
                 break
             obj = json.loads(data)
+            if isinstance(obj, dict) and obj.get("error"):
+                raise RuntimeError(f"Server returned SSE error: {obj['error']}")
             if obj.get("usage"):
                 usage = obj["usage"]
             ch = obj.get("choices", [])
@@ -169,6 +182,8 @@ def stream_chat(
                     else:
                         events.append((now, len(txt)))
     t_end = time.perf_counter()
+    if t_first is None:
+        raise RuntimeError("Stream ended without emitting any token (t_first is None)")
     u = usage or {}
     ptok = int(u.get("prompt_tokens", 0) or 0)
     ctok = int(u.get("completion_tokens", 0) or 0)
@@ -315,6 +330,7 @@ def measure_mixed_cell(
     ready_cnt = 0
     ready_lock = threading.Lock()
     all_ready = threading.Event()
+    bg_err = []
 
     def on_first(_ts):
         nonlocal ready_cnt
@@ -323,25 +339,33 @@ def measure_mixed_cell(
             if ready_cnt >= bg_conc:
                 all_ready.set()
 
+    def run_bg(prompt_text):
+        try:
+            return stream_chat(url, key, model, prompt_text, bg_max_tokens, on_first)
+        except Exception as exc:
+            with ready_lock:
+                bg_err.append(exc)
+                all_ready.set()
+            raise
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=bg_conc + 1) as ex:
-        bg_futs = [
-            ex.submit(stream_chat, url, key, model, p, bg_max_tokens, on_first)
-            for p in bg_prompts
-        ]
+        bg_futs = [ex.submit(run_bg, p) for p in bg_prompts]
         if not all_ready.wait(timeout=120.0):
             raise RuntimeError(f"Background streams did not reach first token (ready={ready_cnt}/{bg_conc})")
+        if bg_err:
+            raise RuntimeError(f"Background stream failed before shock injection: {bg_err[0]}") from bg_err[0]
 
         # Let background decode settle into steady state before injecting Prefill shocks
         time.sleep(0.75)
 
         shock_outs = []
         intervals = []  # exact Prefill-active intervals [(t_req_start, t_first_tok)]
-        for sp in shock_prompts:
+        for s_idx, sp in enumerate(shock_prompts):
             o = stream_chat(url, key, model, sp, max_tokens=8)
             shock_outs.append(o)
             intervals.append((o["t0"], o["t_first"]))
             # Tiny breath (150ms) between consecutive shocks so decode stays cleanly observable
-            if shock_shots > 1:
+            if s_idx + 1 < shock_shots:
                 time.sleep(0.15)
 
         bg_outs = [f.result() for f in bg_futs]
@@ -414,23 +438,51 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:18761")
     ap.add_argument("--key-file", default=os.path.expanduser("~/dsgb10/api-key"))
     ap.add_argument("--model", default="deepseek-v4.1-flash-uncensored")
-    ap.add_argument("--tokenizer", default="/home/gx1000/models/DeepSeek-V4.1-Flash-1214/tokenizer.json")
+    ap.add_argument("--tokenizer", default="")
     ap.add_argument("--bg-concs", default="4,8")
     ap.add_argument("--shocks", default="4096:3,16384:2,65536:1")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
-    key = open(args.key_file).read().strip()
-    tok_fn = load_tokenizer_fn(args.tokenizer)
+    validate_http_url(args.url)
+    key = ""
+    if args.key_file and os.path.exists(args.key_file):
+        with open(args.key_file, "r", encoding="utf-8") as kf:
+            key = kf.read().strip()
+    elif os.environ.get("DSGB10_API_KEY"):
+        key = os.environ["DSGB10_API_KEY"].strip()
+    elif args.key_file:
+        raise FileNotFoundError(f"API key file not found: {args.key_file}")
+
+    tok_path = args.tokenizer
+    if not tok_path:
+        for cand in (
+            os.path.join(os.environ.get("CKPT", ""), "tokenizer.json") if os.environ.get("CKPT") else "",
+            os.path.expanduser("~/dsgb10/weights/tokenizer.json"),
+        ):
+            if cand and os.path.exists(cand):
+                tok_path = cand
+                break
+    tok_fn = load_tokenizer_fn(tok_path)
     run_nonce = uuid.uuid4().hex[:8]
 
     bg_concs = [int(x) for x in args.bg_concs.split(",") if x.strip()]
+    if not bg_concs or any(b <= 0 for b in bg_concs):
+        raise ValueError(f"--bg-concs must contain positive integers, got: {args.bg_concs!r}")
     shocks = []
     for item in args.shocks.split(","):
-        if not item.strip():
+        item = item.strip()
+        if not item:
             continue
-        t_s, n_s = item.split(":")
-        shocks.append((int(t_s), int(n_s)))
+        if ":" not in item:
+            raise ValueError(f"Invalid --shocks entry (expected TOKENS:SHOTS): {item!r}")
+        t_s, n_s = item.split(":", 1)
+        tok_n, shot_n = int(t_s), int(n_s)
+        if tok_n <= 0 or shot_n <= 0:
+            raise ValueError(f"--shocks tokens and shots must be > 0, got: {item!r}")
+        shocks.append((tok_n, shot_n))
+    if not shocks:
+        raise ValueError("--shocks must contain at least one TOKENS:SHOTS entry")
 
     print(f"=== [{args.tag}] P/D COEXISTENCE RETENTION BENCHMARK ({args.url}, tok_fn={'exact' if tok_fn else 'heuristic'}) ===", flush=True)
 
@@ -485,7 +537,10 @@ def main():
         "pure_prefill": pure_p,
         "mixed_cells": cells,
     }
-    with open(args.out, "w") as f:
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
     print(f"Saved P/D retention report -> {args.out}", flush=True)
 

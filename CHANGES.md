@@ -6,6 +6,36 @@ Pure C++20 / CUDA 13.5 (`sm_121a`) native inference engine, Rust HTTP/SSE tokeni
 
 ---
 
+## v0.4.1 (2026-12-26) — Zero-Loss Agent Prefill/Decode Squeeze · P/D Coexistence Retention Benchmark (`87.2%–96.8%` `D+P` Efficiency) · In-Memory WebUI Benchmark Hygiene
+
+Zero-loss multi-agent latency & throughput squeeze on 4× NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5.1 `FULL-LTO`), strictly preserving native `MXFP4` routed experts + `MXFP8` dense/activations + `BF16/FP32` core layers + native `FP8/FP4` KV cache (**`0` target weight edits, `8/8 T=0 BIT-EXACT`** against `v0.4.0`).
+
+### Engine & Runtime Highlights
+- **Short-M Router & Dual-Weight Preload (`kernels/prefill.cu`, `kernels/gemv_{fp4,fp8}.cu`, `kernels/gemv16.cu`)**:
+  - `short_router 16×16` specialization (`N=384, M<=64` / `N=128, M<=128`) saturating all 48 GB10 SMs in bit-identical `K/64` order (adapted from https://github.com/blaesus/dsgx10).
+  - `pre2` dual-weight register preload before `pdl_wait()` across `gemv_fp4` (`k_gemv_fp8x_bf16`, `k_fp8h_1xwk`), `gemv_fp8` (spill-free `STACK:0 LOCAL:0`, keeping single preload on `k_gemv_fp8_rg<*, G=3, MT=2>`), and `gemv16` (adapted from https://github.com/blaesus/dsgx10).
+- **Cold Agent Prefill `M=2K..8K` Elimination (`model/prefill.cu`, `kernels/prefill_w73_moe.cuh`)**:
+  - Guarded `pipe_wob_fp8` with rank-uniform `Q > 2048` so `M=2521..8192` prefills read `g.wob_all` once instead of `4×` (`wob`: `30.0 → 9.9 ms` at `M=3557`).
+  - Lowered W73 persisting-L2 budget guard from `M >= 4096` to `M >= 2048`, enabling 16 MiB hardware persisting L2 `PersistFast` on `M=2048..4095` (`dnRS`: `96.4 → 85.0 ms` at `M=3557`).
+- **Batch-Isolated CopySam & Production Scheduling (`server/copy.h`, `server/cmd.cpp`, `serve-tp4-ring-cu135.sh`)**:
+  - Isolated multi-session `S >= 2` CopySam controls (`DSGB10_COPY_SHARED_MATCH=5`, `DSGB10_COPY_SHARED_MODE=0`, `DSGB10_COPY_SHARED_N0=16`, `DSGB10_COPY_SHARED=160`) from the Solo `S == 1` path (`COPY_MODE=1`, `COPY_N0=31`), with bit-0 mode clamping preventing accidental `kCopyModeJumpForward` collisions and exact active-session `s_on` accounting during batch-to-solo drain.
+  - Added `--store-min-avail-gib 1.5` (eliminating `56 → 0` spurious `headroom-guard` NVMe spills on `16×1M` clusters), `DSGB10_BATCH_PREFILL=4096,2` (`MAXLEN=4096`, `WAIT_MS=6,4,20`), `DSGB10_DRAFT_MAXB=7`, `DSGB10_DRAFT_WIDE_ND=8:5,176:4,224:3`, `DSGB10_DRAFT1=4`, `DSGB10_WIDE_S=6`, `DSGB10_WIDE_THRESH=0.10`, and `mode=auto` default P/D policy.
+- **New Standard Benchmark (`tools/bench_pd_retention.py`) & WebUI Benchmark Hygiene (`web/bench.js?v=0234`)**:
+  - Added [`tools/bench_pd_retention.py`](tools/bench_pd_retention.py) quantifying colocated P/D `D-Retention %`, `P-Retention %`, `D + P` cluster efficiency, and `ITL P95 / Max Stall` under zero-cache cold prefill shocks (`cached=0`, `100%` background streams alive).
+  - Updated `:8000` benchmark tab (`web/bench.js?v=0234`, `481/481` ASan/UBSan `dswebui_test`) to keep benchmark results strictly in page memory (cleared on reload; legacy `localStorage` purged; persistent backend `telemetry-totals.json` untouched).
+
+### Verified Before / After (`v0.4.0` live → `v0.4.1` `FULL-LTO`, `8/8 T=0 BIT-EXACT`)
+- **Pure Decode**: Solo `AVG6` `140.74 → 140.72 tok/s` (avg TTFT **`156.8 → 146.6 ms`**, `-10.2 ms`); `c=4` `169.47 → 168.60` (TTFT **`253.9 → 215.9 ms`**, `-15.0%`); **`c=8` `233.09 → 235.67 tok/s`** (`+2.58 tok/s` new record).
+- **4-Turn Coding Agents (`/v1/messages`)**:
+  - `1×`: `95.6 → 95.2 tok/s`, Cold TTFT **`427.1 → 406.8 ms`** (`-20.3 ms`), Warm P50 **`176.9 → 169.5 ms`**.
+  - **`4×`**: **`134.2 → 152.8 tok/s`** (steady **`138.9 → 161.1`**, **`+16.0%`**), GPU duty **`100.0%`**, tool-wait hidden **`100.0%`**, Cold P95 **`1,389 → 909 ms` (`-34.6%`)**, Warm P95 **`964 → 488 ms` (`-49.4%`)**, ITL P95 **`271 → 110 ms` (`-59.3%`)**, stalls `>250 ms` **`5.29% → 2.69%` (`-49.1%`)**.
+  - **`8×`**: **`152.2 → 171.3 tok/s`** (steady **`154.2 → 182.3`**, **`+18.2%`**), wall **`25.26 → 23.45 s` (`-1.81 s`)**, combined P+D **`5,631 → 6,095 tok/s` (`+8.2%`)**, Cold P95 **`2,572 → 1,594 ms` (`-38.0%`)**, Warm P50 **`664 → 495 ms` (`-25.5%`)**, stalls `>250 ms` **`13.53% → 9.25%` (`-31.6%`)**.
+- **P/D Coexistence Retention (`cached=0`, `tools/bench_pd_retention.py`)**:
+  - `4 streams + 5.3K / 21.7K / 87.5K`: `D + P` efficiency **`74.0% / 69.6% / 72.0% → 93.9% / 89.2% / 87.2%` (`+15.2% ~ +19.9%`)**, shock TTFT **`-39% ~ -42%`**.
+  - `8 streams + 5.3K / 21.7K / 87.5K`: `D + P` efficiency **`73.4% / 75.0% / 76.7% → 96.8% / 90.3% / 88.7%` (`+12.0% ~ +23.4%`, only `3.2%` switch overhead at 5.3K!)**, shock TTFT **`-44% ~ -47%`**, Max Stall at 5.3K **`719 → 600 ms` (`-119 ms`)**.
+
+---
+
 ## v0.4.0 (2026-12-26) — Zero-Loss `sm_121a` PTX Roofline Engine (W73/WS128/FP8H/BF16X) · Highest-Security C++20 Hardening · Persistent Backend Token Totals · Mobile & 4-Node Visualized `:8000` Console
 
 Major performance, security, and usability release on 4× NVIDIA DGX Spark (`GB10`, `sm_121a`, switchless 200G ConnectX-7 ring), keeping **100% strict zero-loss target execution** (`ENABLE_OEA=0`, `CED_MIN_SKIP=0`, `DEC_FP4=0`, `PF_DENSE_FP4=0`, `PF_MOE_FP4=0`, `WIDE_WOA_FP8=0`).

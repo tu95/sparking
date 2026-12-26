@@ -867,7 +867,7 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
                               g.sh_w1_4 && g.sh_w3_4 && g.sh_w2_4) || fp8_slice;
       const int ag_s = can_slice ? pf_ag_slices(Q) : 1;
       p.ag_slices = ag_s;
-      const bool pipe_wob_fp8 = (ag_s > 1) && fp8_slice && (fp8_L || !g.wob_4) && (n > 2048);
+      const bool pipe_wob_fp8 = (ag_s > 1) && fp8_slice && (fp8_L || !g.wob_4) && (Q > 2048);
       auto run_wob_fp8_sliced = [&](int off, int nrows) {
         for (int h0 = 0; h0 < nrows; h0 += 2048) {
           const int nh = std::min(2048, nrows - h0);

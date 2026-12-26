@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Production launcher for sparking v0.4.0 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
+# Production launcher for sparking v0.4.1 on 4x DGX Spark (switchless 200G ConnectX-7 TP=4 ring)
 # sparking: Fastest Switchless 4x NVIDIA DGX Spark Inference Engine
 # 100% full-precision target model (zero extra weight quantization, zero lossy routing/pruning, ENABLE_OEA=0 by default).
 # Built with CUDA 13.5.1 + FULL LTO + Native W73 16U4_ALIGN16B MoE + Branchless PTX FP8H-P2144 & Lossless BF16X Gate +
@@ -182,7 +182,7 @@ if [ "${ENABLE_VISION:-1}" = "1" ]; then
   VISION_ARGS="--vision-addr 127.0.0.1:18950 --max-image-rows-in-flight 40000"
 fi
 
-MEM_ARGS=""
+MEM_ARGS="--store-min-avail-gib ${DSGB10_STORE_MIN_AVAIL_GIB:-1.5}"
 [ -n "${DSGB10_SESSION_GIB:-}" ] && MEM_ARGS="${MEM_ARGS} --session-gib ${DSGB10_SESSION_GIB}"
 [ -n "${DSGB10_SESSION_MARGIN_GIB:-}" ] && MEM_ARGS="${MEM_ARGS} --session-margin-gib ${DSGB10_SESSION_MARGIN_GIB}"
 [ -n "${DSGB10_ENGRAM_CACHE_MIB:-}" ] && MEM_ARGS="${MEM_ARGS} --engram-cache-mib ${DSGB10_ENGRAM_CACHE_MIB}"
@@ -218,8 +218,8 @@ export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${DSGB10_SLOTS:-16} --big-s
   --setenv DSGB10_SPILL_PEER_RAM=1 --setenv DSGB10_SPILL_PEER_MIB=512 \
   --setenv DSGB10_FUSED_AR_MHC=1 --setenv DSGB10_FUSED_AR_MHC_WIDE=0 --setenv DSGB10_KV_L2_PREFETCH=1 \
   --setenv DSGB10_PD_POLICY_FILE=${DSGB10_PD_POLICY_FILE} --setenv DSGB10_PF_YIELD_CHUNK=8192 --setenv DSGB10_PF_YIELD_STEPS=1 \
-  --setenv DSGB10_BATCH_PREFILL=1024,2 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=14,8,45 --setenv DSGB10_BATCH_PREFILL_MINTOK=128 \
-  --setenv DSGB10_DRAFT1=6 --setenv DSGB10_WIDE=${DSGB10_WIDE:-896} --setenv DSGB10_WIDE_THRESH=0.05 \
+  --setenv DSGB10_BATCH_PREFILL=4096,2 --setenv DSGB10_BATCH_PREFILL_MAXLEN=4096 --setenv DSGB10_BATCH_PREFILL_WAIT_MS=6,4,20 --setenv DSGB10_BATCH_PREFILL_MINTOK=128 \
+  --setenv DSGB10_DRAFT1=4 --setenv DSGB10_WIDE=${DSGB10_WIDE:-896} --setenv DSGB10_WIDE_S=6 --setenv DSGB10_WIDE_THRESH=0.10 \
   --setenv DSGB10_WIDE_ROWS_MAXR=64 --setenv DSGB10_WIDE_ROWS_BITS=79 --setenv DSGB10_PF_FP8_BM32_MAXM=64 \
   --setenv DSGB10_WIDE_MOE_BM=auto --setenv DSGB10_WIDE_SH=1 --setenv DSGB10_WIDE_AR=2 --setenv DSGB10_WIDE_PINGPONG=0 \
   --setenv DSGB10_WIDE_PIPE=4 --setenv DSGB10_WIDE_ATTN_PIPE=2 --setenv DSGB10_WIDE_PIPE_BLOCKS=12 --setenv DSGB10_WIDE_PIPE_MIN=64 --setenv DSGB10_WIDE_ATTN_PIPE_MIN=64 \
@@ -228,12 +228,12 @@ export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${DSGB10_SLOTS:-16} --big-s
   --setenv DSGB10_GCOUPLE_CF=0.835,-0.044 --setenv DSGB10_GCOUPLE_CFB=1.0,0.0 --setenv DSGB10_CF_TAIL=0.355,0.473 \
   --setenv DSGB10_CERT=2 --setenv DSGB10_WIDE_CERT=1 --setenv DSGB10_HEADG=2 --setenv DSGB10_HEAD_GEMM=1 \
   --setenv DSGB10_GSAMPLE=1 --setenv DSGB10_GCOUPLE=0.8 --setenv DSGB10_GATE_SEP=1 \
-  --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_MAXB=5 --setenv DSGB10_DRAFT_WIDE_ND=64:5,176:4,224:3 --setenv DSGB10_DRAFT_DYN=2 \
+  --setenv DSGB10_DRAFT_MAX=7 --setenv DSGB10_DRAFT_MAXB=7 --setenv DSGB10_DRAFT_WIDE_ND=8:5,176:4,224:3 --setenv DSGB10_DRAFT_DYN=2 \
   --spec-gate ratio --spec-row-ms 17.50,20.30,23.20,25.90,28.40,30.80,33.20,36.20 \
   --setenv DSGB10_WIDE_COST=19.0,2.53,68.4,0.483,320,0.205,0.030 \
   --setenv DSGB10_THINK_EXACT=7 --setenv DSGB10_DSML_EXACT=1 --setenv DSGB10_THINK_EXACT_WIDE_MAXR=0 --setenv DSGB10_REUSE_EXACT=1 \
   --setenv DSGB10_EXACT_SOLO=136 --setenv DSGB10_NORM_EXACT=1 --setenv DSGB10_WIDE_EXACT=95 --setenv DSGB10_WIDE_EXACT_MT=2 \
-  --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_SELF=1 --setenv DSGB10_COPY_SAM=1 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_COPY_SHARED=64 --setenv DSGB10_COPY_N0=31 --setenv DSGB10_COPY_RESET=1 --setenv DSGB10_COPY_MODE=1 --setenv DSGB10_COPY_MATCH=6 --setenv DSGB10_COPY_ENTER=10 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 \
+  --setenv DSGB10_COPY=1 --setenv DSGB10_COPY_SELF=1 --setenv DSGB10_COPY_SAM=1 --setenv DSGB10_COPY_ROWS=64 --setenv DSGB10_COPY_SHARED=160 --setenv DSGB10_COPY_N0=31 --setenv DSGB10_COPY_RESET=1 --setenv DSGB10_COPY_MODE=1 --setenv DSGB10_COPY_MATCH=6 --setenv DSGB10_COPY_ENTER=10 --setenv DSGB10_COPY_SW=1 --setenv DSGB10_COPY_DELTA=1 --setenv DSGB10_COPY_SHARED_MATCH=5 --setenv DSGB10_COPY_SHARED_MODE=0 --setenv DSGB10_COPY_SHARED_N0=16 \
   --setenv DSGB10_DEC_FP4=0 --setenv DSGB10_DEC_FP4_SKIP=0 --setenv DSGB10_DEC_GATE=0 --setenv DSGB10_WIDE_FP4=0 \
   --setenv DSGB10_FP4_MSE=0 --setenv DSGB10_DEC_HADAMARD=0 --setenv DSGB10_FP8X=1 --setenv DSGB10_GATE_BF16X=1 --setenv DSGB10_L2_PIN=0 \
   --setenv DSGB10_PF_DENSE_FP4=0 --setenv DSGB10_PF_MOE_FP4=0 --setenv DSGB10_PF_DOWN_REG_FP8=0 \

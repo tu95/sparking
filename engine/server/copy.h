@@ -76,9 +76,9 @@ struct CopyKnobs {
         }
       }
       c.reset = env("DSGB10_COPY_RESET", 0);
-      c.mode = env("DSGB10_COPY_MODE", 0);
+      c.mode = env("DSGB10_COPY_MODE", 0) != 0 ? 1 : 0;
       c.shared_match = std::max(1, env("DSGB10_COPY_SHARED_MATCH", c.match));
-      c.shared_mode = env("DSGB10_COPY_SHARED_MODE", c.mode);
+      c.shared_mode = env("DSGB10_COPY_SHARED_MODE", c.mode) != 0 ? 1 : 0;
       c.shared_n0 = std::max(1, env("DSGB10_COPY_SHARED_N0", c.n0));
       c.enter = std::max(1, env("DSGB10_COPY_ENTER", 16));
       c.exit = std::max(1, env("DSGB10_COPY_EXIT", 24));

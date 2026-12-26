@@ -388,7 +388,7 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       comp_step(p, 0, ldg_stream128(wrow[0] + p * (TILED ? 512 : 64)));
       comp_step(p, 1, ldg_stream128(wrow[1] + p * (TILED ? 512 : 64)));
     }
-  } else if constexpr (MT == 2) {
+  } else if constexpr (MT == 2 && G <= 2) {
     uint4 w0 = p0 < p1 ? ldg_stream128(wrow[0] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
     uint4 w1 = p0 < p1 ? ldg_stream128(wrow[1] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
     pdl_launch_dependents();
@@ -399,6 +399,18 @@ __global__ void __launch_bounds__(512, 1) k_gemv_fp8_rg(const uint8_t* __restric
       if (p + 1 < p1) w0 = ldg_stream128(wrow[0] + (p + 1) * (TILED ? 512 : 64));
       comp_step(p, 1, w1);
       if (p + 1 < p1) w1 = ldg_stream128(wrow[1] + (p + 1) * (TILED ? 512 : 64));
+    }
+  } else if constexpr (MT == 2) {
+    // G == 3: single-weight preload keeps REG:128 STACK:0 LOCAL:0 (avoiding spill on 33..48-row wide steps).
+    uint4 w0 = p0 < p1 ? ldg_stream128(wrow[0] + p0 * (TILED ? 512 : 64)) : make_uint4(0, 0, 0, 0);
+    pdl_launch_dependents();
+    pdl_wait();
+#pragma unroll 1
+    for (int p = p0; p < p1; ++p) {
+      const uint4 w1 = ldg_stream128(wrow[1] + p * (TILED ? 512 : 64));
+      comp_step(p, 0, w0);
+      if (p + 1 < p1) w0 = ldg_stream128(wrow[0] + (p + 1) * (TILED ? 512 : 64));
+      comp_step(p, 1, w1);
     }
   } else {
     uint4 ba[KUL][MT], bb[KUL][MT];

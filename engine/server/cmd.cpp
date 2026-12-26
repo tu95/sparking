@@ -1200,7 +1200,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         d.jf_drafts += s.jf_n[k];
         d.jf_acc += std::min(s.jf_n[k], std::max(0, er - 1));
       } else if (s.ncopy[k] > 0) {  // a copy step: its width from here on; the drafts' rate is the draft module's alone
-        const bool is_shared_step = (n > 1);
+        int s_on = 0;
+        for (int j = 0; j < n; ++j) s_on += (s.on[j] != 0);
+        const bool is_shared_step = (s_on > 1);
         const int max_cw = std::max(1, std::min(is_shared_step ? kn.shared : kn.rows, m.spec_batch_rows()) - 1);
         if (src[k]) src[k]->copied(sr - 1, er - 1, max_cw, is_shared_step ? kn.shared_n0 : kn.n0);
         ++d.copy_steps, d.copy_rows += sr - 1, d.copy_acc += er - 1;
