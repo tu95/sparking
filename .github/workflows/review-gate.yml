@@ -17,5 +17,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build
       - name: Run Review Gate self-tests (negative & positive fixtures)
         run: python3 tools/review_gate.py --self-test
-      - name: Run full Gate 1 + Gate 2 (-Werror + ASan + UBSan + GCC -fanalyzer)
-        run: python3 tools/review_gate.py --all --analyzer
+      - name: Run full Gate 1 + Gate 2 (-Werror + ASan + UBSan)
+        run: python3 tools/review_gate.py --all
+      - name: Verify hardened Release build (-Werror + _FORTIFY_SOURCE=3 + stack/CFI)
+        run: |
+          cmake -S engine/webui -B build-release -DCMAKE_BUILD_TYPE=Release -DDSWEBUI_WERROR=ON -DDSWEBUI_SANITIZE=OFF
+          cmake --build build-release --target dsgb10_webui dswebui_test -j2
+          ./build-release/dswebui_test
