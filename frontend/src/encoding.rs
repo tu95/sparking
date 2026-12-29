@@ -128,16 +128,31 @@ impl PromptBuf {
 
     /// Port of 1214 `encoding.py`'s `_assistant_content`: marks only the 8 grounding tokens
     /// as special spans within assistant content, reasoning, and tool parameter keys/values.
+    /// Uses cached next-occurrence cursors so each grounding token scans `s` at most once (O(N)).
     fn push_assistant(&mut self, s: &str) {
         let base = self.text.len();
         self.text.push_str(s);
+        let mut next_pos: [Option<usize>; 8] = std::array::from_fn(|k| s.find(GROUNDING_TOKENS[k]));
         let mut i = 0;
         while i < s.len() {
-            // Find the earliest occurrence of any grounding token at or after `i`.
             let mut best: Option<(usize, usize)> = None;
-            for tok in GROUNDING_TOKENS {
-                if let Some(rel) = s[i..].find(tok) {
-                    let pos = i + rel;
+            for (k, tok) in GROUNDING_TOKENS.iter().enumerate() {
+                if let Some(p) = next_pos[k] {
+                    let pos = if p >= i {
+                        p
+                    } else {
+                        match s[i..].find(tok) {
+                            Some(rel) => {
+                                let np = i + rel;
+                                next_pos[k] = Some(np);
+                                np
+                            }
+                            None => {
+                                next_pos[k] = None;
+                                continue;
+                            }
+                        }
+                    };
                     if best.map_or(true, |(bp, _)| pos < bp) {
                         best = Some((pos, tok.len()));
                     }

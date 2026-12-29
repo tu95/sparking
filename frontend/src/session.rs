@@ -500,9 +500,10 @@ impl SessionTable {
     }
 
     /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
+    /// Returns any idle sessions evicted to stay within `max_sessions` / `max_tokens`.
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
         let pf = Self::prepare_finish(prompt_text, prompt_ids, generated, tok);
-        self.commit_finish(session_id, pf);
+        self.commit_finish(session_id, pf)
     }
 
     /// Build what the session will hold outside the table lock.
@@ -587,14 +588,15 @@ impl SessionTable {
         None
     }
 
-    pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    /// Commit a prepared finish and return any idle sessions evicted to respect `max_tokens` / `max_sessions`.
+    pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
         s.text = pf.text;
         s.ids = pf.ids;
         s.ends = pf.ends;
         s.prompt_len = pf.prompt_len;
         s.busy = false;
-        let _ = self.evict(session_id);
+        self.evict(session_id)
     }
 
     /// Match a multimodal request against prior image sessions by exact token-id AND image-span

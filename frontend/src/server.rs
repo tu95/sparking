@@ -296,10 +296,15 @@ pub(crate) fn with_retry_headers(mut resp: Response, status: StatusCode) -> Resp
 }
 
 async fn cors_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let is_flush = req.uri().path() == "/flush_cache";
     if req.method() == axum::http::Method::OPTIONS {
+        if is_flush {
+            return StatusCode::NO_CONTENT.into_response();
+        }
         return with_cors(StatusCode::NO_CONTENT.into_response());
     }
-    with_cors(next.run(req).await)
+    let resp = next.run(req).await;
+    if is_flush { resp } else { with_cors(resp) }
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -1179,7 +1184,15 @@ impl Gen {
                         let is_existing = self.app.sessions.lock().unwrap()
                             .is_existing(self.session_id, self.img_spans.is_some());
                         let eff_min = if is_existing { 1 } else { min_keep };
-                        if prefilled == 0
+                        if is_existing && prefilled == 0 {
+                            // Engine may have discarded the in-place session (probe_q == 0):
+                            // abandon + release so frontend and engine state cannot diverge.
+                            self.app.sessions.lock().unwrap().abandon(self.session_id);
+                            if self.app.engine.epoch() == self.submit_epoch {
+                                self.app.engine.release(self.session_id);
+                            }
+                            rguard.disarm();
+                        } else if prefilled == 0
                             || prefilled > self.prompt_ids.len()
                             || (!is_existing && min_keep == 0)
                             || prefilled < eff_min
@@ -1199,7 +1212,8 @@ impl Gen {
                                 }).await;
                                 if self.app.engine.epoch() == self.submit_epoch {
                                     if let Ok(pf) = pf {
-                                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        let evicted = self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        release_evicted(&self.app, self.submit_epoch, evicted);
                                         rguard.disarm();
                                     }
                                 }
@@ -1220,7 +1234,8 @@ impl Gen {
                                 }).await;
                                 if self.app.engine.epoch() == self.submit_epoch {
                                     if let Ok(Some(pf)) = pf {
-                                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        let evicted = self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        release_evicted(&self.app, self.submit_epoch, evicted);
                                         rguard.disarm();
                                     }
                                 }
@@ -1232,7 +1247,8 @@ impl Gen {
                         self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &spans, &self.ids);
                     } else {
                         let pf = SessionTable::prepare_finish(&self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
-                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                        let evicted = self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                        release_evicted(&self.app, self.submit_epoch, evicted);
                     }
                     // cached is the reused prefix of the prompt, not an extra counter: scrapers
                     // derive cold prefill as prompt - cached, so clamp instead of letting it exceed.
@@ -1287,6 +1303,15 @@ impl Gen {
 
     fn parser_was_thinking(&self) -> bool {
         self.prompt_text.ends_with(crate::encoding::THINK_START)
+    }
+}
+
+fn release_evicted(app: &App, submit_epoch: u64, evicted: Vec<u64>) {
+    if evicted.is_empty() || app.engine.epoch() != submit_epoch {
+        return;
+    }
+    for sid in evicted {
+        app.engine.release(sid);
     }
 }
 
@@ -1380,10 +1405,23 @@ async fn reap_abandoned(
                 .await;
                 if app.engine.epoch() == submit_epoch {
                     if let Ok(pf) = pf {
-                        app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        let evicted = app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        release_evicted(&app, submit_epoch, evicted);
                         rguard.disarm();
                     }
                 }
+            }
+        }
+        Some(d) if d.reason == DoneReason::Cancelled && d.prefilled_tokens == 0 => {
+            let is_existing = app.sessions.lock().unwrap().is_existing(sid, img_spans.is_some());
+            if is_existing {
+                // Engine may have discarded the in-place session (probe_q == 0): abandon + release
+                // so dsfront never retains a stale entry after engine-side eviction.
+                app.sessions.lock().unwrap().abandon(sid);
+                if app.engine.epoch() == submit_epoch {
+                    app.engine.release(sid);
+                }
+                rguard.disarm();
             }
         }
         Some(d) if d.reason == DoneReason::Cancelled
@@ -1416,7 +1454,8 @@ async fn reap_abandoned(
                     }
                     if let Ok(Some(pf)) = pf {
                         let kept_k = pf.ids.len();
-                        app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        let evicted = app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        release_evicted(&app, submit_epoch, evicted);
                         eprintln!(
                             "req {req_id} session {sid}: cancelled mid-prefill, kept {kept_k}/{prompt_len} prefix tokens"
                         );
@@ -1437,7 +1476,8 @@ impl Drop for Gen {
         self.app.engine.cancel(self.req_id);
         if self.ids.is_empty() {
             let min_keep = self.app.cancel_keep_min_tok();
-            if min_keep > 0 && self.prompt_ids.len() >= min_keep {
+            let is_existing = self.app.sessions.lock().unwrap().is_existing(self.session_id, self.img_spans.is_some());
+            if min_keep > 0 && (self.prompt_ids.len() >= min_keep || is_existing) {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     // Wait briefly for the engine's Done(prefilled_tokens) after Cancel, then keep
                     // the prefix snapshot instead of dropping the session. `_pass` stays on `self`
@@ -1479,7 +1519,63 @@ impl Drop for Gen {
             self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
         } else {
             let pf = SessionTable::prepare_finish(&self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
-            self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+            let evicted = self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+            release_evicted(&self.app, self.submit_epoch, evicted);
+        }
+    }
+}
+
+/// Cancellation-safe handoff for `start()`'s `spawn_blocking` planning step: if the HTTP client
+/// disconnects while `spawn_blocking` is running (or before the future is re-polled), the planned
+/// `busy` session is guaranteed to be un-busied / removed and any evicted sessions released.
+struct PlanDropState {
+    aborted: bool,
+    planned: Option<(u64, Vec<u64>)>,
+}
+
+struct PlanDropGuard {
+    app: Arc<App>,
+    submit_epoch: u64,
+    state: Arc<Mutex<PlanDropState>>,
+    disarmed: bool,
+}
+
+impl PlanDropGuard {
+    fn new(app: Arc<App>, submit_epoch: u64) -> (Self, Arc<Mutex<PlanDropState>>) {
+        let state = Arc::new(Mutex::new(PlanDropState { aborted: false, planned: None }));
+        (Self { app, submit_epoch, state: state.clone(), disarmed: false }, state)
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        self.state.lock().unwrap().planned = None;
+    }
+
+    fn cleanup(app: &App, submit_epoch: u64, sid: u64, released: Vec<u64>) {
+        let removed = app.sessions.lock().unwrap().cancel_plan(sid);
+        if app.engine.epoch() == submit_epoch {
+            for r in released {
+                app.engine.release(r);
+            }
+            if removed {
+                app.engine.release(sid);
+            }
+        }
+    }
+}
+
+impl Drop for PlanDropGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let planned = {
+            let mut st = self.state.lock().unwrap();
+            st.aborted = true;
+            st.planned.take()
+        };
+        if let Some((sid, released)) = planned {
+            Self::cleanup(&self.app, self.submit_epoch, sid, released);
         }
     }
 }
@@ -1493,37 +1589,72 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
     if !p.images.is_empty() {
         return start_images(app, p, pass, info, submit_epoch).await;
     }
+    let (mut plan_guard, plan_state) = PlanDropGuard::new(app.clone(), submit_epoch);
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
         let special_spans = p.special_spans.clone();
         let parts = p.prediction.clone();
-        tokio::task::spawn_blocking(move || {
-            // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
-            let mut pred: Vec<u32> = Vec::new();
-            for part in &parts {
-                if pred.len() >= app2.cfg.prediction_max {
-                    break;
+        let st_ref = plan_state.clone();
+        if special_spans.is_some() {
+            // Tokenize in blocking pool without mutating SessionTable so disconnect never leaks busy slots.
+            let (ids, pred) = tokio::task::spawn_blocking(move || {
+                let mut pred: Vec<u32> = Vec::new();
+                for part in &parts {
+                    if pred.len() >= app2.cfg.prediction_max {
+                        break;
+                    }
+                    if !pred.is_empty() {
+                        pred.push(u32::MAX);
+                    }
+                    pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
                 }
-                if !pred.is_empty() {
-                    pred.push(u32::MAX);
-                }
-                pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
-            }
-            pred.truncate(app2.cfg.prediction_max);
-            let (plan, released) = if special_spans.is_some() {
+                pred.truncate(app2.cfg.prediction_max);
                 let ids = app2.tok.encode_prompt(&EncodedPrompt { text, special_spans }, app2.cfg.tokenize_threads);
-                let mut t = app2.sessions.lock().unwrap();
-                t.plan_ids(ids)
-            } else {
-                let mut t = app2.sessions.lock().unwrap();
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
-            };
+                (ids, pred)
+            })
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?;
+            let (plan, released) = app.sessions.lock().unwrap().plan_ids(ids);
             (plan, released, pred)
-        })
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+        } else {
+            let res = tokio::task::spawn_blocking(move || {
+                let mut pred: Vec<u32> = Vec::new();
+                for part in &parts {
+                    if pred.len() >= app2.cfg.prediction_max {
+                        break;
+                    }
+                    if !pred.is_empty() {
+                        pred.push(u32::MAX);
+                    }
+                    pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
+                }
+                pred.truncate(app2.cfg.prediction_max);
+                if st_ref.lock().unwrap().aborted {
+                    return None;
+                }
+                let (plan, released) = {
+                    let mut t = app2.sessions.lock().unwrap();
+                    t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+                };
+                let mut st = st_ref.lock().unwrap();
+                if st.aborted {
+                    drop(st);
+                    PlanDropGuard::cleanup(&app2, submit_epoch, plan.session_id, released);
+                    return None;
+                }
+                st.planned = Some((plan.session_id, released.clone()));
+                Some((plan, released, pred))
+            })
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?;
+            match res {
+                Some(v) => v,
+                None => return Err(unavailable("request cancelled before planning".into())),
+            }
+        }
     };
+    plan_guard.disarm();
     for s in released {
         app.engine.release(s);
     }
@@ -2635,5 +2766,81 @@ pub(crate) mod tests {
         reap_abandoned(app.clone(), rx2, sid2, 2, submit_epoch, 16, prompt_ids, prompt_text, None).await;
         assert!(app.sessions.lock().unwrap().test_session(sid2).is_none(), "bogus prefilled rejected");
         assert!(sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: sid2 }), "placeholder released");
+    }
+
+    #[tokio::test]
+    async fn commit_finish_releases_evicted_sessions() {
+        let (app, mut frames) = test_app(1);
+        *app.sessions.lock().unwrap() = SessionTable::new(4, 150);
+        let submit_epoch = app.engine.epoch();
+
+        // Fill session 1 with 100 tokens.
+        let p1: Vec<u32> = b"a".repeat(100).iter().map(|&b| b as u32).collect();
+        let t1 = String::from_utf8(p1.iter().map(|&b| b as u8).collect()).unwrap();
+        let (plan1, _) = app.sessions.lock().unwrap().plan_ids(p1.clone());
+        let pf1 = SessionTable::prepare_finish(&t1, &p1, &[], &app.tok);
+        let ev1 = app.sessions.lock().unwrap().commit_finish(plan1.session_id, pf1);
+        assert!(ev1.is_empty());
+
+        // Session 2 commits 100 tokens -> total 200 > max_tokens(150) -> session 1 evicted & released.
+        let p2: Vec<u32> = b"b".repeat(100).iter().map(|&b| b as u32).collect();
+        let t2 = String::from_utf8(p2.iter().map(|&b| b as u8).collect()).unwrap();
+        let (plan2, _) = app.sessions.lock().unwrap().plan_ids(p2.clone());
+        let pf2 = SessionTable::prepare_finish(&t2, &p2, &[], &app.tok);
+        let ev2 = app.sessions.lock().unwrap().commit_finish(plan2.session_id, pf2);
+        assert_eq!(ev2, vec![plan1.session_id], "oldest idle session evicted on commit_finish");
+        release_evicted(&app, submit_epoch, ev2);
+        assert!(
+            sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: plan1.session_id }),
+            "evicted session must receive Frame::Release"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_session_cancelled_with_zero_prefilled_is_abandoned_and_released() {
+        let (app, mut frames) = test_app(1);
+        app.set_cancel_keep_min_tok(16);
+        let submit_epoch = app.engine.epoch();
+
+        let p1: Vec<u32> = b"x".repeat(100).iter().map(|&b| b as u32).collect();
+        let t1 = String::from_utf8(p1.iter().map(|&b| b as u8).collect()).unwrap();
+        let (plan1, _) = app.sessions.lock().unwrap().plan_ids(p1.clone());
+        let sid = plan1.session_id;
+        let pf1 = SessionTable::prepare_finish(&t1, &p1, &[], &app.tok);
+        let _ = app.sessions.lock().unwrap().commit_finish(sid, pf1);
+
+        // Reuse existing session in place, then engine replies Cancelled with prefilled_tokens=0.
+        let mut p2 = p1.clone();
+        p2.extend(b"y".repeat(20).iter().map(|&b| b as u32));
+        let t2 = String::from_utf8(p2.iter().map(|&b| b as u8).collect()).unwrap();
+        let (plan2, _) = app.sessions.lock().unwrap().plan_ids(p2.clone());
+        assert_eq!(plan2.session_id, sid, "reused existing session in place");
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(cancelled_done(9, 0)).unwrap();
+        drop(tx);
+        reap_abandoned(app.clone(), rx, sid, 9, submit_epoch, 16, p2, t2, None).await;
+        assert!(app.sessions.lock().unwrap().test_session(sid).is_none(), "existing session abandoned on prefilled=0 cancel");
+        assert!(
+            sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: sid }),
+            "Release sent to keep engine in sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_drop_guard_cleans_up_abandoned_plan() {
+        let (app, mut frames) = test_app(1);
+        let submit_epoch = app.engine.epoch();
+        let (guard, st) = PlanDropGuard::new(app.clone(), submit_epoch);
+        let p: Vec<u32> = b"z".repeat(80).iter().map(|&b| b as u32).collect();
+        let (plan, released) = app.sessions.lock().unwrap().plan_ids(p);
+        let sid = plan.session_id;
+        st.lock().unwrap().planned = Some((sid, released));
+        drop(guard);
+        assert!(app.sessions.lock().unwrap().test_session(sid).is_none(), "planned busy placeholder removed on drop");
+        assert!(
+            sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: sid }),
+            "planned placeholder released on engine"
+        );
     }
 }
