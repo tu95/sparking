@@ -335,11 +335,13 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   int jf_step_n = 0;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
-  if (c.ahead && !has_jump_forward(cur_slot, -1) && c.pos0 + 1 <= feed) verify(c.pos0 + 1 + kD), ++launched;
+  if (c.ahead && !has_jump_forward(cur_slot, -1) && (c.max_steps == 0 || launched < c.max_steps) && c.pos0 + 1 <= feed)
+    verify(c.pos0 + 1 + kD), ++launched;
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
+    ++e.steps;
     g_t_wait.push_back(now_s());
     model::ops::EcoStepPlan eco_next{}, eco_res{};
     if (eco_active) {
@@ -420,12 +422,13 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       toks.push_back(t);
       if (cs) cs->feed(t);
       if (!g_jf[cur_slot].empty()) consume_jump_forward(cur_slot, t, o.pos0 + 1 + j);
-      if (ctl_any(o)) stop = true, e.why = kEndCancel;
+      if (ctl_nonpause(o)) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
     }
     if (!stop && o.next_pos0 >= pos_end) stop = true, e.why = kEndContext;
+    if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, e.why = kEndPause;
     const bool jf_want_wide = (cs != nullptr && has_jump_forward(cur_slot, o.next_pos0) && jump_forward_size(cur_slot) > kD);
     if (!stop && (jf_want_wide || (cs && e.sampled >= enter_after && cs->ready(enter)))) {
       // copy drafts (DSGB10_COPY_SW): the step queued behind this one runs and its tokens count; the change comes after it
@@ -440,7 +443,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const int F = o.pos0 + o.rows - 1, H = o.pos0 + u;
     bool next_ran = false;
     // (copy drafts: not at a change of step kind: the other loop's first row is that token)
-    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
+    if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch) &&
+        e.why != kEndPause) {  // the step that feeds the last token
       verify(H), ++launched;
       feed_engram(o.next_pos0, o.next_rows, o.next_tok, eco_active ? &eco_next : nullptr);
     }
@@ -448,6 +452,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       wd.started = now_s();
       const model::SampleOut& q = m.wait(first + i + 1);
       wd.started = 0;
+      if (!sw_on) ++e.steps;  // count the waited queued step in max_steps budgeting (COPY_SW=1 unchanged)
       e.written = std::max(e.written, q.pos0 + std::max(q.step_rows, q.rows + kD));
       next_ran = true;
     }
@@ -490,7 +495,8 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       }
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
-    if (c.ahead && !sw_wait && !has_jump_forward(cur_slot, -1) && launched == i + 2 && o.next_pos0 + o.next_rows <= feed)
+    if (c.ahead && !sw_wait && !has_jump_forward(cur_slot, -1) && launched == i + 2 &&
+        (c.max_steps == 0 || launched < c.max_steps) && o.next_pos0 + o.next_rows <= feed)
       verify(o.next_pos0 + o.next_rows + kD), ++launched;
     g_t_launch.push_back(now_s());
   }
@@ -513,10 +519,13 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   bool copy = (kn.mintok <= 0 && cs.ready(kn.enter)) || (has_jump_forward(m.slot(), -1) && jump_forward_size(m.slot()) > model::ops::kDrafts);
   int switches = 0, bsteps = 0, at0 = copy ? 0 : -1, src0 = cs.src, mlen0 = cs.mlen;
   int unprod = 0;  // copy drafts (DSGB10_COPY_SW): visits to copy steps in a row that ended with under kn.enter copied tokens
+  int steps_done = 0;
   for (bool first = true;; first = false) {
     const int base = tot.sampled;
     DecodeEnd e;
+    SpecBatchStats st;
     if (!copy) {
+      if (c.max_steps > 0) cc.max_steps = std::max(1, c.max_steps - steps_done);
       e = spec_loop(m, cc, wd, [&](int i, const model::SampleOut& o, int row) {
         last = o.row[row].token;
         if (on) on(base + i, o, row);
@@ -532,9 +541,9 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       x.sp = cc.sp;
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
       Cmd cb = cc;
+      if (c.max_steps > 0) cb.max_steps = std::max(1, c.max_steps - steps_done);
       cb.n = 1, cb.flags = 0;
       int i = 0;
-      SpecBatchStats st;
       e = spec_batch_loop(m, cb, std::vector<BatchEntry>{x}, wd, [&](int, const model::SampleOut& o, int row) {
         last = o.row[row].token;
         if (on) on(base + i, o, row);
@@ -543,6 +552,9 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       for (int r = 0; r <= model::kMaxRows; ++r) e.gpu_ms[r] = st.gpu_ms[r], e.gpu_n[r] = st.gpu_n[r];
     }
     g_bits_mode = 0;
+    const int used = copy ? st.steps : e.steps;
+    steps_done += used;
+    tot.steps += used;
     if (copy) bsteps += e.vsteps;
     if (copy) unprod = cs.acc - cs.visit0 >= kn.enter ? 0 : unprod + 1;
     tot.sampled += e.sampled;
@@ -561,6 +573,10 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     tot.spec_tok = e.spec_tok, tot.spec_ms = e.spec_ms;
     (void)first;
     if (e.why != kEndSwitch) break;
+    if (c.max_steps > 0 && steps_done >= c.max_steps) {
+      tot.why = kEndPause;
+      break;
+    }
     if (tot.sampled >= c.max_new) {  // never: a loop ends with kEndLength first
       tot.why = kEndLength;
       break;
@@ -624,28 +640,31 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
   const int32_t from_device = -1;
   const uint64_t first = launch(c.pos0, c.tokens);
   int launched = 1;
-  if (c.ahead && may_run(1)) launch(c.pos0 + 1, &from_device), ++launched;
+  if (c.ahead && (c.max_steps == 0 || launched < c.max_steps) && may_run(1)) launch(c.pos0 + 1, &from_device), ++launched;
   int32_t fed = c.tokens[0];
   for (int i = 0;; ++i) {
     wd.started = now_s();
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
+    ++e.steps;
     g_t_wait.push_back(now_s());
     const int32_t t = o.row[0].token;
     if (on) on(i, o, 0);
     e.sampled = i + 1;
     if (!c.ahead && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
-      bool stop = ctl_any(o) || i + 1 >= c.max_new;
+      bool stop = ctl_any(o) || i + 1 >= c.max_new || (c.max_steps > 0 && i + 1 >= c.max_steps);
       for (int k = 0; k < c.n_stop; ++k) stop |= t == c.stop[k];
       if (!stop) launch(c.pos0 + i + 1, &t), ++launched;
     }
     if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);  // step i + 1 feeds t
     g_t_late.push_back(now_s());
     bool stop = false;
-    if (ctl_any(o)) stop = true, e.why = kEndCancel;
+    if (ctl_nonpause(o)) stop = true, e.why = kEndCancel;
     for (int k = 0; !stop && k < c.n_stop; ++k)
       if (t == c.stop[k]) stop = true, e.why = kEndStop;
     if (!stop && i + 1 >= c.max_new) stop = true, e.why = kEndLength;
+    if (!stop && !may_run(i + 1)) stop = true, e.why = kEndContext;
+    if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, e.why = kEndPause;
     if (!stop && i + 1 >= launched) stop = true, e.why = kEndContext;
     if (stop) {
       if (i + 1 < launched) {  // the queued step: its KV counts, its sample does not
@@ -660,7 +679,8 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
       return e;
     }
     fed = t;
-    if (c.ahead && may_run(i + 2)) launch(c.pos0 + i + 2, &from_device), ++launched;
+    if (c.ahead && (c.max_steps == 0 || launched < c.max_steps) && may_run(i + 2))
+      launch(c.pos0 + i + 2, &from_device), ++launched;
     g_t_launch.push_back(now_s());
   }
 }
@@ -678,6 +698,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
   std::vector<int32_t> next_tok(n);
   for (int k = 0; k < n; ++k) next_tok[k] = e[k].token;
   std::vector<char> live(n, 1), ending(n, 0);
+  int n_launch = 0, step_i = 0;
   auto may_run = [&](int k, int j) { return j <= e[k].max_new && e[k].pos0 + j < e[k].limit; };
   std::vector<int> pin;
   for (const int32_t h : c.live)
@@ -716,6 +737,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       ++launched[k];
     }
     if (!b.R) return;
+    ++n_launch;
     b.nsess = s.R = b.R;
     s.id = m.launch_batch(b);
     q.push_back(s);
@@ -727,8 +749,10 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     else live[k] = 0, end[k].fed = launched[k];
   };
   launch();
-  if (!no_ahead) launch();  // queued behind the first, its tokens from the device
+  if (!no_ahead && (c.max_steps == 0 || n_launch < c.max_steps))
+    launch();  // queued behind the first, its tokens from the device
   while (!q.empty()) {
+    const int i = step_i++;
     const Step s = q.front();
     q.pop_front();
     wd.started = now_s();
@@ -762,7 +786,8 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       if (ctl_slot(o, e[k].slot)) stop(k, kEndCancel);
       else if (std::find(e[k].stop, e[k].stop + e[k].n_stop, t) != e[k].stop + e[k].n_stop) stop(k, kEndStop);
       else if (x.sampled >= e[k].max_new) stop(k, kEndLength);
-      else if (ctl_pause(o)) stop(k, kEndPause);                // one that ends here ends, not pauses
+      else if (!may_run(k, x.sampled)) stop(k, kEndContext);  // no room for its next step
+      else if (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps)) stop(k, kEndPause);  // one that ends here ends, not pauses
       else if (no_ahead ? !may_run(k, launched[k]) : launched[k] <= x.sampled) stop(k, kEndContext);  // no room for its next step
     }
     if ((c.flags & kBatchSolo) && n > 1) {  // one session left decoding: it pauses, for the drafts
@@ -771,7 +796,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
         if (live[k] && !ending[k]) ++left, k1 = k;
       if (left == 1) stop(k1, kEndPause);
     }
-    launch();
+    if (c.max_steps == 0 || n_launch < c.max_steps) launch();
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);
@@ -1153,7 +1178,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   };
   if (any_live) {
     launch(true, false);
-    if (c.ahead && !any_jf_pending() && fits()) launch(false, true);
+    if (c.ahead && !any_jf_pending() && (c.max_steps == 0 || n_launch < c.max_steps) && fits()) launch(false, true);
   }
   uint64_t prev_id = 0;
   int prev_R = 0;
@@ -1222,13 +1247,13 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         toks[k].push_back(t);
         if (src[k]) src[k]->feed(t);
         if (!g_jf[e[k].slot].empty()) consume_jump_forward(e[k].slot, t, p0 + 1 + j);
-        if (solo ? ctl_any(o) : ctl_slot(o, e[k].slot)) stop = true, d.why = kEndCancel;
+        if (solo ? ctl_nonpause(o) : ctl_slot(o, e[k].slot)) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && ctl_pause(o)) stop = true, d.why = kEndPause;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
+      if (!stop && (ctl_pause(o) || (c.max_steps > 0 && i + 1 >= c.max_steps))) stop = true, d.why = kEndPause;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
       if (!stop) {
@@ -1288,7 +1313,9 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
       launch(false, false);
       late_rows(q.back());
     }
-    if (c.ahead && !sw_exit && !any_jf_pending() && q.size() == 1 && fits()) launch(false, true);
+    if (c.ahead && !sw_exit && !any_jf_pending() && q.size() == 1 &&
+        (c.max_steps == 0 || n_launch < c.max_steps) && fits())
+      launch(false, true);
     g_t_launch.push_back(now_s());
   }
   m.use_slot(slot0);

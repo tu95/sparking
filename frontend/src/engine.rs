@@ -33,6 +33,8 @@ struct Inner {
     conn: Mutex<Conn>,
     next_req: AtomicU64,
     info: watch::Sender<Option<HelloEngine>>,
+    /// Incremented each time a new connection completes the HELLO handshake.
+    epoch: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -44,7 +46,7 @@ impl EngineClient {
     /// Start connecting to the engine socket (in the background, forever).
     pub fn start(path: PathBuf) -> EngineClient {
         let (info, _) = watch::channel(None);
-        let inner = Arc::new(Inner { path, conn: Mutex::new(Conn::default()), next_req: AtomicU64::new(1), info });
+        let inner = Arc::new(Inner { path, conn: Mutex::new(Conn::default()), next_req: AtomicU64::new(1), info, epoch: AtomicU64::new(0) });
         tokio::spawn(run(inner.clone()));
         EngineClient { inner }
     }
@@ -52,6 +54,12 @@ impl EngineClient {
     /// The engine's HELLO while connected.
     pub fn info(&self) -> Option<HelloEngine> {
         self.inner.info.borrow().clone()
+    }
+
+    /// Counts completed engine connections (HELLO handshakes): a new value means the engine was
+    /// restarted and any session ids it held are stale.
+    pub fn epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::Acquire)
     }
 
     pub async fn wait_connected(&self, timeout: Duration) -> Option<HelloEngine> {
@@ -62,10 +70,20 @@ impl EngineClient {
 
     /// Send a request (its req_id is assigned here). Events arrive on the receiver; the last one is
     /// always Done.
-    pub fn submit(&self, mut s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+    pub fn submit(&self, s: Submit) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
+        self.submit_for_epoch(s, None)
+    }
+
+    /// Submit only if the engine is still in `expected_epoch` when the request is handed off.
+    pub fn submit_for_epoch(&self, mut s: Submit, expected_epoch: Option<u64>) -> Result<(u64, mpsc::UnboundedReceiver<Event>), String> {
         s.req_id = self.inner.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut c = self.inner.conn.lock().unwrap();
+        if let Some(exp) = expected_epoch {
+            if self.inner.epoch.load(Ordering::Acquire) != exp {
+                return Err("engine restarted".into());
+            }
+        }
         let wtx = c.tx.clone().ok_or("engine not connected")?;
         let req_id = s.req_id;
         c.pending.insert(req_id, Pending { tx, n_top: if s.flags & crate::protocol::FLAG_LOGPROBS != 0 { s.n_top_logprobs } else { 0 } });
@@ -90,6 +108,36 @@ impl EngineClient {
         if let Some(tx) = &self.inner.conn.lock().unwrap().tx {
             let _ = tx.send(f.encode());
         }
+    }
+
+    /// A connected client backed by an in-memory writer, for tests that need an epoch and want to
+    /// inspect the frames sent to the engine without binding a socket.
+    #[cfg(test)]
+    pub(crate) fn test_client(epoch: u64) -> (EngineClient, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let hello = HelloEngine {
+            version: VERSION,
+            max_context: 8192,
+            vocab_size: 300,
+            eos_id: 1,
+            max_sessions: 64,
+            name: "test".into(),
+        };
+        let (info, _) = watch::channel(Some(hello));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let conn = Conn { tx: Some(tx), pending: HashMap::new() };
+        let inner = Arc::new(Inner {
+            path: PathBuf::new(),
+            conn: Mutex::new(conn),
+            next_req: AtomicU64::new(1),
+            info,
+            epoch: AtomicU64::new(epoch),
+        });
+        (EngineClient { inner }, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_epoch(&self, epoch: u64) {
+        self.inner.epoch.store(epoch, Ordering::Release);
     }
 }
 
@@ -121,6 +169,7 @@ async fn run(inner: Arc<Inner>) {
                         queue_us: 0,
                         prefill_us: 0,
                         decode_us: 0,
+                        prefilled_tokens: 0,
                         error: "engine connection lost".into(),
                     }));
                 }
@@ -158,7 +207,11 @@ async fn connection(inner: &Arc<Inner>, stream: UnixStream) -> Result<(), String
         hello.max_sessions
     );
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    inner.conn.lock().unwrap().tx = Some(tx);
+    {
+        let mut c = inner.conn.lock().unwrap();
+        inner.epoch.fetch_add(1, Ordering::AcqRel);
+        c.tx = Some(tx);
+    }
     inner.info.send_replace(Some(hello));
     let writer = tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
