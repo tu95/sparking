@@ -102,6 +102,7 @@ struct Cmd {
   int32_t n_stop = 0;   // kCmdDecode: ids that end the loop
   int32_t stop[kMaxStop] = {};
   int32_t ahead = 1;       // kCmdDecode: queue the next step before the current one ends (0: diagnostics)
+  int32_t max_steps = 0;   // >0: bounded decode burst (all ranks stop with kEndPause after max_steps steps)
   int32_t n = 0;           // kCmdTokens; kCmdBatch: the entries
   int32_t next = 0;        // kCmdPrefill: rows of the chunk after this one (its Engram lookups start now)
   int32_t handle = -1;     // the session whose window snapshots are taken
@@ -193,6 +194,7 @@ struct DecodeEnd {
   int gate_n = 0;
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) at the end: the next slice's start
   int copy_steps = 0, copy_rows = 0, copy_acc = 0;  // copy drafts: steps with them, their drafts, the accepted ones
+  int steps = 0;  // decode steps executed in this loop call (used by copy_loop for max_steps budgeting)
   int eco_steps = 0, eco_rescues = 0;               // Wave 5 Phase H: live EcoSpec sibling steps and rescues
   int jf_steps = 0, jf_drafts = 0, jf_acc = 0;      // Wave 5 Phase H: Jump-Forward verify steps, injected & accepted drafts
   void gate(float t) {
@@ -241,6 +243,9 @@ inline bool ctl_slot(const model::SampleOut& o, int slot) {
   return (w & (1ull << (slot & 63))) != 0;
 }
 inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl3 & kCtlPauseHi) != 0; }
+inline bool ctl_nonpause(const model::SampleOut& o) {
+  return (o.ctl | o.ctl_hi | o.ctl2 | (o.ctl3 & ~kCtlPauseHi)) != 0;
+}
 enum : uint32_t { kBatchSolo = 1, kCmdLoop = 1u << 16 };  // kCmdBatch / kCmdLoop flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled

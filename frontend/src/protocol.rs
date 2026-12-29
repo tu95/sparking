@@ -130,6 +130,8 @@ pub struct Done {
     pub queue_us: u64,
     pub prefill_us: u64,
     pub decode_us: u64,
+    /// Prompt tokens the engine had prefilled when a request was cancelled (0 otherwise).
+    pub prefilled_tokens: u32,
     pub error: String,
 }
 
@@ -245,7 +247,7 @@ impl Frame {
             Frame::Done(d) => {
                 let mut w = W::new(T_DONE);
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
-                w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
+                w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(d.prefilled_tokens);
                 w.0.extend_from_slice(d.error.as_bytes());
                 w.finish()
             }
@@ -358,9 +360,9 @@ impl Frame {
                 let prefill_us = r.u64()?;
                 let decode_us = r.u64()?;
                 let n = r.u32()? as usize;
-                r.u32()?;
+                let prefilled_tokens = r.u32()?;
                 let error = String::from_utf8_lossy(r.bytes(n)?).into_owned();
-                Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, error })
+                Frame::Done(Done { req_id, reason, prompt_tokens, cached_tokens, completion_tokens, queue_us, prefill_us, decode_us, prefilled_tokens, error })
             }
             _ => return Err(format!("unknown frame type {ty:#x}")),
         };
@@ -535,20 +537,24 @@ mod tests {
         assert_eq!(bp.len(), b.len() + 8);
         assert_eq!(u32::from_le_bytes(bp[8 + 68..8 + 72].try_into().unwrap()), 2);
         assert_eq!(Frame::decode(T_SUBMIT, &bp[8..], |_| 0).unwrap(), Frame::Submit(p));
-        let d = Done {
-            req_id: 1,
-            reason: DoneReason::Length,
-            prompt_tokens: 3,
-            cached_tokens: 2,
-            completion_tokens: 4,
-            queue_us: 5,
-            prefill_us: 6,
-            decode_us: 7,
-            error: "x".into(),
-        };
-        let b = Frame::Done(d.clone()).encode();
-        assert_eq!(b.len(), 8 + 56 + 1);
-        assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
+        for prefilled_tokens in [0u32, 786432] {
+            let d = Done {
+                req_id: 1,
+                reason: DoneReason::Length,
+                prompt_tokens: 3,
+                cached_tokens: 2,
+                completion_tokens: 4,
+                queue_us: 5,
+                prefill_us: 6,
+                decode_us: 7,
+                prefilled_tokens,
+                error: "x".into(),
+            };
+            let b = Frame::Done(d.clone()).encode();
+            assert_eq!(b.len(), 8 + 56 + 1);
+            assert_eq!(u32::from_le_bytes(b[8 + 52..8 + 56].try_into().unwrap()), prefilled_tokens);
+            assert_eq!(Frame::decode(T_DONE, &b[8..], |_| 0).unwrap(), Frame::Done(d));
+        }
         let t = Tokens { req_id: 2, ids: vec![5, 6], logprobs: Some(vec![-0.5, -1.0]), top: Some(vec![(5, -0.5), (6, -1.0)]) };
         let b = Frame::Tokens(t.clone()).encode();
         assert_eq!(Frame::decode(T_TOKENS, &b[8..], |_| 1).unwrap(), Frame::Tokens(t));

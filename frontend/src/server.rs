@@ -22,7 +22,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Map, Value};
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -99,6 +99,34 @@ pub struct App {
     pub(crate) think_end_id: Option<u32>,
     live_key: Mutex<(Option<String>, Option<SystemTime>, Instant)>,
     counter: AtomicU64,
+    /// The last engine connection epoch whose stale image sessions have been cleared.
+    last_engine_epoch: AtomicU64,
+    /// Minimum prefilled prompt tokens for a cancelled request to keep its prefix snapshot.
+    cancel_keep_min_tok: AtomicUsize,
+}
+
+/// C++ `std::max(0, std::atoi(getenv("DSGB10_CANCEL_KEEP_MIN_TOK")))` parity:
+/// unset defaults to 16384; set parses a leading signed decimal integer (ASCII whitespace
+/// trimmed), clamping negatives and parse failures to 0.
+pub(crate) fn parse_cancel_keep_min_tok(raw: Option<&str>) -> usize {
+    let Some(s) = raw else { return 16384 };
+    let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, digits) = match s.as_bytes().first() {
+        Some(b'+') => (false, &s[1..]),
+        Some(b'-') => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let mut v: i64 = 0;
+    for b in digits.bytes() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as i64);
+    }
+    if neg {
+        v = -v;
+    }
+    v.max(0) as usize
 }
 
 /// Read an API key file safely: refuses symlinks, non-regular files, TOCTOU inode swaps, and files > 4 KiB.
@@ -154,7 +182,30 @@ impl App {
             think_end_id,
             live_key,
             counter: AtomicU64::new(0),
+            last_engine_epoch: AtomicU64::new(0),
+            cancel_keep_min_tok: AtomicUsize::new(parse_cancel_keep_min_tok(
+                std::env::var("DSGB10_CANCEL_KEEP_MIN_TOK").ok().as_deref(),
+            )),
         })
+    }
+
+    pub(crate) fn cancel_keep_min_tok(&self) -> usize {
+        self.cancel_keep_min_tok.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cancel_keep_min_tok(&self, n: usize) {
+        self.cancel_keep_min_tok.store(n, Ordering::Relaxed);
+    }
+
+    /// After an engine restart (a new HELLO handshake epoch), rank 0's image sessions are gone:
+    /// clear our stale table entries so no request forks from a session the engine no longer holds.
+    pub(crate) fn sync_engine_epoch(&self) -> u64 {
+        let epoch = self.engine.epoch();
+        if self.last_engine_epoch.fetch_max(epoch, Ordering::AcqRel) < epoch {
+            self.sessions.lock().unwrap().clear_images();
+        }
+        epoch
     }
 
     /// Return the active API key, hot-reloading from `--api-key-file` when its mtime changes.
@@ -1019,6 +1070,8 @@ pub(crate) struct Gen {
     gen_ends: Vec<usize>,
     stopped: Option<Finish>,
     done: bool,
+    /// Engine connection epoch at submit time: a reaper must not commit into a restarted engine.
+    submit_epoch: u64,
     t0: Instant,
     first_token: Option<Instant>,
 }
@@ -1109,10 +1162,77 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    if let Some(spans) = &self.img_spans {
-                        self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
+                    if d.reason == DoneReason::Cancelled && self.ids.is_empty() {
+                        // Cancelled during prefill: keep the prefix the engine actually prefilled,
+                        // so a retry reuses it instead of starting cold. `self.done` is already true,
+                        // so Gen::drop will not run if this future is cancelled across the
+                        // spawn_blocking awaits below; ReaperGuard owns the session cleanup.
+                        let mut rguard = ReaperGuard {
+                            app: self.app.clone(),
+                            sid: self.session_id,
+                            submit_epoch: self.submit_epoch,
+                            is_images: self.img_spans.is_some(),
+                            active: true,
+                        };
+                        let prefilled = d.prefilled_tokens as usize;
+                        let min_keep = self.app.cancel_keep_min_tok();
+                        let is_existing = self.app.sessions.lock().unwrap()
+                            .is_existing(self.session_id, self.img_spans.is_some());
+                        let eff_min = if is_existing { 1 } else { min_keep };
+                        if prefilled == 0
+                            || prefilled > self.prompt_ids.len()
+                            || (!is_existing && min_keep == 0)
+                            || prefilled < eff_min
+                        {
+                            // Cancelled in queue, bogus prefilled count, or below the keep threshold.
+                        } else if prefilled == self.prompt_ids.len() {
+                            if let Some(spans) = self.img_spans.clone() {
+                                self.app.sessions.lock().unwrap()
+                                    .finish_images(self.session_id, &self.prompt_ids, &spans, &[]);
+                                rguard.disarm();
+                            } else {
+                                let prompt_text = self.prompt_text.clone();
+                                let prompt_ids = self.prompt_ids.clone();
+                                let tok = self.app.tok.clone();
+                                let pf = tokio::task::spawn_blocking(move || {
+                                    SessionTable::prepare_finish(&prompt_text, &prompt_ids, &[], &tok)
+                                }).await;
+                                if self.app.engine.epoch() == self.submit_epoch {
+                                    if let Ok(pf) = pf {
+                                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        rguard.disarm();
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(spans) = self.img_spans.clone() {
+                                let k = self.app.sessions.lock().unwrap()
+                                    .finish_images_partial(self.session_id, &self.prompt_ids, &spans, prefilled);
+                                if k > 0 {
+                                    rguard.disarm();
+                                }
+                            } else {
+                                let prompt_text = self.prompt_text.clone();
+                                let prompt_ids = self.prompt_ids.clone();
+                                let tok = self.app.tok.clone();
+                                let pf = tokio::task::spawn_blocking(move || {
+                                    SessionTable::prepare_partial_finish(&prompt_text, &prompt_ids, prefilled, &tok)
+                                }).await;
+                                if self.app.engine.epoch() == self.submit_epoch {
+                                    if let Ok(Some(pf)) = pf {
+                                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
+                                        rguard.disarm();
+                                    }
+                                }
+                            }
+                        }
+                        // `rguard` drops here: if nothing was committed, it cancels the plan and
+                        // releases a fresh placeholder (only in the submit epoch).
+                    } else if let Some(spans) = self.img_spans.clone() {
+                        self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &spans, &self.ids);
                     } else {
-                        self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        let pf = SessionTable::prepare_finish(&self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+                        self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
                     }
                     // cached is the reused prefix of the prompt, not an extra counter: scrapers
                     // derive cold prefill as prompt - cached, so clamp instead of letting it exceed.
@@ -1120,12 +1240,14 @@ impl Gen {
                     let usage = Usage { prompt, cached: d.cached_tokens.min(prompt as u32), completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
-                    PROMPT_TOTAL.fetch_add(usage.prompt as u64, Ordering::Relaxed);
-                    CACHED_TOTAL.fetch_add(usage.cached as u64, Ordering::Relaxed);
-                    TTFT_US_SUM.fetch_add((ttft * 1e6) as u64, Ordering::Relaxed);
-                    TTFT_COUNT.fetch_add(1, Ordering::Relaxed);
-                    PREFILL_US_SUM.fetch_add(d.prefill_us, Ordering::Relaxed);
-                    PREFILL_COUNT.fetch_add(1, Ordering::Relaxed);
+                    if !(d.reason == DoneReason::Cancelled && self.ids.is_empty()) {
+                        PROMPT_TOTAL.fetch_add(usage.prompt as u64, Ordering::Relaxed);
+                        CACHED_TOTAL.fetch_add(usage.cached as u64, Ordering::Relaxed);
+                        TTFT_US_SUM.fetch_add((ttft * 1e6) as u64, Ordering::Relaxed);
+                        TTFT_COUNT.fetch_add(1, Ordering::Relaxed);
+                        PREFILL_US_SUM.fetch_add(d.prefill_us, Ordering::Relaxed);
+                        PREFILL_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -1168,17 +1290,196 @@ impl Gen {
     }
 }
 
+/// RAII cleanup for the async reaper spawned by `Gen::drop`: any early return, `JoinError`,
+/// or panic un-busies (and, for a fresh placeholder, removes + releases) the session, without
+/// leaking a `Release` into a newer engine epoch.
+struct ReaperGuard {
+    app: Arc<App>,
+    sid: u64,
+    submit_epoch: u64,
+    is_images: bool,
+    active: bool,
+}
+
+impl ReaperGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let removed = {
+            let mut t = self.app.sessions.lock().unwrap();
+            if self.is_images { t.cancel_plan_images(self.sid) } else { t.cancel_plan(self.sid) }
+        };
+        if removed && self.app.engine.epoch() == self.submit_epoch {
+            self.app.engine.release(self.sid);
+        }
+    }
+}
+
+/// Async tail of `Gen::drop` for a cancelled request with a large prompt: wait briefly for the
+/// engine's Done(prefilled_tokens) after Cancel, then keep the prefix snapshot instead of dropping
+/// the session. `ReaperGuard` guarantees the session is un-busied on every exit path.
+#[allow(clippy::too_many_arguments)]
+async fn reap_abandoned(
+    app: Arc<App>,
+    mut rx: mpsc::UnboundedReceiver<EngineEvent>,
+    sid: u64,
+    req_id: u64,
+    submit_epoch: u64,
+    min_keep: usize,
+    prompt_ids: Vec<u32>,
+    prompt_text: String,
+    img_spans: Option<Vec<crate::session::ImageSpanKey>>,
+) {
+    let mut rguard = ReaperGuard {
+        app: app.clone(),
+        sid,
+        submit_epoch,
+        is_images: img_spans.is_some(),
+        active: true,
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut late_ids: Vec<u32> = Vec::new();
+    let mut done: Option<crate::protocol::Done> = None;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(EngineEvent::Tokens(t))) => late_ids.extend(t.ids),
+            Ok(Some(EngineEvent::Done(d))) => {
+                done = Some(d);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if app.engine.epoch() != submit_epoch {
+        return;
+    }
+    match done {
+        Some(d) if d.reason == DoneReason::Error => {
+            app.sessions.lock().unwrap().abandon(sid);
+            if app.engine.epoch() == submit_epoch {
+                app.engine.release(sid);
+            }
+            rguard.disarm();
+        }
+        Some(_) | None if !late_ids.is_empty() && app.engine.info().is_some() => {
+            if let Some(spans) = img_spans {
+                app.sessions.lock().unwrap().finish_images(sid, &prompt_ids, &spans, &late_ids);
+                rguard.disarm();
+            } else {
+                let tok = app.tok.clone();
+                let pf = tokio::task::spawn_blocking(move || {
+                    SessionTable::prepare_finish(&prompt_text, &prompt_ids, &late_ids, &tok)
+                })
+                .await;
+                if app.engine.epoch() == submit_epoch {
+                    if let Ok(pf) = pf {
+                        app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        rguard.disarm();
+                    }
+                }
+            }
+        }
+        Some(d) if d.reason == DoneReason::Cancelled
+            && (d.prefilled_tokens as usize) > 0
+            && (d.prefilled_tokens as usize) <= prompt_ids.len() =>
+        {
+            let prefilled = d.prefilled_tokens as usize;
+            let is_existing = app.sessions.lock().unwrap().is_existing(sid, img_spans.is_some());
+            let eff_min = if is_existing { 1 } else { min_keep };
+            if prefilled >= eff_min {
+                if let Some(spans) = img_spans {
+                    let kept = app.sessions.lock().unwrap()
+                        .finish_images_partial(sid, &prompt_ids, &spans, prefilled);
+                    if kept > 0 {
+                        eprintln!(
+                            "req {req_id} session {sid}: cancelled mid-prefill, kept {kept}/{} prefix tokens",
+                            prompt_ids.len()
+                        );
+                        rguard.disarm();
+                    }
+                } else {
+                    let prompt_len = prompt_ids.len();
+                    let tok = app.tok.clone();
+                    let pf = tokio::task::spawn_blocking(move || {
+                        SessionTable::prepare_partial_finish(&prompt_text, &prompt_ids, prefilled, &tok)
+                    })
+                    .await;
+                    if app.engine.epoch() != submit_epoch {
+                        return;
+                    }
+                    if let Ok(Some(pf)) = pf {
+                        let kept_k = pf.ids.len();
+                        app.sessions.lock().unwrap().commit_finish(sid, pf);
+                        eprintln!(
+                            "req {req_id} session {sid}: cancelled mid-prefill, kept {kept_k}/{prompt_len} prefix tokens"
+                        );
+                        rguard.disarm();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Drop for Gen {
     fn drop(&mut self) {
-        if !self.done {
-            // The client went away mid-request. A cancelled session keeps what it processed, of
-            // which what we received is a prefix: still good for the conversation's next turn.
-            self.app.engine.cancel(self.req_id);
-            if let Some(spans) = &self.img_spans {
-                self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
-            } else {
-                self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+        if self.done {
+            return;
+        }
+        self.app.engine.cancel(self.req_id);
+        if self.ids.is_empty() {
+            let min_keep = self.app.cancel_keep_min_tok();
+            if min_keep > 0 && self.prompt_ids.len() >= min_keep {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    // Wait briefly for the engine's Done(prefilled_tokens) after Cancel, then keep
+                    // the prefix snapshot instead of dropping the session. `_pass` stays on `self`
+                    // and is released as soon as drop returns.
+                    let (_tx, dummy_rx) = mpsc::unbounded_channel();
+                    let rx = std::mem::replace(&mut self.rx, dummy_rx);
+                    let prompt_ids = std::mem::take(&mut self.prompt_ids);
+                    let prompt_text = std::mem::take(&mut self.prompt_text);
+                    let img_spans = self.img_spans.take();
+                    handle.spawn(reap_abandoned(
+                        self.app.clone(),
+                        rx,
+                        self.session_id,
+                        self.req_id,
+                        self.submit_epoch,
+                        min_keep,
+                        prompt_ids,
+                        prompt_text,
+                        img_spans,
+                    ));
+                    return;
+                }
             }
+            // Cancelled during prefill before the first token: cancel the plan instead of
+            // finishing it. A brand-new placeholder is removed and freed on the engine; an
+            // existing in-place session stays intact.
+            let removed = {
+                let mut t = self.app.sessions.lock().unwrap();
+                if self.img_spans.is_some() { t.cancel_plan_images(self.session_id) } else { t.cancel_plan(self.session_id) }
+            };
+            if removed && self.app.engine.epoch() == self.submit_epoch {
+                self.app.engine.release(self.session_id);
+            }
+            return;
+        }
+        // The client went away mid-request. A cancelled session keeps what it processed, of
+        // which what we received is a prefix: still good for the conversation's next turn.
+        if let Some(spans) = &self.img_spans {
+            self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, spans, &self.ids);
+        } else {
+            let pf = SessionTable::prepare_finish(&self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
+            self.app.sessions.lock().unwrap().commit_finish(self.session_id, pf);
         }
     }
 }
@@ -1188,8 +1489,9 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
     let Some(info) = app.engine.info() else {
         return Err(unavailable("engine not connected".into()));
     };
+    let submit_epoch = app.sync_engine_epoch();
     if !p.images.is_empty() {
-        return start_images(app, p, pass, info).await;
+        return start_images(app, p, pass, info, submit_epoch).await;
     }
     let (plan, released, prediction) = {
         let app2 = app.clone();
@@ -1227,7 +1529,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
     }
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
-        app.sessions.lock().unwrap().abandon(plan.session_id);
+        app.sessions.lock().unwrap().cancel_plan(plan.session_id);
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
@@ -1258,10 +1560,10 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
         images: None,
         prediction,
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(submit_epoch)) {
         Ok(x) => x,
         Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
+            app.sessions.lock().unwrap().cancel_plan(plan.session_id);
             return Err(unavailable(e));
         }
     };
@@ -1286,6 +1588,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        submit_epoch,
         t0: Instant::now(),
         first_token: None,
     })
@@ -1294,7 +1597,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
 /// A request with images (docs/vision.md): its images through the encoder, the placeholders expanded into
 /// their spans, and a session of its own that the engine frees at the end (no KEEP) and the text table
 /// never sees, so text requests' prefix reuse is untouched.
-async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
+async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine, submit_epoch: u64) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
@@ -1353,10 +1656,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         images: Some(crate::vision::payload(&starts, enc)), // the encoder's buffer itself, not a copy
         prediction: Vec::new(),
     };
-    let (req_id, rx) = match app.engine.submit(submit) {
+    let (req_id, rx) = match app.engine.submit_for_epoch(submit, Some(submit_epoch)) {
         Ok(v) => v,
         Err(e) => {
-            app.sessions.lock().unwrap().abandon(session_id);
+            app.sessions.lock().unwrap().cancel_plan_images(session_id);
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
         }
     };
@@ -1390,6 +1693,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         gen_ends: Vec::new(),
         stopped: None,
         done: false,
+        submit_epoch,
         t0: Instant::now(),
         first_token: None,
     })
@@ -2178,5 +2482,158 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    /// Byte-level BPE with no merges: every byte is its own token id, so tests run on any host.
+    fn toy_tokenizer() -> Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        for (b, c) in crate::tokenizer::bytes_to_unicode().iter().enumerate() {
+            vocab.insert(c.to_string(), json!(b));
+        }
+        let j = json!({"added_tokens": [], "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+        Tokenizer::from_json(&j.to_string()).unwrap()
+    }
+
+    fn test_app(epoch: u64) -> (Arc<App>, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (engine, frames) = EngineClient::test_client(epoch);
+        let app = App::new(cfg(), Arc::new(toy_tokenizer()), engine);
+        (app, frames)
+    }
+
+    fn sent_frames(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> Vec<crate::protocol::Frame> {
+        let mut out = Vec::new();
+        while let Ok(b) = rx.try_recv() {
+            let ty = u16::from_le_bytes(b[4..6].try_into().unwrap());
+            if let Ok(f) = crate::protocol::Frame::decode(ty, &b[8..], |_| 0) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    fn cancelled_done(req_id: u64, prefilled_tokens: u32) -> EngineEvent {
+        EngineEvent::Done(crate::protocol::Done {
+            req_id,
+            reason: DoneReason::Cancelled,
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            queue_us: 0,
+            prefill_us: 0,
+            decode_us: 0,
+            prefilled_tokens,
+            error: String::new(),
+        })
+    }
+
+    #[test]
+    fn parse_cancel_keep_min_tok_matches_cpp_atoi() {
+        assert_eq!(parse_cancel_keep_min_tok(None), 16384);
+        assert_eq!(parse_cancel_keep_min_tok(Some("")), 0);
+        assert_eq!(parse_cancel_keep_min_tok(Some("0")), 0);
+        assert_eq!(parse_cancel_keep_min_tok(Some("-1")), 0);
+        assert_eq!(parse_cancel_keep_min_tok(Some("abc")), 0);
+        assert_eq!(parse_cancel_keep_min_tok(Some("4096")), 4096);
+        assert_eq!(parse_cancel_keep_min_tok(Some(" 8192 ")), 8192);
+        assert_eq!(parse_cancel_keep_min_tok(Some("+128")), 128);
+        assert_eq!(parse_cancel_keep_min_tok(Some("64abc")), 64);
+    }
+
+    #[tokio::test]
+    async fn reaper_guard_stale_epoch_unbusies_without_release() {
+        let (app, mut frames) = test_app(1);
+        let prompt_ids: Vec<u32> = (100..200).collect();
+        let (plan, _) = app.sessions.lock().unwrap().plan_ids(prompt_ids);
+        let sid = plan.session_id;
+        assert_eq!(app.sessions.lock().unwrap().len(), 1, "busy placeholder created");
+        let guard = ReaperGuard {
+            app: app.clone(),
+            sid,
+            submit_epoch: app.engine.epoch() + 1,
+            is_images: false,
+            active: true,
+        };
+        drop(guard);
+        assert_eq!(app.sessions.lock().unwrap().len(), 0, "placeholder removed");
+        assert!(sent_frames(&mut frames).is_empty(), "no Release on a newer epoch");
+    }
+
+    #[tokio::test]
+    async fn reap_abandoned_stale_epoch_unbusies_without_release() {
+        let (app, mut frames) = test_app(1);
+        let prompt_ids: Vec<u32> = (100..200).collect();
+        let (plan, _) = app.sessions.lock().unwrap().plan_ids(prompt_ids.clone());
+        let sid = plan.session_id;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(cancelled_done(1, 40)).unwrap();
+        drop(tx);
+        let submit_epoch = app.engine.epoch();
+        app.engine.set_epoch(submit_epoch + 1);
+        reap_abandoned(app.clone(), rx, sid, 1, submit_epoch, 16, prompt_ids, String::new(), None).await;
+        assert_eq!(app.sessions.lock().unwrap().len(), 0, "stale-epoch early return still un-busies");
+        assert!(sent_frames(&mut frames).is_empty(), "no Release on a newer epoch");
+    }
+
+    #[tokio::test]
+    async fn reaper_commits_late_tokens_when_done_is_none_and_engine_alive() {
+        let (app, mut frames) = test_app(1);
+        app.set_cancel_keep_min_tok(16);
+        let prompt_ids: Vec<u32> = b"x".repeat(100).iter().map(|&b| b as u32).collect();
+        let prompt_len = prompt_ids.len();
+        let prompt_text = String::from_utf8(prompt_ids.iter().map(|&b| b as u8).collect()).unwrap();
+        let (plan, _) = app.sessions.lock().unwrap().plan_ids(prompt_ids.clone());
+        let sid = plan.session_id;
+        let submit_epoch = app.engine.epoch();
+        let late = b'a' as u32;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(EngineEvent::Tokens(crate::protocol::Tokens { req_id: 1, ids: vec![late], logprobs: None, top: None })).unwrap();
+        drop(tx); // no Done: late_ids must still be committed
+        reap_abandoned(app.clone(), rx, sid, 1, submit_epoch, 16, prompt_ids, prompt_text, None).await;
+
+        assert!(app.engine.info().is_some(), "engine stayed connected");
+        {
+            let guard = app.sessions.lock().unwrap();
+            let (text, ids, _, busy) = guard.test_session(sid).unwrap();
+            assert!(!busy);
+            assert_eq!(ids.len(), prompt_len + 1, "late token committed without Done");
+            assert_eq!(ids[prompt_len], late);
+            assert!(text.ends_with('a'));
+        }
+        assert!(sent_frames(&mut frames).is_empty(), "no Release for a committed session");
+    }
+
+    #[tokio::test]
+    async fn reap_abandoned_partial_prefix_and_bounds() {
+        let (app, mut frames) = test_app(1);
+        app.set_cancel_keep_min_tok(16);
+        let prompt_ids: Vec<u32> = b"x".repeat(100).iter().map(|&b| b as u32).collect();
+        let prompt_text = String::from_utf8(prompt_ids.iter().map(|&b| b as u8).collect()).unwrap();
+        let submit_epoch = app.engine.epoch();
+
+        // Valid partial prefilled >= min_keep commits the prefix in place.
+        let (plan, _) = app.sessions.lock().unwrap().plan_ids(prompt_ids.clone());
+        let sid = plan.session_id;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(cancelled_done(1, 40)).unwrap();
+        drop(tx);
+        reap_abandoned(app.clone(), rx, sid, 1, submit_epoch, 16, prompt_ids.clone(), prompt_text.clone(), None).await;
+        {
+            let guard = app.sessions.lock().unwrap();
+            let (text, ids, _, busy) = guard.test_session(sid).unwrap();
+            assert!(!busy);
+            assert_eq!(ids.len(), 40, "kept the prefilled prefix");
+            assert_eq!(text.len(), 40);
+        }
+        assert!(sent_frames(&mut frames).is_empty(), "no Release for a committed session");
+
+        // Out-of-range prefilled_tokens must not commit the full prompt; placeholder is removed.
+        let (plan2, _) = app.sessions.lock().unwrap().plan_ids(prompt_ids.clone());
+        let sid2 = plan2.session_id;
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        tx2.send(cancelled_done(2, u32::MAX)).unwrap();
+        drop(tx2);
+        reap_abandoned(app.clone(), rx2, sid2, 2, submit_epoch, 16, prompt_ids, prompt_text, None).await;
+        assert!(app.sessions.lock().unwrap().test_session(sid2).is_none(), "bogus prefilled rejected");
+        assert!(sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: sid2 }), "placeholder released");
     }
 }

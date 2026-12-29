@@ -51,6 +51,14 @@ struct Session {
     t_used: u64,
 }
 
+/// What a session holds after a request, built outside the table lock.
+pub struct PreparedFinish {
+    pub text: String,
+    pub ids: Vec<u32>,
+    pub ends: Vec<usize>,
+    pub prompt_len: usize,
+}
+
 pub struct Plan {
     pub session_id: u64,
     /// The session a new session may fork from (0 = none).
@@ -447,9 +455,58 @@ impl SessionTable {
         (plan, released)
     }
 
+    /// The request failed before producing anything. Remove a brand-new empty placeholder; keep an
+    /// existing session reused in place (its KV state is still valid). Returns true if removed.
+    pub fn cancel_plan(&mut self, session_id: u64) -> bool {
+        let placeholder = self.sessions.get(&session_id).map_or(false, |s| s.ids.is_empty() && s.text.is_empty());
+        if placeholder {
+            self.sessions.remove(&session_id);
+            return true;
+        }
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.busy = false;
+        }
+        false
+    }
+
+    /// Drop every image session: on an engine restart rank 0 discards all of them, so their ids no
+    /// longer name any KV state and a fork or reuse would be refused.
+    pub fn clear_images(&mut self) {
+        self.img_sessions.clear();
+    }
+
+    pub fn cancel_plan_images(&mut self, session_id: u64) -> bool {
+        let placeholder = self
+            .img_sessions
+            .get(&session_id)
+            .map_or(false, |s| s.ids.is_empty() && s.spans.is_empty());
+        if placeholder {
+            self.img_sessions.remove(&session_id);
+            return true;
+        }
+        if let Some(s) = self.img_sessions.get_mut(&session_id) {
+            s.busy = false;
+        }
+        false
+    }
+
+    /// Whether the session already holds prompt state (not a brand-new placeholder).
+    pub(crate) fn is_existing(&self, session_id: u64, is_images: bool) -> bool {
+        if is_images {
+            self.img_sessions.get(&session_id).is_some_and(|s| !s.ids.is_empty() || !s.spans.is_empty())
+        } else {
+            self.sessions.get(&session_id).is_some_and(|s| !s.ids.is_empty() || !s.text.is_empty())
+        }
+    }
+
     /// Record what the session holds after a request: the prompt and the generated ids.
     pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+        let pf = Self::prepare_finish(prompt_text, prompt_ids, generated, tok);
+        self.commit_finish(session_id, pf);
+    }
+
+    /// Build what the session will hold outside the table lock.
+    pub fn prepare_finish(prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> PreparedFinish {
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
@@ -464,12 +521,80 @@ impl SessionTable {
             at += tok.token_bytes(id).len();
             ends.push(at);
         }
-        debug_assert_eq!(at, text.len());
-        s.text = text;
-        s.ids = ids;
-        s.ends = ends;
-        s.prompt_len = prompt_text.len();
+        if at != text.len() {
+            // Lossy raw token-id prompts (e.g. non-UTF-8 completions input): keep the ids and ends
+            // so `plan_ids` can reuse the session safely while text-based matching skips it.
+            return PreparedFinish { text: String::new(), ids, ends, prompt_len: 0 };
+        }
+        PreparedFinish { text, ids, ends, prompt_len: prompt_text.len() }
+    }
+
+    /// Build a partial prefix finish for a request cancelled mid-prefill: keep the longest
+    /// whole-token prefix of `prompt_ids[..prefilled]` that spells an exact UTF-8 prefix of
+    /// `prompt_text`. Returns None when no safe prefix exists.
+    pub fn prepare_partial_finish(prompt_text: &str, prompt_ids: &[u32], prefilled: usize, tok: &Tokenizer) -> Option<PreparedFinish> {
+        let k_orig = prefilled.min(prompt_ids.len());
+        if k_orig == 0 {
+            return None;
+        }
+        let mut full_ends = Vec::with_capacity(k_orig);
+        let mut at = 0usize;
+        for &id in &prompt_ids[..k_orig] {
+            at += tok.token_bytes(id).len();
+            full_ends.push(at);
+        }
+        if prompt_text.is_empty() {
+            return Some(PreparedFinish {
+                text: String::new(),
+                ids: prompt_ids[..k_orig].to_vec(),
+                ends: full_ends,
+                prompt_len: 0,
+            });
+        }
+        let mut k = k_orig;
+        let mut ends = full_ends.clone();
+        let mut byte_end = ends[k - 1];
+        while k > 0 {
+            byte_end = ends[k - 1];
+            if byte_end <= prompt_text.len() && prompt_text.is_char_boundary(byte_end) {
+                break;
+            }
+            k -= 1;
+        }
+        if k > 0
+            && byte_end > 0
+            && tok.decode_bytes(&prompt_ids[..k]).as_slice() == &prompt_text.as_bytes()[..byte_end]
+        {
+            ends.truncate(k);
+            return Some(PreparedFinish {
+                text: prompt_text[..byte_end].to_string(),
+                ids: prompt_ids[..k].to_vec(),
+                ends,
+                prompt_len: byte_end,
+            });
+        }
+        // Lossy raw token-id prompt (e.g. non-UTF-8 bytes in /v1/completions): the decoded bytes
+        // never equal `prompt_text` verbatim, but keeping the ids with non-zero `ends` lets
+        // `plan_ids` reuse the partial session safely (text-based matching skips it).
+        if String::from_utf8_lossy(&tok.decode_bytes(prompt_ids)) == prompt_text {
+            return Some(PreparedFinish {
+                text: String::new(),
+                ids: prompt_ids[..k_orig].to_vec(),
+                ends: full_ends,
+                prompt_len: 0,
+            });
+        }
+        None
+    }
+
+    pub fn commit_finish(&mut self, session_id: u64, pf: PreparedFinish) {
+        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+        s.text = pf.text;
+        s.ids = pf.ids;
+        s.ends = pf.ends;
+        s.prompt_len = pf.prompt_len;
         s.busy = false;
+        let _ = self.evict(session_id);
     }
 
     /// Match a multimodal request against prior image sessions by exact token-id AND image-span
@@ -527,6 +652,46 @@ impl SessionTable {
         s.busy = false;
     }
 
+    /// Keep the longest whole-image prefix of a request cancelled mid-prefill: a split image span
+    /// is never retained. Returns the number of prompt ids kept (0 when nothing can be kept).
+    /// Returning 0 leaves `s.busy == true`; callers must follow with `cancel_plan_images`.
+    pub fn finish_images_partial(
+        &mut self,
+        session_id: u64,
+        prompt_ids: &[u32],
+        spans: &[ImageSpanKey],
+        prefilled: usize,
+    ) -> usize {
+        if !self.img_sessions.contains_key(&session_id) {
+            return 0;
+        }
+        let mut k = prefilled.min(prompt_ids.len());
+        loop {
+            let mut changed = false;
+            for sp in spans {
+                let start = sp.start as usize;
+                let end = start.saturating_add(sp.rows as usize);
+                if start < k && k < end {
+                    k = start;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if k == 0 {
+            return 0;
+        }
+        let kept_spans: Vec<ImageSpanKey> = spans
+            .iter()
+            .copied()
+            .filter(|sp| (sp.start as usize).saturating_add(sp.rows as usize) <= k)
+            .collect();
+        self.finish_images(session_id, &prompt_ids[..k], &kept_spans, &[]);
+        k
+    }
+
     fn evict_images(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
         while self.img_sessions.len() > MAX_IMAGE_SESSIONS {
@@ -575,6 +740,11 @@ impl SessionTable {
 
     pub fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session(&self, sid: u64) -> Option<(&str, &[u32], usize, bool)> {
+        self.sessions.get(&sid).map(|s| (s.text.as_str(), s.ids.as_slice(), s.prompt_len, s.busy))
     }
 
     /// Drop all non-busy text and image sessions and return their ids so the caller can release them on the engine.
@@ -759,5 +929,127 @@ mod tests {
         assert_ne!(p3.session_id, p1.session_id);
         assert_eq!(p3.base_session_id, 0);
         assert_eq!(p3.reused, 0);
+    }
+
+    /// Byte-level BPE with no merges: every byte is its own token id, so tests run on any host.
+    fn toy_tokenizer() -> Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        for (b, c) in crate::tokenizer::bytes_to_unicode().iter().enumerate() {
+            vocab.insert(c.to_string(), serde_json::json!(b));
+        }
+        let j = serde_json::json!({"added_tokens": [], "model": {"type": "BPE", "vocab": vocab, "merges": []}});
+        Tokenizer::from_json(&j.to_string()).unwrap()
+    }
+
+    #[test]
+    fn prepare_partial_finish_exact_prefix_and_utf8_clamping() {
+        let tok = toy_tokenizer();
+        let text = "hello é world";
+        let ids = tok.encode(text);
+        let e_pos = text.find('é').unwrap();
+        // exact prefix at a token boundary (before the multi-byte character)
+        let k = e_pos;
+        let pf = SessionTable::prepare_partial_finish(text, &ids, k, &tok).unwrap();
+        assert_eq!(pf.ids, &ids[..k]);
+        assert_eq!(pf.text, &text[..e_pos]);
+        assert_eq!(pf.prompt_len, e_pos);
+        assert_eq!(pf.ends.len(), k);
+        assert_eq!(*pf.ends.last().unwrap(), pf.text.len());
+
+        // cut inside the two-byte UTF-8 character 'é': clamp back to the char boundary
+        let pf2 = SessionTable::prepare_partial_finish(text, &ids, e_pos + 1, &tok).unwrap();
+        assert_eq!(pf2.text, &text[..e_pos]);
+        assert_eq!(pf2.ids.len(), e_pos);
+        assert_eq!(pf2.prompt_len, e_pos);
+        assert_eq!(pf2.ends.len(), pf2.ids.len());
+
+        // zero prefilled, or a lossy prompt whose ids do not spell its text: no prefix
+        assert!(SessionTable::prepare_partial_finish(text, &ids, 0, &tok).is_none());
+        assert!(SessionTable::prepare_partial_finish("different text", &ids, k, &tok).is_none());
+    }
+
+    #[test]
+    fn prepare_partial_finish_empty_text_raw_token_ids_reusable() {
+        let tok = toy_tokenizer();
+        let raw_ids: Vec<u32> = (100..200).collect();
+        let pf = SessionTable::prepare_partial_finish("", &raw_ids, 80, &tok).unwrap();
+        assert!(pf.text.is_empty());
+        assert_eq!(pf.ids, &raw_ids[..80]);
+        assert_eq!(pf.prompt_len, 0);
+        assert_eq!(pf.ends.len(), 80, "raw-token partial keeps ends for plan_ids reuse");
+
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan_ids(raw_ids.clone());
+        let sid = plan.session_id;
+        t.commit_finish(sid, pf);
+        assert!(!t.sessions[&sid].busy);
+        let (plan2, _) = t.plan_ids(raw_ids);
+        assert_eq!(plan2.session_id, sid, "partial raw-token session reused in place");
+        assert_eq!(plan2.reused, 80);
+        assert!(plan2.shared >= MIN_SHARED, "non-zero ends give shared_bytes >= MIN_SHARED");
+    }
+
+    #[test]
+    fn prepare_partial_finish_lossy_raw_ids_reusable() {
+        let tok = toy_tokenizer();
+        // Non-UTF-8 raw token IDs: byte b -> id b.
+        let raw_bytes: Vec<u8> = (0..100).map(|i| if i % 7 == 0 { 0xff } else { b'a' + (i % 26) as u8 }).collect();
+        let prompt_ids: Vec<u32> = raw_bytes.iter().map(|&b| b as u32).collect();
+        let prompt_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+        let prefilled = 80;
+        let pf = SessionTable::prepare_partial_finish(&prompt_text, &prompt_ids, prefilled, &tok).unwrap();
+        assert!(pf.text.is_empty(), "lossy raw-token session keeps ids only");
+        assert_eq!(pf.ids, &prompt_ids[..prefilled]);
+        assert_eq!(pf.ends.len(), prefilled);
+        assert_eq!(pf.prompt_len, 0);
+
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan, _) = t.plan_ids(prompt_ids.clone());
+        let sid = plan.session_id;
+        t.commit_finish(sid, pf);
+        assert!(!t.sessions[&sid].busy);
+        let (plan2, _) = t.plan_ids(prompt_ids);
+        assert_eq!(plan2.session_id, sid, "partial raw-token session reused in place");
+        assert_eq!(plan2.reused, prefilled);
+        assert!(plan2.shared >= MIN_SHARED);
+    }
+
+    #[test]
+    fn finish_images_partial_missing_session_split_and_unsorted_spans() {
+        let ids: Vec<u32> = (0..40).map(|i| 10 + i).collect();
+        let mut t = SessionTable::new(8, 1 << 20);
+        assert_eq!(t.finish_images_partial(999, &ids, &[], 20), 0, "missing session is a no-op");
+
+        // cut inside the second image span: clamp to its start, keep only the first image
+        let spans = vec![
+            ImageSpanKey { start: 5, rows: 4, hash: 1 },  // 5..9
+            ImageSpanKey { start: 15, rows: 6, hash: 2 }, // 15..21
+        ];
+        let (plan, _) = t.plan_images(ids.clone(), &spans);
+        assert_eq!(t.finish_images_partial(plan.session_id, &ids, &spans, 18), 15);
+        let s = &t.img_sessions[&plan.session_id];
+        assert_eq!(s.ids, &ids[..15]);
+        assert_eq!(s.spans, vec![spans[0]]);
+        assert_eq!(s.prompt_len, 15);
+        assert!(!s.busy);
+
+        // cut inside the first image span: clamp to its start (5), keeping no image spans
+        let mut t2 = SessionTable::new(8, 1 << 20);
+        let (plan2, _) = t2.plan_images(ids.clone(), &spans);
+        assert_eq!(t2.finish_images_partial(plan2.session_id, &ids, &spans, 7), 5);
+        assert!(t2.img_sessions[&plan2.session_id].spans.is_empty());
+
+        // unsorted and overlapping spans: a single pass could leave k inside an earlier span
+        let messy = vec![
+            ImageSpanKey { start: 15, rows: 6, hash: 2 }, // 15..21
+            ImageSpanKey { start: 5, rows: 4, hash: 1 },  // 5..9
+            ImageSpanKey { start: 7, rows: 12, hash: 3 }, // 7..19
+        ];
+        let mut t3 = SessionTable::new(8, 1 << 20);
+        let (plan3, _) = t3.plan_images(ids.clone(), &messy);
+        assert_eq!(t3.finish_images_partial(plan3.session_id, &ids, &messy, 18), 5);
+        assert_eq!(t3.img_sessions[&plan3.session_id].ids, &ids[..5]);
+        assert!(t3.img_sessions[&plan3.session_id].spans.is_empty());
+        assert!(!t3.img_sessions[&plan3.session_id].busy);
     }
 }
