@@ -86,6 +86,7 @@ struct RowCache {
   void clear() {
     if (use_s3) s3.clear();
     else clk.clear();
+    if (data && nslots > 0) madvise(data, nslots * kRowBytes, MADV_DONTNEED);
   }
   const uint8_t* find(uint64_t key) {
     const uint32_t s = use_s3 ? s3.find(key) : clk.find(key);
@@ -1035,6 +1036,13 @@ void Store::clear_cache() {
   while (impl_->clear_state.load(std::memory_order_acquire) != 2) {
   }
   impl_->clear_state.store(0, std::memory_order_release);
+}
+
+size_t Store::reserved_bytes() const {
+  const size_t slots = impl_->cache.slots();
+  if (!slots) return 0;
+  // Conservative footprint matching clamp_engram_hot_cache_bytes: 264 B row data + up to 60 B S3-FIFO metadata.
+  return slots * (size_t(kRowBytes) + 60);
 }
 
 }  // namespace engram

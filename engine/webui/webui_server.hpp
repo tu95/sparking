@@ -19,6 +19,7 @@ struct WebUiConfig {
     std::string upstream_key_file;       // optional path to upstream API key file (0600 atomic live edit/rotate)
     std::string pd_policy_file;          // optional path to live P/D scheduler policy file (0600 atomic hot-reload)
     std::string cors_allow_origin;       // empty = same-origin only (no wildcard CORS)
+    bool no_ui_auth = false;             // opt-out: do not fall back UI /api/* auth to upstream_api_key
     bool scrape_upstream_metrics = false;  // sidecar mode: poll upstream GET /metrics
     int max_sse_clients = 12;            // hard cap preventing thread-pool starvation
     int thread_pool_size = 24;

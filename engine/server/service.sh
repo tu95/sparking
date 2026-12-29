@@ -197,10 +197,13 @@ BOXES=0
 freeze_boxes() {  # the frozen engine and fleet file on every worker, once, before the engine's first
   local w       # start: with the ring, since while a job holds it the boxes are the job's
   if [ "$MOCK" = 1 ] || [ "$BOXES" = 1 ]; then return 0; fi
+  local q_rh q_name
+  printf -v q_rh '%q' "$RH"
+  printf -v q_name '%q' "$NAME"
   for w in "${WS[@]}"; do
-    "${SSH[@]}" "$w" "mkdir -p $RH/bin $RH/logs" &&
+    "${SSH[@]}" "$w" "mkdir -p $q_rh/bin $q_rh/logs" &&
       scp -q -o BatchMode=yes -o ConnectTimeout=10 "$H/bin/$NAME" "$w:$RH/bin/$NAME.new" &&
-      "${SSH[@]}" "$w" "cat > $RH/bin/fleet.conf.new && mv -f $RH/bin/$NAME.new $RH/bin/$NAME && mv -f $RH/bin/fleet.conf.new $RH/bin/fleet.conf" < "$H/bin/fleet.conf" || {
+      "${SSH[@]}" "$w" "cat > $q_rh/bin/fleet.conf.new && mv -f $q_rh/bin/$q_name.new $q_rh/bin/$q_name && mv -f $q_rh/bin/fleet.conf.new $q_rh/bin/fleet.conf" < "$H/bin/fleet.conf" || {
       log "copying the binary to $w failed"
       return 1
     }
@@ -300,10 +303,23 @@ start_engine() {  # strays out, the model files' page cache dropped, memory chec
     return 1
   fi
   ARGS="--mode serve --socket $SOCK --disk-tag service --keep-gib ${KEEP_GIB:-4} $EARGS"
+  local q_rh q_name q_ld="" q_args="" _arg
+  local -a _args_arr=()
+  printf -v q_rh '%q' "$RH"
+  printf -v q_name '%q' "$NAME"
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    printf -v q_ld 'env LD_LIBRARY_PATH=%q ' "$LD_LIBRARY_PATH"
+  fi
+  read -r -a _args_arr <<< "$ARGS"
+  for _arg in "${_args_arr[@]}"; do
+    local _qa
+    printf -v _qa '%q' "$_arg"
+    q_args+=" $_qa"
+  done
   r=1
   for w in "${WS[@]}"; do
     old=$(for ((i = KEEP - 1; i >= 1; i--)); do echo -n "$i "; done)
-    "${SSH[@]}" "$w" "cd $RH && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${LD_LIBRARY_PATH:+env LD_LIBRARY_PATH="$LD_LIBRARY_PATH"} bin/$NAME --rank $r $ARGS >> \$f 2>&1 < /dev/null &" ||
+    "${SSH[@]}" "$w" "cd $q_rh && f=logs/rank.$r.log && if [ -s \$f ]; then for i in $old; do [ -f \$f.\$i ] && mv -f \$f.\$i \$f.\$((i + 1)); done; mv -f \$f \$f.1; fi; setsid nohup ${q_ld}bin/$q_name --rank $r$q_args >> \$f 2>&1 < /dev/null &" ||
       {
         log "starting rank $r on $w failed"
         reap_all 0

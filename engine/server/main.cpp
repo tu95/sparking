@@ -801,10 +801,12 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const bool engram_s3fifo = std::getenv("DSGB10_ENGRAM_S3FIFO") && std::atoi(std::getenv("DSGB10_ENGRAM_S3FIFO")) != 0;
-    const size_t cache = (a.no_engram || engram_s3fifo) ? 0 : (size_t)a.engram_cache_mib << 20;
-    const uint64_t mine[3] = {dfree, avail,
-                              std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
+    // Account for the full lazy-faulted Engram RowCache + S3-FIFO metadata footprint on BOTH
+    // device free memory and Linux MemAvailable (on unified memory, faulting RowCache shrinks both).
+    const size_t cache = (!a.no_engram && store) ? store->reserved_bytes() : 0;
+    const uint64_t dfree_eff = dfree > margin + cache ? dfree - margin - cache : 0;
+    const uint64_t avail_eff = avail > margin + cache ? avail - margin - cache : 0;
+    const uint64_t mine[3] = {dfree, avail, std::min(dfree_eff, avail_eff)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t pool = (uint64_t)(ram_cap_gib * gib);

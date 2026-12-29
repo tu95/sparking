@@ -4,7 +4,8 @@ import os
 import sys
 
 n = 0
-for root in sys.argv[1:]:
+for raw_root in sys.argv[1:]:
+    root = os.path.expanduser(raw_root)
     paths = [root] if os.path.isfile(root) else [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs]
     for p in paths:
         try:

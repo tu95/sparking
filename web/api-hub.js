@@ -400,6 +400,10 @@
       }
       st.apiKey = d.api_key || "";
       st.apiKeyEnabled = !!st.apiKey;
+      if (st.apiKey) {
+        try { sessionStorage.setItem("sparking.key", st.apiKey); } catch (_) {}
+        window.dispatchEvent(new CustomEvent("sparking:key-rotated", { detail: st.apiKey }));
+      }
       st.reveal = true;
       st.msg = t("api.savedOk");
       st.msgKind = "ok";
@@ -676,6 +680,10 @@
     } else {
       updatePdPolicy({ mode: nextMode });
     }
+  });
+
+  window.addEventListener("sparking:auth", () => {
+    fetchApiInfo();
   });
 
   window.SPARKING_API = {

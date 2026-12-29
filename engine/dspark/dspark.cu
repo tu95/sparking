@@ -1640,69 +1640,90 @@ bool apply_draft_overlay(Weights& w, int rank, const std::string& path, std::vec
       return dsdo_fail(err, "dspark: DSDO overlapping tensor payload spans in " + path);
   }
 
-  // Stream-verify SHA-256 of the entire payload section [64, 64 + payload_bytes) in bounded host RAM.
+  // Single-pass TOCTOU-free stream-hash + GPU staging: read [64, 64 + payload_bytes) ONCE,
+  // feed every byte into SHA-256 while synchronously staging tensor spans onto the GPU, and only
+  // commit pointers if the verified digest matches hdr.sha256.
+  std::vector<void*> staged(entries.size(), nullptr);
+  auto cleanup_staged = [&] {
+    for (void* p : staged)
+      if (p) cudaFree(p);
+    staged.clear();
+  };
+
+  std::vector<size_t> order(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return entries[a].offset < entries[b].offset; });
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].nbytes == 0) continue;
+    void* dev = nullptr;
+    const cudaError_t ae = cudaMalloc(&dev, static_cast<size_t>(entries[i].nbytes));
+    if (ae != cudaSuccess) {
+      cleanup_staged();
+      return dsdo_fail(err, "dspark: DSDO cudaMalloc failed for " + entries[i].name + ": " + cudaGetErrorString(ae));
+    }
+    staged[i] = dev;
+  }
+
   constexpr uint64_t kChunk = 4ull << 20;
   const size_t io_cap = static_cast<size_t>(std::max<uint64_t>(1, std::min<uint64_t>(hdr.payload_bytes, kChunk)));
   std::vector<uint8_t> hchunk(io_cap);
   Sha256 sha;
-  uint64_t rem = hdr.payload_bytes;
-  uint64_t off = sizeof(DsdoHeader);
-  while (rem > 0) {
-    const size_t take = static_cast<size_t>(std::min<uint64_t>(rem, io_cap));
-    if (!pread_exact(fg.fd, hchunk.data(), take, off, err, path)) return false;
-    sha.update(hchunk.data(), take);
-    off += take;
-    rem -= take;
-  }
-  uint8_t digest[32]{};
-  sha.finish(digest);
-  if (std::memcmp(digest, hdr.sha256, 32) != 0)
-    return dsdo_fail(err, "dspark: DSDO SHA-256 mismatch in " + path);
-
-  // All checks passed atomically; now allocate fresh GPU buffers and stream-copy tensor data.
-  std::vector<void*> staged;
-  staged.reserve(entries.size());
-  auto cleanup_staged = [&] {
-    for (void* p : staged) cudaFree(p);
-    staged.clear();
+  uint64_t pos = 0;
+  auto hash_gap = [&](uint64_t target) -> bool {
+    while (pos < target) {
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(target - pos, io_cap));
+      if (!pread_exact(fg.fd, hchunk.data(), take, sizeof(DsdoHeader) + pos, err, path)) return false;
+      sha.update(hchunk.data(), take);
+      pos += take;
+    }
+    return true;
   };
 
-  if (max_tensor_bytes > 0) {
-    const size_t cp_cap = static_cast<size_t>(std::min<uint64_t>(max_tensor_bytes, kChunk));
-    if (hchunk.size() < cp_cap) hchunk.resize(cp_cap);
-    for (const auto& e : entries) {
-      void* dev = nullptr;
-      const cudaError_t ae = cudaMalloc(&dev, static_cast<size_t>(e.nbytes));
-      if (ae != cudaSuccess) {
-        cleanup_staged();
-        return dsdo_fail(err, "dspark: DSDO cudaMalloc failed for " + e.name + ": " + cudaGetErrorString(ae));
-      }
-      staged.push_back(dev);
-      uint64_t done = 0;
-      while (done < e.nbytes) {
-        const size_t take = static_cast<size_t>(std::min<uint64_t>(e.nbytes - done, cp_cap));
-        if (!pread_exact(fg.fd, hchunk.data(), take, sizeof(DsdoHeader) + e.offset + done, err, path)) {
-          cleanup_staged();
-          return false;
-        }
-        const cudaError_t ce = s ? cudaMemcpyAsync(static_cast<uint8_t*>(dev) + done, hchunk.data(), take,
-                                                   cudaMemcpyHostToDevice, s)
-                                 : cudaMemcpy(static_cast<uint8_t*>(dev) + done, hchunk.data(), take,
-                                              cudaMemcpyHostToDevice);
-        if (ce != cudaSuccess) {
-          cleanup_staged();
-          return dsdo_fail(err, "dspark: DSDO cudaMemcpy failed for " + e.name + ": " + cudaGetErrorString(ce));
-        }
-        done += take;
-      }
+  for (size_t idx : order) {
+    const auto& e = entries[idx];
+    if (!hash_gap(e.offset)) {
+      cleanup_staged();
+      return false;
     }
-    if (s) {
-      const cudaError_t se = cudaStreamSynchronize(s);
-      if (se != cudaSuccess) {
+    uint64_t done = 0;
+    while (done < e.nbytes) {
+      const size_t take = static_cast<size_t>(std::min<uint64_t>(e.nbytes - done, io_cap));
+      if (!pread_exact(fg.fd, hchunk.data(), take, sizeof(DsdoHeader) + pos, err, path)) {
         cleanup_staged();
-        return dsdo_fail(err, "dspark: DSDO cudaStreamSynchronize failed: " + std::string(cudaGetErrorString(se)));
+        return false;
       }
+      sha.update(hchunk.data(), take);
+      // Synchronous H2D (or explicit stream sync before reusing pageable hchunk) prevents DMA hazard.
+      const cudaError_t ce = s ? cudaMemcpyAsync(static_cast<uint8_t*>(staged[idx]) + done, hchunk.data(), take,
+                                                 cudaMemcpyHostToDevice, s)
+                               : cudaMemcpy(static_cast<uint8_t*>(staged[idx]) + done, hchunk.data(), take,
+                                            cudaMemcpyHostToDevice);
+      if (ce != cudaSuccess) {
+        cleanup_staged();
+        return dsdo_fail(err, "dspark: DSDO cudaMemcpy failed for " + e.name + ": " + cudaGetErrorString(ce));
+      }
+      if (s) {
+        const cudaError_t se = cudaStreamSynchronize(s);
+        if (se != cudaSuccess) {
+          cleanup_staged();
+          return dsdo_fail(err, "dspark: DSDO cudaStreamSynchronize failed: " + std::string(cudaGetErrorString(se)));
+        }
+      }
+      done += take;
+      pos += take;
     }
+  }
+  if (!hash_gap(hdr.payload_bytes)) {
+    cleanup_staged();
+    return false;
+  }
+
+  uint8_t digest[32]{};
+  sha.finish(digest);
+  if (std::memcmp(digest, hdr.sha256, 32) != 0) {
+    cleanup_staged();
+    return dsdo_fail(err, "dspark: DSDO SHA-256 mismatch in " + path);
   }
 
   uint32_t refresh_mask = 0;

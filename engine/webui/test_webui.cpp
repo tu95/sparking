@@ -564,9 +564,10 @@ void test_embedded_gateway_csrf_and_key_rotation() {
     CHECK(r_home && r_home->body.find("web/ui-contract.js?v=0236") != std::string::npos &&
               r_home->body.find("web/bench.js?v=0236") != std::string::npos &&
               r_home->body.find("web/app.css?v=0235") != std::string::npos &&
-              r_home->body.find("web/app.js?v=0236") != std::string::npos &&
+              r_home->body.find("web/api-hub.js?v=0237") != std::string::npos &&
+              r_home->body.find("web/app.js?v=0237") != std::string::npos &&
               r_home->get_header_value("Cache-Control").find("no-store") != std::string::npos,
-          "GET / cache-busts web/ui-contract.js, bench.js, app.css & app.js with no-store HTML cache control");
+          "GET / cache-busts web/ui-contract.js, bench.js, app.css, api-hub.js & app.js with no-store HTML cache control");
     auto r_app_css = cli.Get("/web/app.css");
     CHECK(r_app_css && r_app_css->status == 200 &&
               r_app_css->body.find("#n-slots { min-width: 6ch; }") != std::string::npos &&
@@ -580,25 +581,51 @@ void test_embedded_gateway_csrf_and_key_rotation() {
               !has_mixed_case_brand(r_app_js->body),
           "GET /web/app.js uses sparking storage keys and self-contained repo link");
 
-    // 2. CSRF protections: Simple-POST text/plain -> 415; Sec-Fetch-Site: cross-site -> 403; Origin mismatch/null -> 403; missing x-sparking-admin -> 403
-    auto r_csrf_ct = cli.Post("/api/pricing", R"({"cost_input_per_million":1})", "text/plain");
+    // 2. Unified UI/upstream auth: when --upstream-key is configured without --key-file, /api/* and /api/admin/*
+    //    MUST require that key (preventing unauthenticated LAN key theft / tampering).
+    auto r_unauth_adm = cli.Get("/api/admin/api-info", httplib::Headers{{"x-sparking-admin", "1"}});
+    CHECK(r_unauth_adm && r_unauth_adm->status == 401,
+          "GET /api/admin/api-info without Bearer key rejected with 401 when upstream_key_file is set");
+    auto r_unauth_mon = cli.Get("/api/monitor");
+    CHECK(r_unauth_mon && r_unauth_mon->status == 401,
+          "GET /api/monitor without Bearer key rejected with 401 when upstream_key_file is set");
+
+    httplib::Headers ui_auth = {{"Authorization", "Bearer sk-initial-key-123456"}};
+
+    // 2b. CSRF protections (with valid Bearer auth): Simple-POST text/plain -> 415; Sec-Fetch-Site: cross-site -> 403; Origin mismatch/null -> 403; missing x-sparking-admin -> 403
+    auto r_csrf_ct = cli.Post("/api/pricing", ui_auth, R"({"cost_input_per_million":1})", "text/plain");
     CHECK(r_csrf_ct && r_csrf_ct->status == 415, "Simple-POST text/plain rejected with 415");
-    auto r_csrf_sfs = cli.Post("/api/pricing", httplib::Headers{{"Sec-Fetch-Site", "cross-site"}},
+    auto r_csrf_sfs = cli.Post("/api/pricing",
+                               httplib::Headers{{"Authorization", "Bearer sk-initial-key-123456"},
+                                                {"Sec-Fetch-Site", "cross-site"}},
                                R"({"cost_input_per_million":1})", "application/json");
     CHECK(r_csrf_sfs && r_csrf_sfs->status == 403, "Cross-site Sec-Fetch-Site rejected with 403");
-    auto r_csrf_orig = cli.Post("/api/pricing", httplib::Headers{{"Origin", "https://evil.example"}},
+    auto r_csrf_orig = cli.Post("/api/pricing",
+                                httplib::Headers{{"Authorization", "Bearer sk-initial-key-123456"},
+                                                 {"Origin", "https://evil.example"}},
                                 R"({"cost_input_per_million":1})", "application/json");
     CHECK(r_csrf_orig && r_csrf_orig->status == 403, "Cross-origin Origin header rejected with 403");
-    auto r_csrf_null = cli.Post("/api/pricing", httplib::Headers{{"Origin", "null"}},
+    auto r_csrf_null = cli.Post("/api/pricing",
+                                httplib::Headers{{"Authorization", "Bearer sk-initial-key-123456"},
+                                                 {"Origin", "null"}},
                                 R"({"cost_input_per_million":1})", "application/json");
     CHECK(r_csrf_null && r_csrf_null->status == 403, "Sandboxed Origin: null rejected with 403");
-    auto r_no_adm = cli.Get("/api/admin/api-info");
+    auto r_no_adm = cli.Get("/api/admin/api-info", ui_auth);
     CHECK(r_no_adm && r_no_adm->status == 403, "GET /api/admin/api-info without x-sparking-admin rejected with 403");
 
+    // 2c. /flush_cache must NOT emit wildcard CORS and rejects cross-origin calls
+    auto r_flush_xorig = cli.Post("/flush_cache",
+                                  httplib::Headers{{"Authorization", "Bearer sk-initial-key-123456"},
+                                                   {"Origin", "https://evil.example"}},
+                                  "{}", "application/json");
+    CHECK(r_flush_xorig && r_flush_xorig->status == 403 &&
+              r_flush_xorig->get_header_value("Access-Control-Allow-Origin") != "*",
+          "POST /flush_cache rejects cross-origin and emits no wildcard CORS");
+
     // 3. Admin API info & atomic key rotation
-    httplib::Headers adm = {{"x-sparking-admin", "1"}};
+    httplib::Headers adm = {{"x-sparking-admin", "1"}, {"Authorization", "Bearer sk-initial-key-123456"}};
     auto r_info = cli.Get("/api/admin/api-info", adm);
-    CHECK(r_info && r_info->status == 200, "GET /api/admin/api-info succeeds with header");
+    CHECK(r_info && r_info->status == 200, "GET /api/admin/api-info succeeds with auth + admin header");
     CHECK(ojson::parse(r_info->body)["api_key"] == "sk-initial-key-123456", "api-info returns initial key");
 
     // 4. Unified :8000 /v1/* proxy enforces caller's own credentials pre-upstream (never auto-injects upstream_api_key
@@ -630,33 +657,37 @@ void test_embedded_gateway_csrf_and_key_rotation() {
     std::string disk_key, kerr;
     CHECK(load_key_file(key_path.string(), disk_key, kerr, true) && disk_key == rotated,
           "rotated key written atomically with strict 0600 permissions");
-    // Pre-upstream gate immediately rejects old key and accepts rotated key
+    // Pre-upstream gate AND admin gate immediately reject old key and accept rotated key
     auto r_old_v1 = cli.Get("/v1/models", httplib::Headers{{"Authorization", "Bearer sk-initial-key-123456"}});
     CHECK(r_old_v1 && r_old_v1->status == 401, "Pre-upstream gate immediately rejects rotated-out key with 401");
+    auto r_old_adm = cli.Get("/api/admin/api-info", adm);
+    CHECK(r_old_adm && r_old_adm->status == 401, "Admin gate immediately rejects rotated-out key with 401");
+    httplib::Headers adm_rot = {{"x-sparking-admin", "1"}, {"Authorization", "Bearer " + rotated}};
+    httplib::Headers rot_auth = {{"Authorization", "Bearer " + rotated}};
 
     // 6. Live P/D scheduler policy GET/POST + CSRF + validation + 0600 atomic write
-    auto r_pd_no_adm = cli.Post("/api/admin/pd-policy", R"({"mode":"auto"})", "application/json");
+    auto r_pd_no_adm = cli.Post("/api/admin/pd-policy", rot_auth, R"({"mode":"auto"})", "application/json");
     CHECK(r_pd_no_adm && r_pd_no_adm->status == 403, "POST /api/admin/pd-policy without x-sparking-admin rejected 403");
-    auto r_pd_get0 = cli.Get("/api/admin/pd-policy", adm);
+    auto r_pd_get0 = cli.Get("/api/admin/pd-policy", adm_rot);
     CHECK(r_pd_get0 && r_pd_get0->status == 200, "GET /api/admin/pd-policy returns 200");
     auto pd_j0 = ojson::parse(r_pd_get0->body);
     CHECK(pd_j0["supported"] == true && pd_j0["mode"] == "decode",
           "default P/D policy is normal max-speed decode/prefill mode");
-    auto r_pd_norm = cli.Post("/api/admin/pd-policy", adm, R"({"mode":"normal"})", "application/json");
+    auto r_pd_norm = cli.Post("/api/admin/pd-policy", adm_rot, R"({"mode":"normal"})", "application/json");
     CHECK(r_pd_norm && r_pd_norm->status == 200 && ojson::parse(r_pd_norm->body)["mode"] == "decode",
           "POST /api/admin/pd-policy normal alias maps cleanly to decode");
-    auto r_pd_pf = cli.Post("/api/admin/pd-policy", adm, R"({"mode":"prefill"})", "application/json");
+    auto r_pd_pf = cli.Post("/api/admin/pd-policy", adm_rot, R"({"mode":"prefill"})", "application/json");
     CHECK(r_pd_pf && r_pd_pf->status == 200 && ojson::parse(r_pd_pf->body)["mode"] == "prefill",
           "POST /api/admin/pd-policy switches to prefill");
-    auto r_pd_cust = cli.Post("/api/admin/pd-policy", adm,
+    auto r_pd_cust = cli.Post("/api/admin/pd-policy", adm_rot,
                               R"({"mode":"custom","piggy_max":72,"min_steps":1,"max_pause_ms":800,"burst_steps":2})",
                               "application/json");
     CHECK(r_pd_cust && r_pd_cust->status == 200, "POST /api/admin/pd-policy custom succeeds");
-    auto r_pd_get1 = cli.Get("/api/admin/pd-policy", adm);
+    auto r_pd_get1 = cli.Get("/api/admin/pd-policy", adm_rot);
     auto pd_j1 = ojson::parse(r_pd_get1->body);
     CHECK(pd_j1["mode"] == "custom" && pd_j1["piggy_max"] == 72 && pd_j1["max_pause_ms"] == 800,
           "GET /api/admin/pd-policy reads persisted custom policy");
-    auto r_pd_bad = cli.Post("/api/admin/pd-policy", adm, R"({"mode":"bogus"})", "application/json");
+    auto r_pd_bad = cli.Post("/api/admin/pd-policy", adm_rot, R"({"mode":"bogus"})", "application/json");
     CHECK(r_pd_bad && r_pd_bad->status == 400, "POST /api/admin/pd-policy rejects invalid mode with 400");
 
     server.stop();

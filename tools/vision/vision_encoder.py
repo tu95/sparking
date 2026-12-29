@@ -387,10 +387,11 @@ def handle(req):
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
+    # Fetch external URLs outside the GPU lock so slow/stalled origins cannot block other requests.
+    fetched = [(k, fetch(r)) for k, r in enumerate(recs, 1)]
     with _lock:
-        for k, r in enumerate(recs, 1):
+        for k, raw in fetched:
             t0 = time.time()
-            raw = fetch(r)
             h = hashlib.sha256(raw).digest()
             cached = _cache_get(h)
             if cached is not None:

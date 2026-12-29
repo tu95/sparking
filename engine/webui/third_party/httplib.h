@@ -4387,9 +4387,33 @@ bool read_content(Stream &strm, T &x, size_t payload_max_length, int &status,
         auto exceed_payload_max_length = false;
 
         if (is_chunked_transfer_encoding(x.headers)) {
-          ret = read_content_chunked(strm, x, out);
+          size_t total_read = 0;
+          ContentReceiverWithProgress bounded_out =
+              [&](const char *data, size_t data_length, uint64_t offset,
+                  uint64_t total_length) {
+                if (data_length > payload_max_length ||
+                    total_read > payload_max_length - data_length) {
+                  exceed_payload_max_length = true;
+                  return false;
+                }
+                total_read += data_length;
+                return out(data, data_length, offset, total_length);
+              };
+          ret = read_content_chunked(strm, x, bounded_out);
         } else if (!has_header(x.headers, "Content-Length")) {
-          ret = read_content_without_length(strm, out);
+          size_t total_read = 0;
+          ContentReceiverWithProgress bounded_out =
+              [&](const char *data, size_t data_length, uint64_t offset,
+                  uint64_t total_length) {
+                if (data_length > payload_max_length ||
+                    total_read > payload_max_length - data_length) {
+                  exceed_payload_max_length = true;
+                  return false;
+                }
+                total_read += data_length;
+                return out(data, data_length, offset, total_length);
+              };
+          ret = read_content_without_length(strm, bounded_out);
         } else {
           auto len = get_header_value_u64(x.headers, "Content-Length", 0, 0);
           if (len > payload_max_length) {

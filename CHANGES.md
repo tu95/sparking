@@ -6,6 +6,40 @@ Pure C++20 / CUDA 13.5 (`sm_121a`) native inference engine, Rust HTTP/SSE tokeni
 
 ---
 
+## v0.4.2 (2026-12-29) — P/D Coexistence v2 (#2), Hybrid RoCE Ring Concurrency Safety (#3), Full-Stack Security & GB10 Unified-Memory OOM Hardening
+
+Strictly zero-loss stability, scheduling, and security release on 4× NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5 `FULL-LTO`), integrating community PRs `#2` & `#3` (by `@kaka86mm`) with follow-up session-lifecycle fixes and full-stack security + unified-memory OOM hardening.
+
+### Merged PRs & Follow-Up Fixes
+- **PR #3 — Hybrid RoCE Ring Concurrency Safety (`engine/comm/ring.cpp`)**:
+  - Monotonic 64-bit CQE completion bitmask (`mark_relay_done`) preventing out-of-order completion watermark regression.
+  - Relay-first scheduling + `post_direct` watermark gating with single-read TOCTOU prevention so direct writes never lap in-flight relay buffers (`kSlots=3`).
+  - Bootstrap parity check for `DSGB10_RING_DIRECT_MAX` (`hello[4]`), stricter `SCHED_FIFO` activation guard (`sched_rt_runtime_us == -1` required), immediate closing of `sock_listen` after accept, and `post_relay` `Flag::nbytes <= L.cap` bounds check.
+- **PR #2 — P/D Coexistence v2 & Cancelled-Prefill Prefix Preservation (`engine/server/{serve,cmd}.*`, `frontend/src/{session,server,engine,protocol}.rs`)**:
+  - Bounded speculative yield bursts (`Cmd::max_steps`, `kEndPause`), mid-prefill short-request admission (`DSGB10_PF_YIELD_ADMIT_MAX_TOK=4096`), `mode=auto` default yield chunk `16384` / `2` steps, and cancelled-prefill prefix preservation (`>= 16384` tokens, `DoneHeader` offset 52).
+  - **Follow-up fixes**: `SessionTable::commit_finish` now returns evicted session IDs so `Gen::next` / `Gen::drop` / `reap_abandoned` emit `Frame::Release` on the engine (fixing silent orphan KV leaks); in-place existing sessions cancelled with `prefilled_tokens == 0` are abandoned and released in sync with engine-side eviction; `PlanDropGuard` guarantees zero permanent `busy` session leaks when HTTP clients disconnect during `spawn_blocking`.
+
+### Full-Stack Security & GB10 Unified-Memory OOM Hardening
+- **WebUI Unified Auth & Pre-Routing Defense (`engine/webui/{webui_server.*,standalone_main.cpp,third_party/httplib.h}`, `web/{app,api-hub}.js`)**:
+  - Unified UI & upstream key fallback: when `--upstream-key` is configured without `--key-file`, `/api/*` and `/api/admin/*` now enforce that key by default (with `--no-ui-auth` opt-out for trusted local dev); browser UI auto-refreshes `API Hub` on unlock and stays seamlessly authenticated after key rotation (`?v=0237`).
+  - Patched `httplib::detail::read_content()` to enforce `payload_max_length` (64 MiB) on `Transfer-Encoding: chunked` and length-less POST bodies; added `pre_routing_handler` rejecting unauthenticated `/api/*` & `/v1/*` requests before body allocation; bounded `ThreadPool` queue (`pool_n * 4`).
+  - Fixed `BodyBudgetLease` temporary-copy double-release bug (now non-copyable, constructed in-place); hardened `check_same_origin()` Host validation and removed wildcard CORS from `/flush_cache` (both `dsgb10_webui` and `dsfront`).
+- **GB10 Unified-Memory OOM Prevention (`engine/engram/{engram.h,store.cpp}`, `engine/server/{main,cmd}.cpp`, `engine/model/model.*`)**:
+  - Fixed startup session-store budget under `DSGB10_ENGRAM_S3FIFO=1`: `main.cpp` now queries `engram::Store::reserved_bytes()` (data + metadata) and subtracts it from **both** `cudaMemGetInfo` free memory and Linux `MemAvailable` before reserving the session store.
+  - Added `madvise(MADV_DONTNEED)` in `RowCache::clear()` wired into `cluster_mem_reply()` (`Model::engram_trim_cache()`), enabling the low-memory headroom guard to return real physical RAM pages to Linux under pressure.
+- **Engine, Frontend, Vision & Script Hardening**:
+  - Single-pass TOCTOU-free SHA-256 + synchronized H2D staging in `engine/dspark/dspark.cu` (eliminating double-read TOCTOU and pageable `hchunk` `cudaMemcpyAsync` hazard).
+  - Follower `cmd.cpp` bounds validation (`c.n_ops`, `c.n_snaps`, `c.n`, and image span non-negative/total-row checks); linear `O(N)` `push_assistant` grounding-token scanner in `frontend/src/encoding.rs`; `64M`-pixel frame cap in `tools/vision/video_frames.py`; unlocked URL fetching outside `_lock` in `tools/vision/vision_encoder.py`; `os.path.expanduser` in `tools/evict_cache.py`; `printf '%q'` shell quoting in `engine/server/service.sh`.
+
+### Verified Results (4× DGX Spark Live + CI)
+- **CI & Unit Tests**: `tools/review_gate.py` PASS (Gate 1 UI contract/embed/i18n + Gate 2 static security/deadlock), `dswebui_test` **`488/488` PASS** (Mac ASan/UBSan + ARM64 Release), `dsfront` **`69/69` PASS**.
+- **Live 4× DGX Spark (`abliterated-99pct-v042`, CUDA 13.5 `FULL-LTO`)**:
+  - Security: unauth `/api/admin/*`, `/api/monitor`, `/api/bench`, `/v1/*` → `401`; cross-origin `/flush_cache` → `403`; chunked `>64 MiB` POST cleanly aborted; RoCE bootstrap TCP socket closed; `0/0/0` RoCE errors.
+  - P/D v2 & Speed: `/api/bench x1 Code (256 tok)` **`182.7 tok/s`** (`TTFT 156 ms`); 96K–136K cold prefill **`17,995–18,187 tok/s`**; mid-prefill short admission during 96K cold prefill **`468 ms` TTFT** (`16,610 eff tok/s` concurrent); mid-prefill disconnect preserved **`49,152 / 136,018` (`36.1%`)** prefix tokens on retry (`4.895s` TTFT).
+  - Memory Headroom: startup properly accounts for `1.8 GiB` Engram cache (`session store 2.24 GiB`), steady `MemAvailable` **`3.87–4.27 GiB`** across all 4 nodes, `0` restarts.
+
+---
+
 ## v0.4.1 (2026-12-26) — Zero-Loss Agent Prefill/Decode Squeeze · P/D Coexistence Retention Benchmark (`87.2%–96.8%` `D+P` Efficiency) · In-Memory WebUI Benchmark Hygiene
 
 Zero-loss multi-agent latency & throughput squeeze on 4× NVIDIA DGX Spark (`GB10`, `sm_121a`, CUDA 13.5.1 `FULL-LTO`), strictly preserving native `MXFP4` routed experts + `MXFP8` dense/activations + `BF16/FP32` core layers + native `FP8/FP4` KV cache (**`0` target weight edits, `8/8 T=0 BIT-EXACT`** against `v0.4.0`).

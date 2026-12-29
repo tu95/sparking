@@ -1133,7 +1133,8 @@ struct WebUiServer::Impl {
 
     void setup_routes(WebUiServer& self);
     bool check_auth(const WebUiServer& self, const httplib::Request& req, httplib::Response& res) const;
-    bool check_same_origin(const WebUiServer& self, const httplib::Request& req, httplib::Response& res) const;
+    bool check_same_origin(const WebUiServer& self, const httplib::Request& req, httplib::Response& res,
+                           bool strict_admin = false) const;
     bool check_control_post(const WebUiServer& self, const httplib::Request& req, httplib::Response& res) const;
     bool check_admin_req(const WebUiServer& self, const httplib::Request& req, httplib::Response& res, bool is_post) const;
     void serve_static_asset(const WebUiServer& self, const std::filesystem::path& rel, httplib::Response& res) const;
@@ -1177,7 +1178,9 @@ void WebUiServer::Impl::set_upstream_key_value(const WebUiServer& self, const st
 }
 
 std::string WebUiServer::Impl::current_ui_key(const WebUiServer& self) const {
-    if (self.cfg_.api_key.empty() && self.cfg_.key_file.empty()) return "";
+    if (self.cfg_.api_key.empty() && self.cfg_.key_file.empty()) {
+        return self.cfg_.no_ui_auth ? std::string() : current_upstream_key(self);
+    }
     if (!self.cfg_.key_file.empty() && self.cfg_.key_file == self.cfg_.upstream_key_file) {
         return current_upstream_key(self);
     }
@@ -1224,20 +1227,41 @@ bool WebUiServer::Impl::check_auth(const WebUiServer& self, const httplib::Reque
 }
 
 bool WebUiServer::Impl::check_same_origin(const WebUiServer& self, const httplib::Request& req,
-                                          httplib::Response& res) const {
-    if (!self.cfg_.cors_allow_origin.empty()) return true;
+                                          httplib::Response& res, bool strict_admin) const {
+    const std::string host_hp = ascii_lower(trim_ws(req.get_header_value("Host")));
+    if (strict_admin) {
+        if (host_hp.empty() || host_hp.size() > 255) {
+            send_error(res, 400, "Missing or invalid Host header", self.cfg_.cors_allow_origin, "invalid_request_error");
+            return false;
+        }
+        for (char raw_ch : host_hp) {
+            const auto ch = static_cast<unsigned char>(raw_ch);
+            if (ch <= 0x20 || ch == '/' || ch == '\\' || ch == '@') {
+                send_error(res, 400, "Invalid Host header", self.cfg_.cors_allow_origin, "invalid_request_error");
+                return false;
+            }
+        }
+    }
+    const bool allow_configured_origin = !strict_admin && !self.cfg_.cors_allow_origin.empty();
     if (req.has_header("Sec-Fetch-Site")) {
         const std::string sfs = trim_ws(req.get_header_value("Sec-Fetch-Site"));
         if (!sfs.empty() && sfs != "same-origin" && sfs != "none") {
-            send_error(res, 403, "Cross-site request rejected", self.cfg_.cors_allow_origin, "forbidden");
-            return false;
+            const std::string orig = trim_ws(req.get_header_value("Origin"));
+            if (!(allow_configured_origin &&
+                  (self.cfg_.cors_allow_origin == "*" || (!orig.empty() && orig == self.cfg_.cors_allow_origin)))) {
+                send_error(res, 403, "Cross-site request rejected", self.cfg_.cors_allow_origin, "forbidden");
+                return false;
+            }
         }
     }
     if (req.has_header("Origin")) {
         const std::string orig = trim_ws(req.get_header_value("Origin"));
         const std::string orig_hp = extract_origin_host_port(orig);
-        const std::string host_hp = ascii_lower(trim_ws(req.get_header_value("Host")));
-        if (!orig.empty() && (orig == "null" || orig_hp.empty() || host_hp.empty() || orig_hp != host_hp)) {
+        const bool explicit_cors_ok = allow_configured_origin &&
+                                      (self.cfg_.cors_allow_origin == "*" ||
+                                       (!orig.empty() && orig == self.cfg_.cors_allow_origin));
+        if (!orig.empty() && !explicit_cors_ok &&
+            (orig == "null" || orig_hp.empty() || host_hp.empty() || orig_hp != host_hp)) {
             send_error(res, 403, "Cross-origin request rejected", self.cfg_.cors_allow_origin, "forbidden");
             return false;
         }
@@ -1270,7 +1294,7 @@ bool WebUiServer::Impl::check_admin_req(const WebUiServer& self, const httplib::
         return false;
     }
     if (!check_auth(self, req, res)) return false;
-    if (!check_same_origin(self, req, res)) return false;
+    if (!check_same_origin(self, req, res, true)) return false;
     if (trim_ws(req.get_header_value("x-sparking-admin")) != "1") {
         send_error(res, 403, "Missing x-sparking-admin header", self.cfg_.cors_allow_origin, "forbidden");
         return false;
@@ -1333,7 +1357,13 @@ void WebUiServer::Impl::serve_static_asset(const WebUiServer& self, const std::f
 
 void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Request& req,
                                           httplib::Response& res, bool monitor_inference) {
-    add_agent_cors_headers(res);
+    const bool is_flush_cache = (req.path == "/flush_cache");
+    if (is_flush_cache) {
+        add_security_headers(res, self.cfg_.cors_allow_origin);
+        if (!check_same_origin(self, req, res, true)) return;
+    } else {
+        add_agent_cors_headers(res);
+    }
     if (!has_upstream) {
         res.set_header("x-should-retry", "true");
         res.status = 503;
@@ -1402,6 +1432,9 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
     struct BodyBudgetLease {
         std::shared_ptr<ProxyControl> c;
         size_t n = 0;
+        BodyBudgetLease(std::shared_ptr<ProxyControl> ctrl, size_t bytes) : c(std::move(ctrl)), n(bytes) {}
+        BodyBudgetLease(const BodyBudgetLease&) = delete;
+        BodyBudgetLease& operator=(const BodyBudgetLease&) = delete;
         void release() {
             if (c && n > 0) {
                 c->release_body_budget(n);
@@ -1410,7 +1443,7 @@ void WebUiServer::Impl::proxy_to_upstream(WebUiServer& self, const httplib::Requ
         }
         ~BodyBudgetLease() { release(); }
     };
-    auto body_lease = std::make_shared<BodyBudgetLease>(BodyBudgetLease{ctl, body_bytes});
+    auto body_lease = std::make_shared<BodyBudgetLease>(ctl, body_bytes);
 
     std::string mon_id;
     bool req_stream = false;
@@ -2410,10 +2443,81 @@ void WebUiServer::Impl::setup_routes(WebUiServer& self) {
     const size_t pool_n = static_cast<size_t>(std::clamp(self.cfg_.thread_pool_size, 8, 64));
     const int eff_max_sse = std::min(std::clamp(self.cfg_.max_sse_clients, 2, 32),
                                      std::max(2, static_cast<int>(pool_n) / 2));
-    svr.new_task_queue = [pool_n]() { return new httplib::ThreadPool(pool_n); };
+    svr.new_task_queue = [pool_n]() { return new httplib::ThreadPool(pool_n, pool_n * 4); };
 
-    // CORS preflight for API & Agent routes (always enabled for SDK/Agent compatibility)
-    svr.Options(R"(/(v1/.*|chat/completions|completions|messages|messages/count_tokens|responses|responses/input_tokens|models|models/.*|tokenize|detokenize|flush_cache|health|api/health|api/hello|api/event_logging/batch|health_generate|get_model_info|get_server_info))",
+    // Pre-routing auth & control-body guard: reject unauthenticated API/proxy traffic and oversized
+    // control payloads BEFORE httplib reads up to 64 MiB into memory.
+    svr.set_pre_routing_handler([this, &self](const httplib::Request& req, httplib::Response& res) {
+        if (req.method == "OPTIONS") return httplib::Server::HandlerResponse::Unhandled;
+        const std::string& p = req.path;
+        const bool is_public_api = (p == "/api/health" || p == "/api/hello" || p == "/api/event_logging/batch");
+        if (p.rfind("/api/", 0) == 0 && !is_public_api) {
+            if (!check_auth(self, req, res)) {
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            if ((req.method == "POST" || req.method == "PUT" || req.method == "PATCH") &&
+                req.has_header("Content-Length")) {
+                // Hard-cut abusive >8 MiB floods on control/admin routes before body allocation;
+                // moderate 2-8 MiB authenticated bodies fall through so clients cleanly read HTTP 413.
+                constexpr unsigned long long kHardPreRouteCutBytes = 8ULL * 1024 * 1024;
+                try {
+                    const unsigned long long cl = std::stoull(trim_ws(req.get_header_value("Content-Length")));
+                    if (cl > kHardPreRouteCutBytes) {
+                        send_error(res, 413, "Request payload too large", self.cfg_.cors_allow_origin,
+                                   "invalid_request_error", "payload_too_large");
+                        return httplib::Server::HandlerResponse::Handled;
+                    }
+                } catch (...) {
+                }
+            }
+            return httplib::Server::HandlerResponse::Unhandled;
+        }
+        const bool is_proxy_route =
+            (p.rfind("/v1/", 0) == 0 || p == "/chat/completions" || p == "/completions" ||
+             p == "/messages" || p == "/messages/count_tokens" || p == "/responses" ||
+             p == "/responses/input_tokens" || p == "/models" || p.rfind("/models/", 0) == 0 ||
+             p == "/tokenize" || p == "/detokenize" || p == "/flush_cache" ||
+             p == "/health_generate" || p == "/get_model_info" || p == "/get_server_info");
+        if (is_proxy_route && has_upstream) {
+            const std::string up_expected = current_upstream_key(self);
+            const std::string ui_expected = current_ui_key(self);
+            const std::string& req_expected = !up_expected.empty() ? up_expected : ui_expected;
+            if (!req_expected.empty()) {
+                std::string supplied;
+                if (req.has_header("Authorization")) {
+                    std::string auth = req.get_header_value("Authorization");
+                    if (auth.rfind("Bearer ", 0) == 0 || auth.rfind("bearer ", 0) == 0) {
+                        supplied = trim_ws(auth.substr(7));
+                    }
+                }
+                if (supplied.empty() && req.has_header("x-api-key")) {
+                    supplied = trim_ws(req.get_header_value("x-api-key"));
+                }
+                if (supplied.empty() || !constant_time_eq(supplied, req_expected)) {
+                    if (p == "/flush_cache") {
+                        add_security_headers(res, self.cfg_.cors_allow_origin);
+                    } else {
+                        add_agent_cors_headers(res);
+                    }
+                    res.set_header("x-should-retry", "false");
+                    res.status = 401;
+                    const bool is_anth = (p.rfind("/v1/messages", 0) == 0 || p.rfind("/messages", 0) == 0);
+                    if (is_anth) {
+                        res.set_content(R"json({"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}})json",
+                                        "application/json; charset=utf-8");
+                    } else {
+                        res.set_content(R"json({"error":{"message":"Invalid API key","type":"authentication_error","code":"invalid_api_key"}})json",
+                                        "application/json; charset=utf-8");
+                    }
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+            }
+        }
+        return httplib::Server::HandlerResponse::Unhandled;
+    });
+
+    // CORS preflight for API & Agent routes (always enabled for SDK/Agent compatibility; excludes /flush_cache)
+    svr.Options(R"(/(v1/.*|chat/completions|completions|messages|messages/count_tokens|responses|responses/input_tokens|models|models/.*|tokenize|detokenize|health|api/health|api/hello|api/event_logging/batch|health_generate|get_model_info|get_server_info))",
                 [](const httplib::Request&, httplib::Response& res) {
                     add_agent_cors_headers(res);
                     res.status = 204;

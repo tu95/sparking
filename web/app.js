@@ -1146,7 +1146,15 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
 $("#auth").onsubmit = e => {
   e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("sparking.key", apiKey);
   connectState(); connectLogs();
+  window.dispatchEvent(new Event("sparking:auth"));
 };
+window.addEventListener("sparking:key-rotated", ev => {
+  if (ev && typeof ev.detail === "string" && ev.detail) {
+    apiKey = ev.detail;
+    storeSet("sparking.key", apiKey);
+    connectState(); connectLogs();
+  }
+});
 
 /* ---- pricing dialog ---- */
 /* ---- about: the footer bolt opens a quiet dialog describing sparking; it never opens by itself ---- */

@@ -763,12 +763,20 @@ def main():
     # 17 & 18. Live API Key Rotation & Live P/D Policy Hot-Reload
     if API_KEY:
         def t_live_key_rotation():
+            st_unauth, _, _ = http_req(
+                "POST",
+                "/api/admin/api-key",
+                {"action": "rotate"},
+                headers={"x-sparking-admin": "1"},
+                auth=False,
+            )
+            assert st_unauth == 401, f"expected 401 for unauth admin POST, got {st_unauth}"
             st_csrf, _, _ = http_req(
                 "POST",
                 "/api/admin/api-key",
                 {"action": "rotate"},
                 headers={"Sec-Fetch-Site": "cross-site", "x-sparking-admin": "1"},
-                auth=False,
+                auth=True,
             )
             assert st_csrf == 403, f"expected 403 for cross-site CSRF, got {st_csrf}"
 

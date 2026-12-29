@@ -760,6 +760,10 @@ void Ring::Impl::bootstrap() {
   sock_listen = tcp_listen(F->rank[rank].prev_ip[0].c_str(), opt.port);
   sock_next = tcp_connect(F->rank[next].prev_ip[0].c_str(), opt.port, opt.bootstrap_timeout_s);
   sock_prev = tcp_accept(sock_listen, opt.bootstrap_timeout_s);
+  if (sock_listen >= 0) {
+    close(sock_listen);
+    sock_listen = -1;
+  }
   PeerInfo mine_next[kDomains], mine_prev[kDomains], theirs_next[kDomains], theirs_prev[kDomains];
   for (int d = 0; d < kDomains; d++) {
     mine_next[d] = to_next[d].me;
@@ -1139,6 +1143,7 @@ void Ring::Impl::post_opp(uint64_t seq, uint32_t n, uint32_t op) {
 // All-exchange relays travel on opt.relay_domain; reduce-scatter relays on the other domain, which
 // then carries part A plus the relay while B has the first one to itself.
 void Ring::Impl::post_relay(bool to_prev_side, uint64_t seq, uint32_t n, uint32_t op) {
+  if (n > L.cap) die("comm: relay nbytes %u exceeds ring cap %zu", n, L.cap);
   const int p = seq % kSlots;
   const Seg r = relay_seg(op, rank, to_prev_side, n, opt.rs_slow_pct);
   const int d = op == kOpReduceScatter ? 1 - opt.relay_domain : opt.relay_domain;

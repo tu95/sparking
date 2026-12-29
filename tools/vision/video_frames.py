@@ -36,6 +36,11 @@ def _sample(raw, max_frames):
             raise VideoError("the clip has no video stream")
         stream = container.streams.video[0]
         stream.codec_context.thread_count = 2
+        max_frame_pixels = 64_000_000  # guard against resolution-bomb OOM (e.g. >8K x 8K)
+        sw = int(getattr(stream.codec_context, "width", 0) or 0)
+        sh = int(getattr(stream.codec_context, "height", 0) or 0)
+        if sw > 0 and sh > 0 and sw * sh > max_frame_pixels:
+            raise VideoError("video frame resolution exceeds safe limit")
         start = float((stream.start_time or 0) * stream.time_base)
         duration = float(stream.duration * stream.time_base) if stream.duration else float(container.duration or 0) / av.time_base
         if not math.isfinite(duration) or duration <= 0:
@@ -56,6 +61,8 @@ def _sample(raw, max_frames):
                     break
             if selected is None:
                 raise VideoError("could not decode a requested video frame")
+            if selected.width * selected.height > max_frame_pixels:
+                raise VideoError("video frame resolution exceeds safe limit")
             image = selected.to_image().convert("RGB")
             image.thumbnail((768, 768), Image.Resampling.LANCZOS)
             buf = io.BytesIO()

@@ -45,7 +45,8 @@ void print_usage(const char* prog) {
         "  --upstream-key FILE  API key file for upstream /v1/chat/completions bench\n"
         "  --pd-policy FILE     Live P/D scheduler policy file (default: <upstream-key-dir>/pd-policy.conf)\n"
         "  --totals-file FILE   Persistent cumulative totals JSON (default: <upstream-key-dir>/telemetry-totals.json)\n"
-        "  --key-file FILE      API key file protecting this Web UI (chmod 600)\n"
+        "  --key-file FILE      API key file protecting this Web UI (chmod 600; defaults to --upstream-key)\n"
+        "  --no-ui-auth         Disable automatic UI /api/* auth fallback to --upstream-key (trusted local dev only)\n"
         "  --rank-log FILE      Optional rank.0.log path to tail in sidecar mode\n"
         "  --front-log FILE     Optional front.log path to tail in sidecar mode\n"
         "  --fleet FILE         Fleet config (default: ~/dsgb10/fleet.conf if present) for multi-node GPU temps\n"
@@ -103,6 +104,8 @@ int main(int argc, char** argv) {
             totals_file = need("--totals-file");
         } else if (a == "--key-file") {
             key_file = need("--key-file");
+        } else if (a == "--no-ui-auth") {
+            cfg.no_ui_auth = true;
         } else if (a == "--rank-log") {
             rank_log = need("--rank-log");
         } else if (a == "--front-log") {
