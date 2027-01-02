@@ -749,6 +749,11 @@ impl SessionTable {
         self.sessions.get(&sid).map(|s| (s.text.as_str(), s.ids.as_slice(), s.prompt_len, s.busy))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_image_busy(&self, sid: u64) -> Option<bool> {
+        self.img_sessions.get(&sid).map(|s| s.busy)
+    }
+
     /// Drop all non-busy text and image sessions and return their ids so the caller can release them on the engine.
     pub fn flush_idle(&mut self) -> Vec<u64> {
         let mut out = Vec::new();

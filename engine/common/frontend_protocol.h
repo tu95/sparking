@@ -55,6 +55,12 @@ enum SubmitFlags : uint32_t {
   kFlagLoop = 64,
   // Exact teacher-forced prompt token logprobs during cold non-CED prefill (emits kPromptLogprobs).
   kFlagPromptLogprobs = 128,
+  // Sparse vision (valid only together with kFlagImages): after prompt[] and the optional prediction[], the
+  // image payload is: u32 n_images (1..=100), ImageSpan spans[n_images] (16 bytes LE each: start, rows, hash),
+  // u64 present_lo, u64 present_hi (16 bytes LE bitmask; bit i is (present_lo >> i) & 1 for i < 64 and
+  // (present_hi >> (i - 64)) & 1 for 64 <= i < 100; all bits >= n_images must be 0), then bf16
+  // rows[sum(spans[i].rows for present bit i)][5120] in span order (may be 0 bytes when all bits are 0).
+  kFlagImagesSparse = 256,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -158,6 +164,7 @@ enum DoneReason : uint32_t {
   kCancelled = 2,  // CANCEL
   kContext = 3,    // context window full
   kError = 4,      // rejected or failed; error text follows
+  kNeedImages = 5, // sparse image submit omitted rows needed past engine restart point q; pre-existing session state untouched
 };
 
 struct DoneHeader {
@@ -185,6 +192,7 @@ static_assert(sizeof(TokensHeader) == 16);
 static_assert(sizeof(TopLogprob) == 8);
 static_assert(sizeof(PromptLogprobsHeader) == 16);
 static_assert(sizeof(ImageSpan) == 16);
+static_assert(kMaxImages <= 128);
 static_assert(sizeof(DoneHeader) == 56);
 static_assert(offsetof(DoneHeader, queue_us) == 24);
 static_assert(offsetof(DoneHeader, prefilled_tokens) == 52);

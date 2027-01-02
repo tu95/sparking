@@ -44,7 +44,21 @@ p.add_argument("--model", default="/model")
 p.add_argument("--host", default="127.0.0.1")
 p.add_argument("--port", type=int, default=18950)
 p.add_argument("--max-images", type=int, default=100)
-p.add_argument("--cache-mib", type=int, default=1024, help="LRU embedding cache size in MiB (0 disables)")
+
+
+def _default_cache_mib():
+    v = os.environ.get("VISION_CACHE_MIB")
+    if v is None:
+        return 1024
+    try:
+        return max(0, int(v))
+    except ValueError:
+        if v != "":
+            print(f"warning: invalid VISION_CACHE_MIB={v!r}; defaulting to 1024", file=sys.stderr, flush=True)
+        return 1024
+
+
+p.add_argument("--cache-mib", type=int, default=_default_cache_mib(), help="LRU embedding cache size in MiB (0 disables)")
 # The rows (image tokens) of all the images of one request together. Memory follows rows, not the number
 # of images: each row is 10 KiB here, again in the front-end and again in the engine. dsfront sends its
 # own cap (--max-image-rows, the same default) with each request; the lower of the two applies.
@@ -352,59 +366,95 @@ def row_limit(req):
     return limit
 
 
+# Bounded LRU cache of encoded image spans, keyed by the full SHA-256 of the raw image bytes.
+# _cache_lock is a leaf lock: never acquire _lock inside it, and never do PIL/CUDA work under it.
 _emb_cache = OrderedDict()  # sha256 bytes -> (rows, hash_u64, grid, blob_bytes)
 _emb_cache_bytes = 0
+_cache_lock = threading.Lock()
+_cache_hits = 0
+_cache_misses = 0
 
 
-def _cache_get(digest):
-    hit = _emb_cache.get(digest)
-    if hit is not None:
-        _emb_cache.move_to_end(digest)
-    return hit
+def _cache_cap():
+    return max(0, a.cache_mib) * (1 << 20)
 
 
-def _cache_put(digest, entry):
-    global _emb_cache_bytes
-    cap = max(0, a.cache_mib) * (1 << 20)
-    if cap <= 0:
-        return
-    blob_len = len(entry[3])
-    if blob_len > cap:
-        return
-    old = _emb_cache.pop(digest, None)
-    if old is not None:
-        _emb_cache_bytes -= len(old[3])
-    while _emb_cache and _emb_cache_bytes + blob_len > cap:
-        _, evicted = _emb_cache.popitem(last=False)
-        _emb_cache_bytes -= len(evicted[3])
-    _emb_cache[digest] = entry
-    _emb_cache_bytes += blob_len
+def _cache_clear():
+    global _emb_cache_bytes, _cache_hits, _cache_misses
+    with _cache_lock:
+        _emb_cache.clear()
+        _emb_cache_bytes = 0
+        _cache_hits = 0
+        _cache_misses = 0
+
+
+def _cache_stats():
+    with _cache_lock:
+        return {"hits": _cache_hits, "misses": _cache_misses, "entries": len(_emb_cache),
+                "bytes": _emb_cache_bytes, "max_bytes": _cache_cap()}
 
 
 def handle(req):
+    global _emb_cache_bytes, _cache_hits, _cache_misses
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
-    # Fetch external URLs outside the GPU lock so slow/stalled origins cannot block other requests.
-    fetched = [(k, fetch(r)) for k, r in enumerate(recs, 1)]
+    # Fetch external URLs and hash image bytes outside ALL locks so slow origins and CPU work never block
+    # other requests, and an all-hit request never needs the GPU lock.
+    items = []
+    for k, r in enumerate(recs, 1):
+        t0 = time.time()
+        raw = fetch(r)
+        digest = hashlib.sha256(raw).digest()
+        hash64 = int.from_bytes(digest[:8], "little")
+        items.append((k, raw, digest, hash64, t0))
+    cap = _cache_cap()
+    hits = [None] * len(items)
+    if cap > 0:
+        with _cache_lock:
+            for idx, (_, _, digest, _, _) in enumerate(items):
+                entry = _emb_cache.get(digest)
+                if entry is not None:
+                    _emb_cache.move_to_end(digest)
+                    _cache_hits += 1
+                    hits[idx] = entry
+    if cap > 0 and all(h is not None for h in hits):
+        for idx, (k, raw, digest, hash64, t0) in enumerate(items):
+            rows, cached_hash, g, blob = hits[idx]
+            total += rows
+            if total > limit:
+                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                  % (limit, k, len(recs), total))
+            ms = 1e3 * (time.time() - t0)
+            blobs.append(blob)
+            out.append({"rows": rows, "hash": cached_hash, "grid": g, "ms": round(ms, 1),
+                        "bytes": len(raw), "cached": True})
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.1f} ms (cache hit)")
+        return out, blobs
     with _lock:
-        for k, raw in fetched:
-            t0 = time.time()
-            h = hashlib.sha256(raw).digest()
-            cached = _cache_get(h)
-            if cached is not None:
-                rows, hash_u64, g, blob = cached
+        for idx, (k, raw, digest, hash64, t0) in enumerate(items):
+            entry = hits[idx]
+            if entry is None and cap > 0:
+                with _cache_lock:  # double-check: another thread may have populated this digest meanwhile
+                    entry = _emb_cache.get(digest)
+                    if entry is not None:
+                        _emb_cache.move_to_end(digest)
+                        _cache_hits += 1
+            if entry is not None:
+                rows, cached_hash, g, blob = entry
                 total += rows
                 if total > limit:
                     raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                       % (limit, k, len(recs), total))
                 ms = 1e3 * (time.time() - t0)
                 blobs.append(blob)
-                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+                out.append({"rows": rows, "hash": cached_hash, "grid": g, "ms": round(ms, 1),
+                            "bytes": len(raw), "cached": True})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.1f} ms (cache hit)")
                 continue
+            t0 = time.time()  # per-encode timing inside the miss loop (not before _lock)
             patches, types, grid = measure(raw)
             total += types.numel()
             if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -414,12 +464,23 @@ def handle(req):
             assert span.shape[0] == types.numel(), (span.shape, types.numel())
             torch.cuda.synchronize()
             ms = 1e3 * (time.time() - t0)
+            rows = span.shape[0]
             blob = span.view(torch.int16).cpu().numpy().tobytes()
-            hash_u64 = int.from_bytes(h[:8], "little")
-            _cache_put(h, (span.shape[0], hash_u64, g, blob))
+            if cap > 0:
+                with _cache_lock:
+                    _cache_misses += 1
+                    if len(blob) <= cap:
+                        old = _emb_cache.pop(digest, None)
+                        if old is not None:
+                            _emb_cache_bytes -= len(old[3])
+                        while _emb_cache and _emb_cache_bytes + len(blob) > cap:
+                            _, evicted = _emb_cache.popitem(last=False)
+                            _emb_cache_bytes -= len(evicted[3])
+                        _emb_cache[digest] = (rows, hash64, g, blob)
+                        _emb_cache_bytes += len(blob)
             blobs.append(blob)
-            out.append({"rows": span.shape[0], "hash": hash_u64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+            out.append({"rows": rows, "hash": hash64, "grid": g, "ms": round(ms, 1), "bytes": len(raw)})
+            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
     return out, blobs
 
 

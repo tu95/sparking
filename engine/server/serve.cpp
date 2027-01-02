@@ -275,9 +275,17 @@ struct Request {
   double t_recv = 0;
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
   std::vector<fe::ImageSpan> spans;
+  uint64_t img_mask[2] = {0, 0};  // sparse vision: bit i set where spans[i]'s rows follow img; all-1 for dense
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
 };
+
+static bool span_present(const Request& r, size_t i) {
+  return i < 128 && ((r.img_mask[i >> 6] >> (i & 63)) & 1ull) != 0;
+}
+static void set_span_present(Request& r, size_t i) {
+  if (i < 128) r.img_mask[i >> 6] |= 1ull << (i & 63);
+}
 
 struct Event {
   bool release = false;
@@ -462,6 +470,7 @@ class Io {
       std::memcpy(&r.h, p.data(), sizeof r.h);
       const size_t npred = (r.h.flags & fe::kFlagPrediction) ? r.h.reserved : 0;  // copy drafts: the prediction
       const size_t base = sizeof r.h + 4 * (size_t(r.h.n_stop_ids) + r.h.n_prompt + npred);
+      if ((r.h.flags & fe::kFlagImagesSparse) && !(r.h.flags & fe::kFlagImages)) return false;
       if (!(r.h.flags & fe::kFlagImages) ? p.size() != base : p.size() < base + 4) return false;
       r.stop.resize(r.h.n_stop_ids);
       r.prompt.resize(r.h.n_prompt);
@@ -474,21 +483,53 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
+      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows (or sparse presence mask + present rows)
+        const bool sparse = (r.h.flags & fe::kFlagImagesSparse) != 0;
         uint32_t ni = 0;
         std::memcpy(&ni, p.data() + base, 4);
         if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
         r.spans.resize(ni);
         std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
-        size_t rows = 0;
-        for (const auto& s : r.spans) {
+        for (const auto& s : r.spans)
           if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
-          rows += s.rows;
+        size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
+        size_t rows = 0;
+        if (sparse) {
+          if (p.size() < off + 16) return false;
+          uint64_t mask_lo = 0, mask_hi = 0;
+          std::memcpy(&mask_lo, p.data() + off, 8);
+          std::memcpy(&mask_hi, p.data() + off + 8, 8);
+          // No stray bit >= ni: every omitted/unused bit must be 0 (shifts stay < 64; kMaxImages <= 128).
+          if (ni < 64) {
+            if ((mask_lo >> ni) != 0 || mask_hi != 0) return false;
+          } else if (ni == 64) {
+            if (mask_hi != 0) return false;
+          } else if (ni < 128) {
+            if ((mask_hi >> (ni - 64)) != 0) return false;
+          } else if (ni > 128) {
+            return false;
+          }
+          for (uint32_t i = 0; i < ni; ++i) {
+            const bool bit = i < 64 ? ((mask_lo >> i) & 1) != 0 : ((mask_hi >> (i - 64)) & 1) != 0;
+            if (!bit) continue;
+            set_span_present(r, i);
+            if (r.spans[i].rows > (SIZE_MAX - rows)) return false;
+            rows += r.spans[i].rows;
+          }
+          off += 16;
+        } else {
+          for (uint32_t i = 0; i < ni; ++i) set_span_present(r, i);
+          for (const auto& s : r.spans) {
+            if (s.rows > (SIZE_MAX - rows)) return false;
+            rows += s.rows;
+          }
         }
-        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
+        if (rows > (SIZE_MAX - off) / (size_t(fe::kImageDim) * 2)) return false;
         if (p.size() != off + rows * fe::kImageDim * 2) return false;
-        r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (rows > 0) {
+          r.img.resize(rows * fe::kImageDim);
+          std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        }
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -790,6 +831,26 @@ int lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
   size_t i = 0;
   while (i < n && a[i] == b[i]) ++i;
   return (int)i;
+}
+
+// Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span
+// (start/rows/hash), and never split a span whose image rows start before the common prefix.
+int clamp_image_prefix(int p, const std::vector<fe::ImageSpan>& a, const std::vector<fe::ImageSpan>& b) {
+  if (!a.empty() || !b.empty()) {
+    const size_t ncmp = std::max(a.size(), b.size());
+    for (size_t k = 0; k < ncmp; ++k) {
+      const bool ha = k < a.size(), hb = k < b.size();
+      if (ha && hb && a[k].start == b[k].start && a[k].rows == b[k].rows && a[k].hash == b[k].hash) continue;
+      int cut = p;
+      if (ha) cut = std::min(cut, (int)a[k].start);
+      if (hb) cut = std::min(cut, (int)b[k].start);
+      p = std::max(0, cut);
+      break;
+    }
+    for (const fe::ImageSpan& sp : b)
+      if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
+  }
+  return p;
 }
 
 // A run's time split for the log: host ms from its start to the prompt's tokens and state operations
@@ -2162,6 +2223,37 @@ class Server {
     Turn resumed;
     Turn& tu = resume ? resumed : f.tu;  // the log splits a request's first run
     forget_evicted();
+    if (!resume) f.had_session = (find(h.session_id) != nullptr);
+    int max_omitted_end = 0;
+    for (size_t i = 0; i < f.rq.spans.size(); ++i) {
+      if (span_present(f.rq, i)) continue;
+      const fe::ImageSpan& sp = f.rq.spans[i];
+      const uint64_t end = (uint64_t)sp.start + sp.rows;
+      max_omitted_end = std::max(max_omitted_end, end > (uint64_t)INT_MAX ? INT_MAX : (int)end);
+    }
+    if (max_omitted_end > 0 && !resume) {
+      if (Io::cancelled(f.rq)) {
+        finish(f, fe::kCancelled);
+        return false;
+      }
+      // Probe the best restart q BEFORE unspill()/persist_slot() can drop or trim pre-existing session state.
+      Session* pre_s = find(h.session_id);
+      Session* pre_src = pre_s ? pre_s : (h.base_session_id ? find(h.base_session_id) : nullptr);
+      const bool pre_want_plp = (h.flags & fe::kFlagPromptLogprobs) != 0;
+      Plan pre_pl;
+      if (!pre_want_plp && pre_src) {
+        int pre_p = std::min(lcp(pre_src->hist, prompt), n - 1);
+        pre_p = clamp_image_prefix(pre_p, pre_src->img_spans, f.rq.spans);
+        const bool pre_live = pre_src->slot >= 0 && !m_.state_info(pre_src->h).on_disk;
+        pre_pl = choose(*pre_src, pre_live, pre_p, n);
+      }
+      if (pre_pl.q < max_omitted_end) {
+        f.pl = pre_pl;
+        f.q = pre_pl.q;
+        finish(f, fe::kNeedImages);
+        return false;
+      }
+    }
     unspill(h);
 
     // ---- the slot, where the state comes from, and from which position on it is computed
@@ -2183,27 +2275,20 @@ class Server {
     if (s < 0) s = pick_slot(keep, need);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
-    int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
-    // Wave 11E: collision-free vision prefix guard — clamp common prefix before any differing image span (start/rows/hash)
-    if (src && (!src->img_spans.empty() || !f.rq.spans.empty())) {
-      const size_t ncmp = std::max(src->img_spans.size(), f.rq.spans.size());
-      for (size_t k = 0; k < ncmp; ++k) {
-        const bool ha = k < src->img_spans.size(), hb = k < f.rq.spans.size();
-        if (ha && hb && src->img_spans[k].start == f.rq.spans[k].start &&
-            src->img_spans[k].rows == f.rq.spans[k].rows && src->img_spans[k].hash == f.rq.spans[k].hash)
-          continue;
-        int cut = p;
-        if (ha) cut = std::min(cut, (int)src->img_spans[k].start);
-        if (hb) cut = std::min(cut, (int)f.rq.spans[k].start);
-        p = std::max(0, cut);
-        break;
-      }
-      for (const fe::ImageSpan& sp : f.rq.spans)
-        if ((int)sp.start < p && p < (int)(sp.start + sp.rows)) p = (int)sp.start;
-    }
+    int p = src ? clamp_image_prefix(std::min(lcp(src->hist, prompt), n - 1), src->img_spans, f.rq.spans) : 0;
     const bool want_plp = !resume && (h.flags & fe::kFlagPromptLogprobs) != 0;
     const Plan pl = (!want_plp && src) ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
+    if (max_omitted_end > q) {  // sparse omitted rows needed past the actual restart point
+      if (resume) {
+        finish(f, fe::kError);
+        return false;
+      }
+      f.pl = pl;
+      f.q = q;
+      finish(f, fe::kNeedImages);
+      return false;
+    }
     const int lvl = reuse_exact();
     const int src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     bool all_pf = true;                    // every row of this run went through the prefill path
@@ -2337,10 +2422,7 @@ class Server {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
-      bool need_imgs = false;
-      for (const fe::ImageSpan& sp : f.rq.spans)
-        if ((int)(sp.start + sp.rows) > q) { need_imgs = true; break; }
-      if (need_imgs) images(f.rq);
+      if (!f.rq.spans.empty()) images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     bool clear_imgs = false;
@@ -2595,22 +2677,66 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow. Only spans
+  // whose rows extend past restart point q are sent (sparse submits may omit rows at/before q).
+  void images(const Request& rq, int q) {
     const double t0 = now_s();
+    std::vector<fe::ImageSpan> need_spans;
+    std::vector<std::pair<size_t, size_t>> slices;  // (row offset in rq.img, rows)
+    size_t row_off = 0, total_need_rows = 0;
+    for (size_t i = 0; i < rq.spans.size(); ++i) {
+      const bool present = span_present(rq, i);
+      const uint64_t end = (uint64_t)rq.spans[i].start + rq.spans[i].rows;
+      const bool needed = q < 0 || end > (uint64_t)q;
+      if (needed) {
+        if (!present) {  // sparse submit omitted rows needed past q: refuse safely, never read past rq.img
+          std::printf("serve: request %llu: missing image rows past restart point\n",
+                      (unsigned long long)rq.h.req_id);
+          return;
+        }
+        need_spans.push_back(rq.spans[i]);
+        slices.emplace_back(row_off, (size_t)rq.spans[i].rows);
+        total_need_rows += rq.spans[i].rows;
+      }
+      if (present) row_off += rq.spans[i].rows;
+    }
+    const size_t total_present_rows = row_off;
+    if (need_spans.empty()) return;  // nothing needed past q: skip the kCmdImages broadcast
+    if (total_present_rows > SIZE_MAX / (size_t)fe::kImageDim ||
+        rq.img.size() < total_present_rows * (size_t)fe::kImageDim) {
+      std::printf("serve: request %llu: image rows missing from payload\n", (unsigned long long)rq.h.req_id);
+      return;
+    }
+    bool contiguous = true;
+    for (size_t k = 1; contiguous && k < slices.size(); ++k)
+      if (slices[k].first != slices[k - 1].first + slices[k - 1].second) contiguous = false;
+    std::vector<uint16_t> sub_img;
+    const uint16_t* data = nullptr;
+    if (contiguous) {  // zero-copy suffix slice directly from rq.img (any starting row offset)
+      data = rq.img.data() + slices[0].first * fe::kImageDim;
+    } else {
+      sub_img.resize(total_need_rows * fe::kImageDim);
+      size_t dst = 0;
+      for (const auto& sl : slices) {
+        const size_t elems = sl.second * fe::kImageDim;
+        std::memcpy(sub_img.data() + dst, rq.img.data() + sl.first * fe::kImageDim, elems * 2);
+        dst += elems;
+      }
+      data = sub_img.data();
+    }
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)need_spans.size();
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    std::vector<int32_t> lh(2 * need_spans.size());
+    for (size_t i = 0; i < need_spans.size(); ++i)
+      lh[i] = (int32_t)need_spans[i].start, lh[need_spans.size() + i] = (int32_t)(need_spans[i].start + need_spans[i].rows);
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    // Zero-copy image broadcast (avoids cloning up to 400 MiB of vision embeddings on rank 0).
-    bcast_payload_send(ring_, rq.img.data(), rq.img.size() * 2);
-    m_.set_images(c.n, lh.data(), lh.data() + c.n, rq.img.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rq.img.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    // Zero-copy image broadcast when the selected slices are mutually contiguous.
+    bcast_payload_send(ring_, data, total_need_rows * fe::kImageDim * 2);
+    m_.set_images(c.n, lh.data(), lh.data() + c.n, data);
+    std::printf("serve: req %llu images: %d/%zu spans, %zu rows, sent to every rank in %.1f ms\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), total_need_rows, 1e3 * (now_s() - t0));
   }
 
   bool ended(Flight& f, uint32_t why) {
@@ -3147,7 +3273,16 @@ class Server {
     forget_evicted();
     release_token_mask(h.req_id);
     if (Session* Sc = find(h.session_id); Sc && Sc->slot >= 0) clear_jump_forward(Sc->slot);
-    Session* S = (h.flags & fe::kFlagKeep) && !(h.flags & fe::kFlagPromptLogprobs) && !released ? find(h.session_id) : nullptr;
+    Session* S = nullptr;
+    if (why == fe::kNeedImages) {
+      // Sparse submit omitted rows past q: leave any pre-existing session untouched (no thin/release),
+      // but release a session this request itself created (had_session false).
+      S = (f.had_session && !released) ? find(h.session_id) : nullptr;
+    } else if (why == fe::kError) {
+      S = nullptr;  // sparse image state lost during resume: release only this flight's broken session
+    } else {
+      S = (h.flags & fe::kFlagKeep) && !(h.flags & fe::kFlagPromptLogprobs) && !released ? find(h.session_id) : nullptr;
+    }
     uint32_t prefilled_kept = 0;
     const int min_keep = cancel_keep_min_tok();
     const bool stopping_cancel = (why == fe::kCancelled && Io::stopping(f.rq));
@@ -3164,9 +3299,13 @@ class Server {
         S = nullptr;  // in-place session with no reusable prefix: release so dsfront stays in sync
       }
     }
-    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, "", prefilled_kept);
+    const char* finish_err = why == fe::kNeedImages ? "omitted image rows needed past restart point"
+                             : why == fe::kError     ? "sparse vision session state lost during resume"
+                                                     : "";
+    if (f.t_done <= 0)
+      done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, finish_err, prefilled_kept);
     Io::forget(f.rq);
-    if (S) thin(*S);
+    if (S && why != fe::kNeedImages) thin(*S);
     const model::Model::StateInfo si = S ? m_.state_info(S->h) : model::Model::StateInfo{};
     const DecodeEnd* de = &f.de;
     if (de->vsteps) {
@@ -3208,7 +3347,12 @@ class Server {
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 pf_s > 0.0 ? pf_tok / pf_s : 0.0, f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                why == fe::kStop       ? "stop"
+                : why == fe::kLength   ? "length"
+                : why == fe::kCancelled ? "cancelled"
+                : why == fe::kNeedImages ? "need-images"
+                : why == fe::kError    ? "error"
+                                       : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
