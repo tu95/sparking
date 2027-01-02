@@ -24,8 +24,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from serve_test import Engine, compare, load_npy_i32, same, show  # noqa: E402
 
 
-def keep_snap(s, E, every=1024):
+def _snap_anchors_on():
+    """serve.cpp's snap_anchors_on (DSGB10_SNAP_ANCHORS default 1; 0 disables)."""
+    e = os.environ.get('DSGB10_SNAP_ANCHORS')
+    if not e:
+        return True
+    try:
+        return int(e) != 0
+    except ValueError:
+        return False
+
+
+def keep_snap(s, E, every=1024, anchors=None):
     """serve.cpp's keep_snap."""
+    if anchors is None:
+        anchors = _snap_anchors_on()
+    if anchors and every > 0 and (s == 8 * every or s == 16 * every or s == 32 * every):
+        return True
     d, dense = E - s, 8 * every
     if d < dense:
         return True

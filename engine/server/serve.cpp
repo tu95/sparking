@@ -771,13 +771,26 @@ constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid
 // the end re-prefills at most d / 3 positions from the snapshot below it (at most a third of what the
 // client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
 // the multiples coarsen, so a snapshot dropped once is never wanted again.
-bool keep_snap(int s, int E, int every) {
+static bool snap_anchors_on() {
+  static const bool on = [] {
+    const char* e = std::getenv("DSGB10_SNAP_ANCHORS");
+    return !e || !*e || std::atoi(e) != 0;
+  }();
+  return on;
+}
+
+static bool keep_snap_impl(int s, int E, int every, bool anchors) {
+  if (anchors && every > 0 &&
+      (int64_t(s) == 8ll * every || int64_t(s) == 16ll * every || int64_t(s) == 32ll * every))
+    return true;
   const int64_t d = (int64_t)E - s, dense = 8ll * every;
   if (d < dense) return true;
   int64_t g = 2ll * every;
   for (int64_t lim = 2 * dense; d >= lim; lim *= 2) g *= 2;
   return s % g == 0;
 }
+
+bool keep_snap(int s, int E, int every) { return keep_snap_impl(s, E, every, snap_anchors_on()); }
 
 enum { kCold, kLive, kEnd, kSnap };
 const char* const kHow[] = {"cold", "live", "end", "snapshot"};
@@ -2091,9 +2104,98 @@ class Server {
     return true;
   }
 
-  // A request checked, then its flight's first run.
-  void start(Request&& rq) {
-    Flight f;
+  // Tier 2B: admit up to 2 ready warm requests whose cumulative new tokens fit max_tok, for ANY
+  // context length (up to max_ctx - 1) strictly from in-RAM sessions (no disk unspill, no image spans).
+  bool try_admit_short_warm(int max_tok, uint64_t pin_sid) {
+    forget_evicted();
+    if (max_tok <= 0) return false;
+    static constexpr int kMaxAdmit = 2;
+    const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
+    const size_t scan_lim = std::min<size_t>(ready_.size(), (size_t)cap_n * 2);
+    int admitted_tok = 0, admitted = 0;
+    std::deque<Request> skipped;
+    std::set<uint64_t> blocked_sid;
+    const bool bw = big_waiting();  // snapshot across pops (protects big slots even after a big request moves to skipped)
+    bool extra_bw = false;
+    size_t scanned = 0;
+    while (!ready_.empty() && admitted < kMaxAdmit && scanned < scan_lim) {
+      forget_evicted();
+      Request rq = std::move(ready_.front());
+      ready_.pop_front();
+      ++scanned;
+      const fe::SubmitHeader& h = rq.h;
+      const int n = (int)rq.prompt.size();
+      const int need = need_clamped(rq);
+      bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
+                rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() &&
+                !(h.flags & (fe::kFlagLoop | fe::kFlagPromptLogprobs)) && !Io::cancelled(rq) &&
+                (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
+                !(pin_sid != 0 && (h.session_id == pin_sid || h.base_session_id == pin_sid)) &&
+                !blocked_sid.count(h.session_id) &&
+                !(h.base_session_id && blocked_sid.count(h.base_session_id)) &&
+                !flying_.count(h.session_id) &&
+                !(h.base_session_id && flying_.count(h.base_session_id));
+      Session* ex = ok ? find(h.session_id) : nullptr;
+      Session* src = ok ? (ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr)) : nullptr;
+      if (ok && (!src || !src->img_spans.empty() || m_.state_info(src->h).on_disk)) ok = false;
+      if (ok && src != ex && src->slot >= 0) ok = false;  // never evict a live base slot mid-prefill
+      Plan pl{};
+      if (ok) {
+        const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
+        const bool src_live = src->slot >= 0 && fits(src->slot, need);
+        const bool own_slot = ex && ex->slot >= 0 && fits(ex->slot, need);
+        auto pick_idle_slot = [&](int nneed) -> int {
+          const int ns = (int)slot_.size();
+          const bool protect_big = !needs_big_slot(nneed) && (bw || extra_bw);
+          for (int sz = 0; sz < 2; ++sz) {
+            if (sz == 1 && protect_big) break;
+            for (int s = 0; s < ns; ++s)
+              if (!slot_[s] && fits(s, nneed) && (sz == 1 || !is_big_slot(s))) return s;
+          }
+          for (int sz = 0; sz < 2; ++sz) {
+            if (sz == 1 && protect_big) break;
+            int best = -1;
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < ns; ++s) {
+              if (!fits(s, nneed) || flying_.count(slot_[s]) || (pin_sid != 0 && slot_[s] == pin_sid)) continue;
+              if (sz == 0 && is_big_slot(s)) continue;
+              const auto it = sess_.find(slot_[s]);
+              const uint64_t u = it == sess_.end() ? 0 : it->second.used;
+              if (u < oldest) best = s, oldest = u;
+            }
+            if (best >= 0) return best;
+          }
+          return -1;
+        };
+        if (!own_slot && pick_idle_slot(need) < 0) ok = false;
+        if (ok) {
+          pl = choose(*src, src_live, p, n);
+          if (pl.q <= 0 || n - pl.q <= 0 || admitted_tok + (n - pl.q) > max_tok) ok = false;
+        }
+      }
+      if (!ok) {
+        if (needs_big_slot(need)) extra_bw = true;
+        blocked_sid.insert(h.session_id);
+        skipped.push_back(std::move(rq));
+        continue;
+      }
+      const int new_len = n - pl.q;
+      Flight f;
+      if (!prepare_flight(std::move(rq), f)) continue;
+      flying_.insert(f.rq.h.session_id);
+      if (go(f, false, {pin_sid}, bw || extra_bw, /*allow_yield=*/false)) {
+        f.t_paused = now_s();
+        rot_.push_front(std::move(f));
+      }
+      admitted_tok += new_len;
+      ++admitted;
+    }
+    for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
+    return admitted > 0;
+  }
+
+  // A request checked and its sampling fixed, then its flight's first run.
+  bool prepare_flight(Request&& rq, Flight& f) {
     f.rq = std::move(rq);
     const fe::SubmitHeader& h = f.rq.h;
     f.t_start = now_s();
@@ -2116,7 +2218,8 @@ class Server {
     }
     if (!err.empty() || Io::cancelled(f.rq)) {
       done(f.rq, err.empty() ? fe::kCancelled : fe::kError, 0, 0, f.t_start, 0, err);
-      return Io::forget(f.rq);
+      Io::forget(f.rq);
+      return false;
     }
     f.sp.temperature = h.temperature;
     f.sp.top_p = h.top_p;
@@ -2133,7 +2236,13 @@ class Server {
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
     }
     f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
-    flying_.insert(h.session_id);
+    return true;
+  }
+
+  void start(Request&& rq) {
+    Flight f;
+    if (!prepare_flight(std::move(rq), f)) return;
+    flying_.insert(f.rq.h.session_id);
     if (go(f, false)) {  // it decodes in the next run, first
       f.t_paused = now_s();
       rot_.push_front(std::move(f));
@@ -2146,7 +2255,8 @@ class Server {
   // not take). Either way it sends a token, the flight's next to feed, and leaves its session live in the
   // slot; false when that token (or a cancel) ended the request. The sampler's noise is a function of the
   // seed and the position, so a request run in pieces samples what a single run would.
-  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}) {
+  bool go(Flight& f, bool resume, const std::set<uint64_t>& keep = {}, bool extra_bw = false,
+          bool allow_yield = true) {
     const fe::SubmitHeader& h = f.rq.h;
     const double t0 = now_s();
     std::vector<int32_t> cont;
@@ -2180,7 +2290,7 @@ class Server {
       if (!flying_.count(src_id) && fits(src->slot, need)) s = src->slot;
       else persist_slot(src->slot, false);
     }
-    if (s < 0) s = pick_slot(keep, need);
+    if (s < 0) s = pick_slot(keep, need, extra_bw);
     if (s < 0) die("serve: no slot for request %llu", (unsigned long long)h.req_id);  // admit() saw one
     const bool src_live = src && src->slot == s;
     int p = src ? std::min(lcp(src->hist, prompt), n - 1) : 0;
@@ -2343,14 +2453,19 @@ class Server {
       if (need_imgs) images(f.rq);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
+    int img_end = 0;
     bool clear_imgs = false;
     for (const fe::ImageSpan& sp : f.rq.spans)
-      if ((int)(sp.start + sp.rows) > q) { clear_imgs = true; break; }
+      if ((int)(sp.start + sp.rows) > q) {
+        clear_imgs = true;
+        img_end = std::max(img_end, (int)(sp.start + sp.rows));
+      }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
     bool cancelled = false;
+    bool ops_gpu_captured = false;
     // Wave 4D: For a CED prefill whose latest snap_every multiple is >256 tokens behind n, schedule one
     // encoder-only tail snapshot near (n - 192) & ~1 on whichever chunk contains it. Slashes shared-system-prompt
     // agentic re-prefill (e.g. 753 -> 185 tokens) and recovers prefix reuse on repeated even-length prompts,
@@ -2375,8 +2490,9 @@ class Server {
         break;
       }
       read_live_pd_yield(pf_yield_chunk, pf_yield_steps, pf_admit_max_tok);
-      const bool want_yield = !resume && !clear_imgs && !want_plp && (pf_yield_chunk > 0 && !rot_.empty());
-      const bool want_admit_cfg = !resume && !clear_imgs && !want_plp && pf_admit_max_tok > 0;
+      const bool yield_ok = allow_yield && !resume && !want_plp && !clear_imgs;
+      const bool want_yield = yield_ok && (pf_yield_chunk > 0 && !rot_.empty());
+      const bool want_admit_cfg = yield_ok && pf_admit_max_tok > 0;
       const int eff_chunk = (want_yield || want_admit_cfg) && pf_yield_chunk > 0 ? pf_yield_chunk : o_.prefill_rows;
       const int chunk_cap = std::min(o_.prefill_rows, std::max(std::max(256, o_.small_rows + 1), eff_chunk));
       const int R = std::min(chunk_cap, n - pos);
@@ -2419,7 +2535,10 @@ class Server {
                   (want_plp ? kPfPromptLp : 0);
         c.total_prompt = want_plp ? n : 0;
         const int rest = n - pos - R;
-        c.next = (!last && want_yield) ? 0 : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
+        const bool can_yield_after = allow_yield && !resume && !want_plp && (!clear_imgs || pos + R >= img_end);
+        c.next = (!last && can_yield_after && pf_yield_chunk > 0 && (!rot_.empty() || pf_admit_max_tok > 0))
+                     ? 0
+                     : (rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(chunk_cap, rest) : 0);
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -2441,8 +2560,20 @@ class Server {
         S->w = std::max(S->w, pos + R);
       }
       wd_.started = 0;
+      if (!last && !ops_gpu_captured) {  // !last already drained; capture before mid-prefill admit/yield can overwrite marks
+        tu.ops_gpu_ms = m_.mark_ms(0, 1);
+        ops_gpu_captured = true;
+      }
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
+      if (clear_imgs && pos >= img_end) {
+        Cmd ic{};
+        ic.op = kCmdImages;
+        ic.n = 0;
+        issue(ic);
+        m_.set_images(0, nullptr, nullptr, nullptr);
+        clear_imgs = false;
+      }
       if (!last) {
         const double end_s = now_s();
         const double ep_s = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -2451,7 +2582,7 @@ class Server {
         pf_sample_start = end_s;
         pf_sample_open = true;
       }
-      if (!last && !resume && !want_plp && !clear_imgs && !cancelled) {
+      if (!last && allow_yield && !resume && !want_plp && !clear_imgs && !cancelled) {
         if (Io::cancelled(f.rq)) {
           cancelled = true;
           break;
@@ -2466,8 +2597,16 @@ class Server {
           }
           drain_admissible_wait(std::min<int>((int)slot_.size(), model::ops::kMaxSess));
           const int eff_admit = std::min(pf_admit_max_tok, std::min(batch_prefill_opts().max_len, m_.prefill_cap()));
+          bool admitted = false;
           if (eff_admit > 0 && !ready_.empty()) {
-            try_batch_start(eff_admit, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/eff_admit);
+            if (try_batch_start(eff_admit, /*min_n=*/1, /*pin_sid=*/h.session_id, /*max_total_tok=*/eff_admit))
+              admitted = true;
+            else if (try_admit_short_warm(eff_admit, /*pin_sid=*/h.session_id))
+              admitted = true;
+          }
+          if (admitted) {
+            S = find(h.session_id);
+            if (!S || S->slot != s) die("serve: pinned prefill session lost after mid-prefill admit");
           }
         }
         // Tier 2A: deterministic speculative decode burst (full DSpark/CopySam drafting, c.ahead=1)
@@ -2568,7 +2707,7 @@ class Server {
     f.out.push_back(tok0);
     f.emitted_cnt->store((uint32_t)f.out.size(), std::memory_order_relaxed);
     drain();
-    tu.ops_gpu_ms = m_.mark_ms(0, 1);
+    if (!ops_gpu_captured) tu.ops_gpu_ms = m_.mark_ms(0, 1);
     if (tu.pending) tu.add_split(m_);  // the last chunk's
     tu.tail_ms = 1e3 * (now_s() - t_first);
     // the window snapshot at the prompt's end (a first run's): a later request that keeps the prompt but
@@ -2647,9 +2786,9 @@ class Server {
   // first, its state goes to the store); else, with time-slicing, the slot of the paused request whose turn
   // comes last (small slots first, and never evicting an in-flight scarce big session to NVMe). Never the
   // slot of a session in `keep`. -1: none.
-  int pick_slot(const std::set<uint64_t>& keep, int need = 0) const {
+  int pick_slot(const std::set<uint64_t>& keep, int need = 0, bool extra_bw = false) const {
     const int ns = (int)slot_.size();
-    const bool protect_big = !needs_big_slot(need) && big_waiting();
+    const bool protect_big = !needs_big_slot(need) && (extra_bw || big_waiting());
     for (int sz = 0; sz < 2; ++sz) {
       if (sz == 1 && protect_big) break;
       for (int s = 0; s < ns; ++s)
