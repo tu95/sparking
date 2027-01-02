@@ -103,6 +103,9 @@ pub struct App {
     last_engine_epoch: AtomicU64,
     /// Minimum prefilled prompt tokens for a cancelled request to keep its prefix snapshot.
     cancel_keep_min_tok: AtomicUsize,
+    /// Milliseconds between empty-delta OpenAI SSE data chunks while waiting for the next engine
+    /// event; 0 disables them.
+    sse_data_keepalive_ms: AtomicU64,
 }
 
 /// C++ `std::max(0, std::atoi(getenv("DSGB10_CANCEL_KEEP_MIN_TOK")))` parity:
@@ -127,6 +130,36 @@ pub(crate) fn parse_cancel_keep_min_tok(raw: Option<&str>) -> usize {
         v = -v;
     }
     v.max(0) as usize
+}
+
+/// Seconds between empty-delta OpenAI SSE data chunks while waiting for the next engine event, so
+/// proxies that strip SSE `: keep-alive` comments never time out the body. Unset defaults to
+/// `DEFAULT_SSE_DATA_KEEPALIVE_S`; a leading signed decimal integer <= 0, non-numeric input, or
+/// trailing non-whitespace characters (e.g. `15ms`, `1.5`) disables it; positive values are clamped
+/// to 1..=3600 s.
+pub(crate) const DEFAULT_SSE_DATA_KEEPALIVE_S: u64 = 15;
+
+pub(crate) fn parse_sse_data_keepalive_ms(raw: Option<&str>) -> u64 {
+    let Some(s) = raw else { return DEFAULT_SSE_DATA_KEEPALIVE_S * 1000 };
+    let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, digits) = match s.as_bytes().first() {
+        Some(b'+') => (false, &s[1..]),
+        Some(b'-') => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let mut v: u64 = 0;
+    let mut any = false;
+    for b in digits.bytes() {
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        any = true;
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    if !any || neg || v == 0 {
+        return 0;
+    }
+    v.min(3600) * 1000
 }
 
 /// Read an API key file safely: refuses symlinks, non-regular files, TOCTOU inode swaps, and files > 4 KiB.
@@ -186,6 +219,9 @@ impl App {
             cancel_keep_min_tok: AtomicUsize::new(parse_cancel_keep_min_tok(
                 std::env::var("DSGB10_CANCEL_KEEP_MIN_TOK").ok().as_deref(),
             )),
+            sse_data_keepalive_ms: AtomicU64::new(parse_sse_data_keepalive_ms(
+                std::env::var("DSGB10_SSE_DATA_KEEPALIVE_S").ok().as_deref(),
+            )),
         })
     }
 
@@ -196,6 +232,21 @@ impl App {
     #[cfg(test)]
     pub(crate) fn set_cancel_keep_min_tok(&self, n: usize) {
         self.cancel_keep_min_tok.store(n, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sse_data_keepalive(&self) -> Option<Duration> {
+        let ms = self.sse_data_keepalive_ms.load(Ordering::Relaxed);
+        if ms == 0 { None } else { Some(Duration::from_millis(ms)) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sse_data_keepalive(&self, dur: Option<Duration>) {
+        let ms = match dur {
+            None => 0,
+            Some(d) if d.is_zero() => 0,
+            Some(d) => u64::try_from(d.as_millis()).unwrap_or(3_600_000).clamp(1, 3_600_000),
+        };
+        self.sse_data_keepalive_ms.store(ms, Ordering::Relaxed);
     }
 
     /// After an engine restart (a new HELLO handshake epoch), rank 0's image sessions are gone:
@@ -1923,7 +1974,9 @@ pub(crate) fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 
 /// A streamed answer. Without a pass it waits at the gate first: the stream starts at once with a
 /// comment saying why, and a refusal (the hold limit, a shutdown) is its error event. Any stream gets
-/// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
+/// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill), and
+/// empty-delta OpenAI SSE data chunks every `DSGB10_SSE_DATA_KEEPALIVE_S` while waiting for the
+/// next engine event so proxies that strip comments never time out the body.
 fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
     tokio::spawn(async move {
@@ -1968,8 +2021,34 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             return;
         }
         let mut out = Vec::new();
+        let keepalive = app.sse_data_keepalive();
+        let sleep = tokio::time::sleep(keepalive.unwrap_or(Duration::from_secs(3600)));
+        tokio::pin!(sleep);
         loop {
-            let end = gen.next(&mut out).await;
+            let end = if let Some(iv) = keepalive {
+                // Pin next so a keepalive tick never drops/cancels the in-flight engine read.
+                let next_fut = gen.next(&mut out);
+                tokio::pin!(next_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => return, // client gone; dropping gen cancels the request
+                        res = &mut next_fut => break res,
+                        _ = &mut sleep => {
+                            if send(chunk(json!({}), None)).await.is_err() {
+                                return;
+                            }
+                            sleep.as_mut().reset(tokio::time::Instant::now() + iv);
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return, // client gone; dropping gen cancels the request
+                    res = gen.next(&mut out) => res,
+                }
+            };
             for d in out.drain(..) {
                 let delta = match d {
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
@@ -1980,6 +2059,9 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 };
                 if send(chunk(delta, None)).await.is_err() {
                     return; // client gone; dropping gen cancels the request
+                }
+                if let Some(iv) = keepalive {
+                    sleep.as_mut().reset(tokio::time::Instant::now() + iv);
                 }
             }
             match end {
@@ -2842,5 +2924,523 @@ pub(crate) mod tests {
             sent_frames(&mut frames).contains(&crate::protocol::Frame::Release { session_id: sid }),
             "planned placeholder released on engine"
         );
+    }
+
+    #[test]
+    fn parse_sse_data_keepalive_ms_cases() {
+        assert_eq!(parse_sse_data_keepalive_ms(None), 15_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("0")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("-5")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("-0")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("abc")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some(" 10 ")), 10_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("+7")), 7_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("99999")), 3_600_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("999999999999999999999999")), 3_600_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("-999999999999999999999999")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("15abc")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("15ms")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("15s")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("1.5")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("0.5")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("   ")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("+")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("-")), 0);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("1")), 1000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("3600")), 3_600_000);
+        assert_eq!(parse_sse_data_keepalive_ms(Some("3601")), 3_600_000);
+    }
+
+    fn test_sock_path() -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "dsfront-test-{}-{}.sock",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[derive(Clone)]
+    enum ScriptReply {
+        DelayedTokens { ids: Vec<u32>, delay: Duration },
+        DelayedBatches { batches: Vec<Vec<u32>>, delay: Duration },
+        Wait,
+    }
+
+    #[derive(Default)]
+    struct ScriptLog {
+        submits: Vec<crate::protocol::Submit>,
+        cancels: Vec<u64>,
+        releases: Vec<u64>,
+    }
+
+    async fn send_engine_frame(
+        wr: &Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
+        f: crate::protocol::Frame,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        wr.lock().await.write_all(&f.encode()).await.unwrap();
+    }
+
+    async fn spawn_script_engine(
+        replies: Vec<ScriptReply>,
+    ) -> (std::path::PathBuf, Arc<Mutex<ScriptLog>>, tokio::task::JoinHandle<()>) {
+        use crate::protocol::{Done, DoneReason, Frame, HelloEngine, Tokens, VERSION};
+        let sock = test_sock_path();
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let log = Arc::new(Mutex::new(ScriptLog::default()));
+        let log2 = log.clone();
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut rd, wr) = stream.into_split();
+            let wr = Arc::new(tokio::sync::Mutex::new(wr));
+            let (ty, p) = crate::protocol::read_frame(&mut rd).await.unwrap().expect("HELLO frame");
+            assert!(matches!(Frame::decode(ty, &p, |_| 0).unwrap(), Frame::Hello { .. }));
+            send_engine_frame(
+                &wr,
+                Frame::HelloEngine(HelloEngine {
+                    version: VERSION,
+                    max_context: 8192,
+                    vocab_size: 300,
+                    eos_id: 1,
+                    max_sessions: 64,
+                    name: "test".into(),
+                }),
+            )
+            .await;
+            loop {
+                let (ty, p) = match crate::protocol::read_frame(&mut rd).await {
+                    Ok(Some(f)) => f,
+                    _ => break,
+                };
+                match Frame::decode(ty, &p, |_| 0) {
+                    Ok(Frame::Submit(s)) => {
+                        log2.lock().unwrap().submits.push(s.clone());
+                        let reply = replies.lock().unwrap().pop_front().unwrap_or(ScriptReply::Wait);
+                        let wr = wr.clone();
+                        tokio::spawn(async move {
+                            let done = |ids: usize| {
+                                Frame::Done(Done {
+                                    req_id: s.req_id,
+                                    reason: DoneReason::Stop,
+                                    prompt_tokens: s.prompt.len() as u32,
+                                    cached_tokens: 0,
+                                    completion_tokens: ids as u32,
+                                    queue_us: 0,
+                                    prefill_us: 0,
+                                    decode_us: 0,
+                                    prefilled_tokens: 0,
+                                    error: String::new(),
+                                })
+                            };
+                            match reply {
+                                ScriptReply::Wait => {}
+                                ScriptReply::DelayedTokens { ids, delay } => {
+                                    tokio::time::sleep(delay).await;
+                                    let n = ids.len();
+                                    send_engine_frame(
+                                        &wr,
+                                        Frame::Tokens(Tokens { req_id: s.req_id, ids, logprobs: None, top: None }),
+                                    )
+                                    .await;
+                                    send_engine_frame(&wr, done(n)).await;
+                                }
+                                ScriptReply::DelayedBatches { batches, delay } => {
+                                    let mut first = true;
+                                    let mut total = 0usize;
+                                    for b in batches {
+                                        if !first {
+                                            tokio::time::sleep(delay).await;
+                                        }
+                                        first = false;
+                                        total += b.len();
+                                        send_engine_frame(
+                                            &wr,
+                                            Frame::Tokens(Tokens { req_id: s.req_id, ids: b, logprobs: None, top: None }),
+                                        )
+                                        .await;
+                                    }
+                                    send_engine_frame(&wr, done(total)).await;
+                                }
+                            }
+                        });
+                    }
+                    Ok(Frame::Cancel { req_id }) => log2.lock().unwrap().cancels.push(req_id),
+                    Ok(Frame::Release { session_id }) => log2.lock().unwrap().releases.push(session_id),
+                    Ok(_) => {}
+                    Err(e) => panic!("bad frame from frontend: {e}"),
+                }
+            }
+        });
+        (sock, log, handle)
+    }
+
+    async fn serve_app(app: Arc<App>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let handle = tokio::spawn(async move { axum::serve(l, router(app)).await.unwrap() });
+        (addr, handle)
+    }
+
+    fn decode_chunked(mut b: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let Some(pos) = b.windows(2).position(|w| w == b"\r\n") else { break };
+            let line = std::str::from_utf8(&b[..pos]).unwrap();
+            let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+            b = &b[pos + 2..];
+            if size == 0 || b.len() < size {
+                break;
+            }
+            out.extend_from_slice(&b[..size]);
+            b = &b[size..];
+            if b.starts_with(b"\r\n") {
+                b = &b[2..];
+            }
+        }
+        out
+    }
+
+    async fn post_sse(addr: std::net::SocketAddr, body: &str) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let raw = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(body.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await.unwrap();
+            raw
+        })
+        .await
+        .expect("post_sse timed out");
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("http response headers");
+        let headers = String::from_utf8_lossy(&raw[..sep]).to_ascii_lowercase();
+        let status: u16 = headers.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let chunked = headers.contains("transfer-encoding:") && headers.contains("chunked");
+        let body = &raw[sep + 4..];
+        let decoded = if chunked { decode_chunked(body) } else { body.to_vec() };
+        (status, headers, String::from_utf8_lossy(&decoded).into_owned())
+    }
+
+    fn sse_data_lines(body: &str) -> Vec<String> {
+        body.lines().filter_map(|l| l.strip_prefix("data: ")).map(str::to_string).collect()
+    }
+
+    struct SseReader {
+        rd: tokio::io::BufReader<tokio::net::TcpStream>,
+        buf: String,
+        chunk_left: usize,
+        chunked: bool,
+        done: bool,
+    }
+
+    impl SseReader {
+        async fn open(addr: std::net::SocketAddr, body: &str) -> SseReader {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(body.as_bytes()).await.unwrap();
+            let mut rd = tokio::io::BufReader::new(s);
+            let mut line = String::new();
+            rd.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+            let mut chunked = false;
+            loop {
+                line.clear();
+                rd.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                    chunked = true;
+                }
+            }
+            SseReader { rd, buf: String::new(), chunk_left: 0, chunked, done: false }
+        }
+
+        async fn fill(&mut self) {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+            if self.done {
+                return;
+            }
+            if self.chunked {
+                if self.chunk_left == 0 {
+                    let mut line = String::new();
+                    if self.rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        self.done = true;
+                        return;
+                    }
+                    let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+                    if size == 0 {
+                        self.done = true;
+                        return;
+                    }
+                    self.chunk_left = size;
+                }
+                let mut chunk = vec![0u8; self.chunk_left];
+                self.rd.read_exact(&mut chunk).await.unwrap();
+                self.buf.push_str(&String::from_utf8_lossy(&chunk));
+                let mut crlf = [0u8; 2];
+                self.rd.read_exact(&mut crlf).await.unwrap();
+                self.chunk_left = 0;
+            } else {
+                let mut chunk = [0u8; 4096];
+                let n = self.rd.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    self.done = true;
+                    return;
+                }
+                self.buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        }
+
+        async fn next_data(&mut self) -> Option<String> {
+            loop {
+                if let Some(pos) = self.buf.find("data: ") {
+                    if let Some(rel_end) = self.buf[pos..].find('\n') {
+                        let end = pos + rel_end;
+                        let d = self.buf[pos + 6..end].trim_end_matches('\r').to_string();
+                        self.buf.drain(..end + 1);
+                        return Some(d);
+                    }
+                }
+                if self.done {
+                    return None;
+                }
+                self.fill().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_emits_empty_delta_keepalive_during_delayed_prefill() {
+        let tok = Arc::new(toy_tokenizer());
+        let ids = tok.encode("hello");
+        let (sock, log, eng_handle) = spawn_script_engine(vec![ScriptReply::DelayedTokens {
+            ids: ids.clone(),
+            delay: Duration::from_millis(150),
+        }])
+        .await;
+        let engine = EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_sse_data_keepalive(Some(Duration::from_millis(30)));
+        let (addr, srv) = serve_app(app).await;
+        let req = json!({"messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 16}).to_string();
+        let (st, headers, body) = post_sse(addr, &req).await;
+        assert_eq!(st, 200, "{body}");
+        assert!(headers.contains("x-reasoning-included: 1"), "missing x-reasoning-included: 1 header: {headers}");
+        let data = sse_data_lines(&body);
+        assert_eq!(data.last().map(String::as_str), Some("[DONE]"), "{body}");
+        let chunks: Vec<Value> = data[..data.len() - 1]
+            .iter()
+            .map(|d| serde_json::from_str(d).unwrap_or_else(|e| panic!("bad SSE json {d}: {e}")))
+            .collect();
+        assert!(!chunks.is_empty(), "{body}");
+        assert_eq!(chunks[0]["object"], "chat.completion.chunk", "{body}");
+        assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant", "{body}");
+        let first_id = chunks[0]["id"].clone();
+        let mut keepalives_before_token = 0;
+        let mut content = String::new();
+        let mut finish = None;
+        let mut saw_token = false;
+        let mut finished = false;
+        for c in &chunks {
+            let ch = &c["choices"][0];
+            assert_eq!(ch["index"], 0, "{c}");
+            assert!(ch["logprobs"].is_null(), "{c}");
+            if ch["delta"] == json!({}) && ch["finish_reason"].is_null() {
+                assert_eq!(c["object"], "chat.completion.chunk", "{c}");
+                assert_eq!(c["id"], first_id, "{c}");
+                assert_eq!(c["model"], "m", "{c}");
+                assert!(!finished, "no keepalive after finish_reason: {body}");
+                if !saw_token {
+                    keepalives_before_token += 1;
+                }
+                continue;
+            }
+            if let Some(s) = ch["delta"]["content"].as_str() {
+                if !s.is_empty() {
+                    saw_token = true;
+                    content.push_str(s);
+                }
+            }
+            if let Some(f) = ch["finish_reason"].as_str() {
+                finish = Some(f.to_string());
+                finished = true;
+            }
+        }
+        assert!(keepalives_before_token >= 2, "expected >= 2 empty-delta keepalive chunks before first token: {body}");
+        assert_eq!(content, tok.decode(&ids), "{body}");
+        assert_eq!(finish.as_deref(), Some("stop"), "{body}");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "stop", "{body}");
+        assert_eq!(log.lock().unwrap().submits.len(), 1, "one engine submit");
+        assert!(log.lock().unwrap().cancels.is_empty(), "no spurious cancel");
+        srv.abort();
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_data_keepalive_disabled_emits_no_empty_delta_chunks() {
+        let tok = Arc::new(toy_tokenizer());
+        let ids = tok.encode("hello");
+        let (sock, log, eng_handle) = spawn_script_engine(vec![ScriptReply::DelayedTokens {
+            ids: ids.clone(),
+            delay: Duration::from_millis(120),
+        }])
+        .await;
+        let engine = EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_sse_data_keepalive(None);
+        let (addr, srv) = serve_app(app).await;
+        let req = json!({"messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 16}).to_string();
+        let (st, _headers, body) = post_sse(addr, &req).await;
+        assert_eq!(st, 200, "{body}");
+        let data = sse_data_lines(&body);
+        assert_eq!(data.last().map(String::as_str), Some("[DONE]"), "{body}");
+        let mut content = String::new();
+        let mut finish = None;
+        for d in &data[..data.len() - 1] {
+            let v: Value = serde_json::from_str(d).unwrap_or_else(|e| panic!("bad SSE json {d}: {e}"));
+            let ch = &v["choices"][0];
+            assert!(
+                !(ch["delta"] == json!({}) && ch["finish_reason"].is_null()),
+                "keepalive must be disabled when 0: {body}"
+            );
+            if let Some(s) = ch["delta"]["content"].as_str() {
+                content.push_str(s);
+            }
+            if let Some(f) = ch["finish_reason"].as_str() {
+                finish = Some(f.to_string());
+            }
+        }
+        assert_eq!(content, tok.decode(&ids), "{body}");
+        assert_eq!(finish.as_deref(), Some("stop"), "{body}");
+        assert_eq!(log.lock().unwrap().submits.len(), 1, "one engine submit");
+        srv.abort();
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_emits_keepalive_during_mid_stream_holdback() {
+        let tok = Arc::new(toy_tokenizer());
+        let batches = vec![tok.encode("ST"), tok.encode("AY")];
+        let (sock, log, eng_handle) = spawn_script_engine(vec![ScriptReply::DelayedBatches {
+            batches,
+            delay: Duration::from_millis(100),
+        }])
+        .await;
+        let engine = EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_sse_data_keepalive(Some(Duration::from_millis(30)));
+        let (addr, srv) = serve_app(app).await;
+        let req = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true, "max_tokens": 16, "stop": ["STOP"]
+        })
+        .to_string();
+        let (st, _headers, body) = post_sse(addr, &req).await;
+        assert_eq!(st, 200, "{body}");
+        let data = sse_data_lines(&body);
+        assert_eq!(data.last().map(String::as_str), Some("[DONE]"), "{body}");
+        let chunks: Vec<Value> = data[..data.len() - 1]
+            .iter()
+            .map(|d| serde_json::from_str(d).unwrap_or_else(|e| panic!("bad SSE json {d}: {e}")))
+            .collect();
+        let mut keepalives = 0;
+        let mut content = String::new();
+        let mut finished = false;
+        for c in &chunks {
+            let ch = &c["choices"][0];
+            if ch["delta"] == json!({}) && ch["finish_reason"].is_null() {
+                assert!(!finished, "no keepalive after finish_reason: {body}");
+                keepalives += 1;
+                continue;
+            }
+            if let Some(s) = ch["delta"]["content"].as_str() {
+                content.push_str(s);
+            }
+            if !ch["finish_reason"].is_null() {
+                finished = true;
+            }
+        }
+        assert!(keepalives >= 1, "expected empty-delta keepalive during holdback: {body}");
+        assert_eq!(content, "STAY", "{body}");
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "stop", "{body}");
+        assert_eq!(log.lock().unwrap().submits.len(), 1, "one engine submit");
+        assert!(log.lock().unwrap().cancels.is_empty(), "no spurious cancel");
+        srv.abort();
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn stream_client_disconnect_during_data_keepalive_cancels_cleanly() {
+        let tok = Arc::new(toy_tokenizer());
+        let (sock, log, eng_handle) = spawn_script_engine(vec![ScriptReply::Wait]).await;
+        let engine = EngineClient::start(sock.clone());
+        assert!(engine.wait_connected(Duration::from_secs(5)).await.is_some());
+        let app = App::new(cfg(), tok.clone(), engine);
+        app.set_cancel_keep_min_tok(0);
+        app.set_sse_data_keepalive(Some(Duration::from_millis(25)));
+        let (addr, srv) = serve_app(app.clone()).await;
+        let req = json!({"messages": [{"role": "user", "content": "hi"}], "stream": true, "max_tokens": 16}).to_string();
+        let mut reader = tokio::time::timeout(Duration::from_secs(5), SseReader::open(addr, &req))
+            .await
+            .expect("timed out opening SSE stream");
+        let first = tokio::time::timeout(Duration::from_secs(5), reader.next_data())
+            .await
+            .expect("timed out waiting for SSE chunk")
+            .expect("initial role chunk");
+        let v: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["role"], "assistant", "{first}");
+        let mut saw_keepalive = false;
+        for _ in 0..8 {
+            let d = tokio::time::timeout(Duration::from_secs(5), reader.next_data())
+                .await
+                .expect("timed out waiting for SSE chunk")
+                .expect("empty-delta keepalive chunk");
+            let v: Value = serde_json::from_str(&d).unwrap();
+            if v["choices"][0]["delta"] == json!({}) && v["choices"][0]["finish_reason"].is_null() {
+                saw_keepalive = true;
+                break;
+            }
+        }
+        assert!(saw_keepalive, "expected an empty-delta keepalive before disconnect");
+        drop(reader);
+        let mut ok = false;
+        for _ in 0..200 {
+            if !log.lock().unwrap().cancels.is_empty()
+                && !log.lock().unwrap().releases.is_empty()
+                && app.sessions.lock().unwrap().len() == 0
+            {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let l = log.lock().unwrap();
+        assert!(ok, "cancel={:?} releases={:?} sessions={}", l.cancels, l.releases, app.sessions.lock().unwrap().len());
+        assert_eq!(l.submits.len(), 1);
+        drop(l);
+        srv.abort();
+        eng_handle.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }
