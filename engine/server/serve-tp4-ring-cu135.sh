@@ -200,6 +200,7 @@ L2PF_ARGS=""
 
 export DSGB10_ENGINE_ARGS="--max-ctx 1048576 --slots ${DSGB10_SLOTS:-16} --big-slots ${DSGB10_BIG_SLOTS:-16} --disk-gib ${DISK_GIB} --keep-days 14 \
   --prefill-rows ${DSGB10_PREFILL_ROWS:-32768} --snap-every 1024 --ring-cap ${DSGB10_RING_CAP:-33554432} ${PREFAULT_ARGS} ${MEM_ARGS} \
+  --setenv DSGB10_SNAP_ANCHORS=${DSGB10_SNAP_ANCHORS:-1} \
   ${CUDA_LIB_ARGS} ${TOPO_ARGS} ${L2PF_ARGS} \
   --setenv DSGB10_UCLAMP_MIN=1024 \
   --setenv DSGB10_BUDGET=1 --setenv DSGB10_END_EARLY=1 ${OEA_ARGS} \
